@@ -148,7 +148,7 @@ struct ScopedVNodes
     }
 };
 
-// Saves, clears and restores every table these cases touch, and pins GetTime() at or
+// Saves, clears and restores every table these cases touch, zeroes the chain's last-advance time, and pins GetTime() at or
 // past AskFor's process-wide floor (read through a probe ask), which earlier suites may
 // have advanced.
 class CScopedSyncState
@@ -158,10 +158,14 @@ class CScopedSyncState
     std::map<uint256, NodeId> savedByNode;
     std::map<NodeId, int> savedCount;
     std::map<CInv, int64_t> savedAsked;
+    int64_t nSavedBestReceived;
 
 public:
     CScopedSyncState()
     {
+        // The chain stands still, so a quiet peer that is ahead counts as stalled.
+        nSavedBestReceived = nTimeBestReceived;
+        nTimeBestReceived = 0;
         {
             LOCK(cs_main);
             savedBlocks = mapOrphanBlocks;
@@ -200,6 +204,7 @@ public:
     ~CScopedSyncState()
     {
         SetMockTime(0);
+        nTimeBestReceived = nSavedBestReceived;
         {
             LOCK(cs_main);
             for (std::map<uint256, COrphanBlock>::iterator it = mapOrphanBlocks.begin();
@@ -766,6 +771,160 @@ BOOST_AUTO_TEST_CASE(a_getheaders_retry_keeps_the_fallback_wait)
     peer.node.fGetHeadersOutstanding = false;
     peer.node.PushGetHeaders(CBlockLocator(pindexBest), uint256(0));
     BOOST_CHECK(peer.node.nGetHeadersFirstSent > nEarlier);
+}
+
+// ---------------------------------------------------------------------------
+// stall recovery keyed on progress
+
+BOOST_AUTO_TEST_CASE(a_peer_is_stalled_only_without_progress)
+{
+    // A block from the peer within the wait: never stalled.
+    BOOST_CHECK(!IsSyncStalled(true, true, SYNC_STALL_WAIT, 1000));
+    // A request older than the wait stalls it whatever the chain does.
+    BOOST_CHECK(IsSyncStalled(false, true, SYNC_STALL_WAIT + 1, 0));
+    BOOST_CHECK(IsSyncStalled(true, true, SYNC_STALL_WAIT + 1, 0));
+    // Ahead with nothing owed: stalled only once the chain stands still.
+    BOOST_CHECK(!IsSyncStalled(true, false, SYNC_STALL_WAIT + 1, 0));
+    BOOST_CHECK(!IsSyncStalled(true, false, 1000, SYNC_STALL_WAIT));
+    BOOST_CHECK(IsSyncStalled(true, false, SYNC_STALL_WAIT + 1, SYNC_STALL_WAIT + 1));
+    // Not ahead and nothing owed.
+    BOOST_CHECK(!IsSyncStalled(false, false, 1000, 1000));
+}
+
+BOOST_AUTO_TEST_CASE(stale_requests_move_to_a_peer_that_is_ahead_and_delivering)
+{
+    TestPeer stalled(21130), behind(21131), full(21132), idle(21133), busy(21134);
+    const int nHeight = 1000;
+    stalled.node.nChainHeight = nHeight + 500;
+    behind.node.nChainHeight = nHeight;
+    full.node.nChainHeight = nHeight + 500;
+    idle.node.nChainHeight = nHeight + 500;
+    busy.node.nBestKnownHeight = nHeight + 500;
+    const int64_t nNow = GetTime();
+    behind.node.nLastBlockRecv = nNow;
+    full.node.nLastBlockRecv = nNow;
+    idle.node.nLastBlockRecv = nNow - 100;
+    busy.node.nLastBlockRecv = nNow - 1;
+    for (size_t i = 0; i < MAX_BLOCKS_IN_FLIGHT_PER_PEER; i++)
+        full.node.setBlocksInFlight.insert(uint256((uint64_t)(0x6e0b0001ull + i)));
+
+    std::vector<CNode*> vPeers;
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == NULL);
+    vPeers.push_back(&stalled.node);
+    vPeers.push_back(&behind.node);
+    vPeers.push_back(&full.node);
+    // Itself, a peer not ahead and a peer with a full window: none qualifies.
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == NULL);
+    vPeers.push_back(&idle.node);
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &idle.node);
+    // The most recent delivery wins.
+    vPeers.push_back(&busy.node);
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &busy.node);
+    // On a tie, the fewest requests in flight.
+    idle.node.nLastBlockRecv = busy.node.nLastBlockRecv;
+    busy.node.setBlocksInFlight.insert(uint256((uint64_t)0x6e0b1001ull));
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &idle.node);
+    idle.node.fDisconnect = true;
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &busy.node);
+}
+
+// A stalled peer's stale request is released and queued on the other peer that is ahead;
+// that peer's own unrelated ask record is left alone.
+BOOST_AUTO_TEST_CASE(stall_recovery_hands_stale_requests_to_another_peer)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    ScopedVNodes nodes;
+    TestPeer stalled(21135), other(21136);
+    nodes.Join(stalled.node);
+    nodes.Join(other.node);
+    stalled.node.nChainHeight = nBestHeight + 500;
+    other.node.nChainHeight = nBestHeight + 500;
+
+    const CInv invStale(MSG_BLOCK, uint256((uint64_t)0x6e0c0001ull));
+    const CInv invOther(MSG_BLOCK, uint256((uint64_t)0x6e0c0002ull));
+    const int64_t nNow = GetTime();
+    stalled.node.setBlocksInFlight.insert(invStale.hash);
+    stalled.node.mapBlockInFlightSince[invStale.hash] = nNow - SYNC_STALL_WAIT - 5;
+    other.node.setBlocksInFlight.insert(invOther.hash);
+    other.node.mapBlockInFlightSince[invOther.hash] = nNow;
+    {
+        LOCK(cs_mapAlreadyAskedFor);
+        mapAlreadyAskedFor[invStale] = (nNow - SYNC_STALL_WAIT - 5) * 1000000;
+        mapAlreadyAskedFor[invOther] = nNow * 1000000;
+    }
+    Stall(stalled);
+
+    BOOST_REQUIRE(Flush(stalled));
+
+    BOOST_CHECK_MESSAGE(stalled.node.setBlocksInFlight.count(invStale.hash) == 0,
+                        "the stale request stayed with the stalled peer");
+    BOOST_CHECK_MESSAGE(QueuedBlockHashes(other.node).count(invStale.hash) == 1,
+                        "the stale request was not queued on the peer that is ahead");
+    BOOST_CHECK_EQUAL(other.node.setBlocksInFlight.count(invOther.hash), 1U);
+    {
+        LOCK(cs_mapAlreadyAskedFor);
+        BOOST_CHECK_MESSAGE(mapAlreadyAskedFor.count(invOther) == 1,
+                            "the recovery cleared another peer's ask record");
+    }
+
+    BOOST_REQUIRE(Flush(other));
+    BOOST_CHECK_MESSAGE(other.node.setBlocksInFlight.count(invStale.hash) == 1,
+                        "the reassigned block was not requested");
+    BOOST_CHECK_EQUAL(CountCommand(other.node, "getdata"), 1U);
+}
+
+// With no other peer ahead the stale request is only released.
+BOOST_AUTO_TEST_CASE(stall_recovery_without_another_peer_ahead_only_releases)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    ScopedVNodes nodes;
+    TestPeer stalled(21137), level(21138);
+    nodes.Join(stalled.node);
+    nodes.Join(level.node);
+    stalled.node.nChainHeight = nBestHeight + 500;
+    level.node.nChainHeight = nBestHeight;
+
+    const CInv invStale(MSG_BLOCK, uint256((uint64_t)0x6e0d0001ull));
+    const int64_t nNow = GetTime();
+    stalled.node.setBlocksInFlight.insert(invStale.hash);
+    stalled.node.mapBlockInFlightSince[invStale.hash] = nNow - SYNC_STALL_WAIT - 5;
+    {
+        LOCK(cs_mapAlreadyAskedFor);
+        mapAlreadyAskedFor[invStale] = (nNow - SYNC_STALL_WAIT - 5) * 1000000;
+    }
+    Stall(stalled);
+
+    BOOST_REQUIRE(Flush(stalled));
+
+    BOOST_CHECK_EQUAL(stalled.node.setBlocksInFlight.count(invStale.hash), 0U);
+    BOOST_CHECK_EQUAL(QueuedBlockHashes(level.node).count(invStale.hash), 0U);
+    LOCK(cs_mapAlreadyAskedFor);
+    BOOST_CHECK_EQUAL(mapAlreadyAskedFor.count(invStale), 0U);
+}
+
+// A peer that is ahead, owes nothing and has been quiet is left alone while the chain advances.
+BOOST_AUTO_TEST_CASE(a_quiet_peer_ahead_is_not_recovered_while_the_chain_advances)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    TestPeer peer(21139);
+    peer.node.nChainHeight = nBestHeight + 1;
+    // Rounds from the best block are a separate path; hold it off.
+    peer.node.nSyncRoundSent = GetTime();
+
+    nTimeBestReceived = GetTime();
+    Stall(peer);
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_MESSAGE(CountCommand(peer.node, "getheaders") == 0U,
+                        "a quiet peer was recovered while the chain advanced");
+
+    nTimeBestReceived = GetTime() - SYNC_STALL_WAIT - 5;
+    Stall(peer);
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_MESSAGE(CountCommand(peer.node, "getheaders") == 1U,
+                        "a quiet peer ahead got no headers round with the chain standing still");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

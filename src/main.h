@@ -1586,6 +1586,15 @@ bool ShouldStartSyncRound(size_t nPending, int nPeerHeight, int nOurHeight, int6
                           int nIdleRounds, int64_t nNow);
 void PrecheckHeaders(const std::vector<CBlock>& vHeaders, std::vector<uint256>& vHashOut,
                      std::vector<char>& vPowOkOut);
+// Sync stall recovery: a peer is stalled after SYNC_STALL_WAIT seconds without a block from it
+// while a request to it is that old, or while it is ahead and the chain has not advanced.
+static const int64_t SYNC_STALL_WAIT = 15;
+bool IsSyncStalled(bool fPeerAhead, bool fStaleInFlight, int64_t nSincePeerBlock,
+                   int64_t nSinceChainProgress);
+// The peer a stalled peer's stale requests move to: ahead of nHeight, with in-flight room,
+// the most recent block delivery first and the fewest requests in flight on a tie.
+CNode* SelectBlockReassignPeer(const std::vector<CNode*>& vPeers, const CNode* pnodeStalled,
+                               int nHeight);
 bool ScanPeersForCatchup(const std::vector<CNode*>& vPeers, int64_t nNow, int nHeight,
                          int& nFreshPeerHeight, int64_t& nFreshPeerLastBlockRecv);
 std::string GetWarnings(std::string strFor);

@@ -19167,6 +19167,61 @@ bool ShouldStartSyncRound(size_t nPending, int nPeerHeight, int nOurHeight, int6
     return nNow - nLastRound >= SyncRoundInterval(nIdleRounds);
 }
 
+bool IsSyncStalled(bool fPeerAhead, bool fStaleInFlight, int64_t nSincePeerBlock,
+                   int64_t nSinceChainProgress)
+{
+    if (nSincePeerBlock <= SYNC_STALL_WAIT)
+        return false;
+    if (fStaleInFlight)
+        return true;
+    return fPeerAhead && nSinceChainProgress > SYNC_STALL_WAIT;
+}
+
+CNode* SelectBlockReassignPeer(const std::vector<CNode*>& vPeers, const CNode* pnodeStalled,
+                               int nHeight)
+{
+    CNode* pnodeBest = NULL;
+    for (CNode* pnode : vPeers)
+    {
+        if (!pnode || pnode == pnodeStalled || pnode->fClient || pnode->fDisconnect ||
+            pnode->nVersion == 0)
+            continue;
+        if (std::max(pnode->nBestKnownHeight, pnode->nChainHeight) <= nHeight)
+            continue;
+        if (pnode->setBlocksInFlight.size() >= MAX_BLOCKS_IN_FLIGHT_PER_PEER)
+            continue;
+        if (pnodeBest == NULL || pnode->nLastBlockRecv > pnodeBest->nLastBlockRecv ||
+            (pnode->nLastBlockRecv == pnodeBest->nLastBlockRecv &&
+             pnode->setBlocksInFlight.size() < pnodeBest->setBlocksInFlight.size()))
+            pnodeBest = pnode;
+    }
+    return pnodeBest;
+}
+
+// Hands a stalled peer's released requests to another peer. Returns the number queued.
+static unsigned int ReassignStaleBlockRequests(CNode* pnodeStalled, const std::vector<uint256>& vStale,
+                                               int nHeight, int64_t nNow, int& nToPeer)
+{
+    nToPeer = -1;
+    if (vStale.empty())
+        return 0;
+    LOCK(cs_vNodes);
+    CNode* pnodeTo = SelectBlockReassignPeer(vNodes, pnodeStalled, nHeight);
+    if (pnodeTo == NULL)
+        return 0;
+    unsigned int nQueued = 0;
+    for (const uint256& hash : vStale)
+    {
+        if (IsBlockDeclinedByPeer(pnodeTo->GetId(), hash, nNow))
+            continue;
+        pnodeTo->AskFor(CInv(MSG_BLOCK, hash));
+        nQueued++;
+    }
+    if (nQueued > 0)
+        nToPeer = (int)pnodeTo->GetId();
+    return nQueued;
+}
+
 void ReleaseExpiredBlockRequests(CNode* pnode)
 {
     if (pnode->vExpiredBlockRequests.empty())
@@ -20773,25 +20828,37 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                                 !miPeerBest->second->IsInvalid();
             }
         }
-        if (nOldestBlockInFlight > 0 && nNow - nOldestBlockInFlight > 15)
+        if (nOldestBlockInFlight > 0 && nNow - nOldestBlockInFlight > SYNC_STALL_WAIT)
         {
             fStaleBlockInFlight = true;
         }
+        // Keyed on progress: a peer that is ahead is not recovered while the chain advances.
+        const bool fStalled = IsSyncStalled(fPeerAhead, fStaleBlockInFlight, nTimeSinceBlock,
+                                            nNow - nTimeBestReceived);
 
         static std::map<std::string, int64_t> mapLastStallRecovery;
         bool fThrottle = (mapLastStallRecovery.count(pto->addrName) &&
                           nNow - mapLastStallRecovery[pto->addrName] < 15);
 
-        if (!fImporting && !fReindex && (fPeerAhead || fWeAhead || fStaleBlockInFlight) &&
-            nTimeSinceBlock > 15 && !fThrottle)
+        if (!fImporting && !fReindex && (fStalled || fWeAhead) &&
+            nTimeSinceBlock > SYNC_STALL_WAIT && !fThrottle)
         {
             mapLastStallRecovery[pto->addrName] = nNow;
             pto->nLastBlockRecv = nNow;
-            // Only this peer's stale requests are released; other peers keep theirs. Records past
-            // the in-flight timeout belong to no live request and are dropped.
-            pto->ExpireBlockInFlight(nNow, 15);
+            // Only this peer's stale requests are released, and handed to another peer that is
+            // ahead; other peers keep theirs. Records past the in-flight timeout belong to no
+            // live request and are dropped.
+            std::vector<uint256> vStale;
+            for (std::map<uint256, int64_t>::const_iterator it = pto->mapBlockInFlightSince.begin();
+                 it != pto->mapBlockInFlightSince.end(); ++it)
+                if (nNow - it->second > SYNC_STALL_WAIT)
+                    vStale.push_back(it->first);
+            pto->ExpireBlockInFlight(nNow, SYNC_STALL_WAIT);
             ReleaseExpiredBlockRequests(pto);
             PruneStaleBlockAskRecords(nNow * 1000000);
+            int nReassignedTo = -1;
+            const unsigned int nReassigned =
+                ReassignStaleBlockRequests(pto, vStale, nHeight, nNow, nReassignedTo);
             const bool fHeadersUnanswered =
                 HeadersRequestUnanswered(pto->fGetHeadersOutstanding, pto->nGetHeadersFirstSent, nNow);
             const bool fNoProgress = pto->nStallRecoveryHeight == nHeight;
@@ -20824,11 +20891,14 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                      i < vGap.size() && i < MAX_BLOCKS_IN_FLIGHT_PER_PEER; i++)
                     pto->AskFor(CInv(MSG_BLOCK, vGap[i]));
             }
-            if (fDebug)
-                printf("Sync stall recovery: peer=%s ch=%d our=%d stall=%ds reason=%s in_flight=%u\n",
+            // One line per recovery of a stalled peer; announcing to a peer behind is debug only.
+            if (fStalled || fDebug)
+                printf("Sync stall recovery: peer=%s ch=%d our=%d stall=%ds reason=%s in_flight=%u "
+                       "stale=%u reassigned=%u to=%d\n",
                        pto->addrName.c_str(), nPeerHeight, nHeight, (int)nTimeSinceBlock,
-                       fPeerAhead ? "peer-ahead" : (fWeAhead ? "we-ahead" : "stale-block-in-flight"),
-                       (unsigned int)pto->setBlocksInFlight.size());
+                       !vStale.empty() ? "stale-block-in-flight" : (fPeerAhead ? "peer-ahead" : "we-ahead"),
+                       (unsigned int)pto->setBlocksInFlight.size(), (unsigned int)vStale.size(),
+                       nReassigned, nReassignedTo);
         }
         else if (fPeerOffChain && !fImporting && !fReindex && nTimeSinceBlock > 15 && !fThrottle &&
                  pBest != NULL && pto->setBlocksInFlight.empty())
