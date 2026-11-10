@@ -38,4 +38,27 @@ BOOST_AUTO_TEST_CASE(fixed_seeds_never_added_on_a_test_chain)
     BOOST_CHECK(!ShouldAddFixedSeeds(5000, 0, 5400, 1000000, true));
 }
 
+BOOST_AUTO_TEST_CASE(dns_seed_retried_only_under_two_outbound_peers)
+{
+    BOOST_CHECK(ShouldRetryDNSSeed(0));
+    BOOST_CHECK(ShouldRetryDNSSeed(1));
+    BOOST_CHECK(!ShouldRetryDNSSeed(2));
+    BOOST_CHECK(!ShouldRetryDNSSeed(8));
+}
+
+BOOST_AUTO_TEST_CASE(dns_seed_retry_delay_doubles_to_a_ceiling)
+{
+    int64_t nDelay = NextDNSSeedRetryDelay(0);
+    BOOST_CHECK_EQUAL(nDelay, DNS_SEED_RETRY_MIN);
+    nDelay = NextDNSSeedRetryDelay(nDelay);
+    BOOST_CHECK_EQUAL(nDelay, 2 * DNS_SEED_RETRY_MIN);
+    nDelay = NextDNSSeedRetryDelay(nDelay);
+    BOOST_CHECK_EQUAL(nDelay, 4 * DNS_SEED_RETRY_MIN);
+    for (int i = 0; i < 20; i++)
+        nDelay = NextDNSSeedRetryDelay(nDelay);
+    BOOST_CHECK_EQUAL(nDelay, DNS_SEED_RETRY_MAX);
+    // Reset once the node has its peers: the next shortfall starts from the floor.
+    BOOST_CHECK_EQUAL(NextDNSSeedRetryDelay(0), DNS_SEED_RETRY_MIN);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

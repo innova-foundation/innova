@@ -59,6 +59,13 @@ void AddOneShot(std::string strDest);
 // Fixed seeds are added after this many seconds with an empty address table or no outbound
 // peer, and again at the same interval while there is still none.
 static const int64_t FIXED_SEED_WAIT = 60;
+// The DNS seed is asked again while outbound peers number fewer than DNS_SEED_MIN_OUTBOUND,
+// after a delay that doubles from DNS_SEED_RETRY_MIN to DNS_SEED_RETRY_MAX seconds.
+static const int DNS_SEED_MIN_OUTBOUND = 2;
+static const int64_t DNS_SEED_RETRY_MIN = 60;
+static const int64_t DNS_SEED_RETRY_MAX = 3600;
+int64_t NextDNSSeedRetryDelay(int64_t nDelay);
+bool ShouldRetryDNSSeed(int nOutbound);
 bool ShouldAddFixedSeeds(size_t nAddrman, int nOutbound, int64_t nSinceStart,
                          int64_t nSinceLastAdd, bool fTestChain);
 bool OpenNetworkConnectionSimple(const CAddress& addrConnect, const char *strDest = NULL);
