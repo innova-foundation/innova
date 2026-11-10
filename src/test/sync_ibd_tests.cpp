@@ -622,4 +622,96 @@ BOOST_AUTO_TEST_CASE(sync_round_interval_doubles_while_the_height_stands_still)
     BOOST_CHECK(ShouldStartSyncRound(0, 50000, 10000, nLast, 16, nLast + SYNC_ROUND_INTERVAL_MAX));
 }
 
+BOOST_AUTO_TEST_CASE(a_synced_index_commit_syncs_block_files_first)
+{
+    unsigned int nFile = 0;
+    FILE* file = AppendBlockFile(nFile);
+    BOOST_REQUIRE(file != NULL);
+    fclose(file);
+    BOOST_REQUIRE(SyncBlockFiles());
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+
+    // An unsynced commit leaves the file pending; a synced one clears it.
+    NoteBlockFileWrite(nFile, false);
+    {
+        CTxDB txdb;
+        BOOST_REQUIRE(txdb.TxnBegin());
+        BOOST_CHECK(txdb.TxnCommit(false));
+        BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 1U);
+        BOOST_REQUIRE(txdb.TxnBegin());
+        BOOST_CHECK(txdb.TxnCommit(true));
+        BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+    }
+
+    // A committed write of the same file clears it too.
+    NoteBlockFileWrite(nFile, false);
+    NoteBlockFileWrite(nFile, true);
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+
+    // A block file that cannot be synced refuses the synced commit.
+    NoteBlockFileWrite(nFile, false);
+    fBlockFileSyncFailForTest = true;
+    {
+        CTxDB txdb;
+        BOOST_REQUIRE(txdb.TxnBegin());
+        BOOST_CHECK(!txdb.TxnCommit(true));
+        BOOST_CHECK(txdb.TxnBegin());
+        BOOST_CHECK(txdb.TxnAbort());
+    }
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 1U);
+    fBlockFileSyncFailForTest = false;
+    BOOST_CHECK(SyncBlockFiles());
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(the_ibd_flush_syncs_block_files_before_the_index)
+{
+    mapArgs["-ibdbatchalways"] = "1";
+    InitIBDBatching();
+    void (*pPrev)(const std::string&) = pIBDFlushFailed;
+    pIBDFlushFailed = RecordIBDFlushFailure;
+    strIBDFlushFailure.clear();
+
+    unsigned int nFile = 0;
+    FILE* file = AppendBlockFile(nFile);
+    BOOST_REQUIRE(file != NULL);
+    fclose(file);
+    NoteBlockFileWrite(nFile, false);
+    NoteUnsyncedIBDCommit();
+
+    fBlockFileSyncFailForTest = true;
+    BOOST_CHECK(!FlushIBDBatch());
+    BOOST_CHECK(strIBDFlushFailure.find("block file sync failed") != std::string::npos);
+    BOOST_CHECK(IBDBatchPending());
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 1U);
+
+    fBlockFileSyncFailForTest = false;
+    BOOST_CHECK(FlushIBDBatch());
+    BOOST_CHECK(!IBDBatchPending());
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+
+    pIBDFlushFailed = pPrev;
+    mapArgs.erase("-ibdbatchalways");
+    InitIBDBatching();
+}
+
+BOOST_AUTO_TEST_CASE(threads_still_running_are_named)
+{
+    boost::array<int, THREAD_MAX> vnSaved = vnThreadsRunning;
+    vnThreadsRunning.assign(0);
+    BOOST_CHECK(ThreadsStillRunning().empty());
+    vnThreadsRunning[THREAD_MESSAGEHANDLER] = 2;
+    vnThreadsRunning[THREAD_RPCHANDLER] = 1;
+    BOOST_CHECK_EQUAL(ThreadsStillRunning(), "ThreadMessageHandler x2, ThreadsRPCServer");
+    vnThreadsRunning.assign(0);
+    for (int n = 0; n < THREAD_MAX; n++)
+    {
+        vnThreadsRunning[n] = 1;
+        BOOST_CHECK(!ThreadsStillRunning().empty());
+        BOOST_CHECK(ThreadsStillRunning().find(',') == std::string::npos);
+        vnThreadsRunning[n] = 0;
+    }
+    vnThreadsRunning = vnSaved;
+}
+
 BOOST_AUTO_TEST_SUITE_END()
