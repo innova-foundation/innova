@@ -927,4 +927,102 @@ BOOST_AUTO_TEST_CASE(a_quiet_peer_ahead_is_not_recovered_while_the_chain_advance
                         "a quiet peer ahead got no headers round with the chain standing still");
 }
 
+// ---------------------------------------------------------------------------
+// rounds from the best block
+
+// A delivering peer that is ahead with nothing pending is asked for headers from the best
+// block, once while the request is open.
+BOOST_AUTO_TEST_CASE(a_peer_ahead_with_nothing_pending_gets_a_round_from_the_best_block)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    TestPeer peer(21140);
+    SetPeerView(peer, nBestHeight + 500, uint256(0));
+
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 1U);
+    BOOST_CHECK_EQUAL(peer.node.nSyncRoundHeight, nBestHeight);
+    BOOST_CHECK_EQUAL(peer.node.nSyncRoundIdle, 0);
+
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 1U);
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getblocks"), 0U);
+}
+
+// Half a window still in flight: no round.
+BOOST_AUTO_TEST_CASE(a_peer_with_half_a_window_in_flight_gets_no_round)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    TestPeer peer(21141);
+    SetPeerView(peer, nBestHeight + 500, uint256(0));
+    for (size_t i = 0; i < SYNC_ROUND_LOW_WATER; i++)
+        peer.node.MarkBlockInFlight(uint256((uint64_t)(0x6e0e0001ull + i)));
+
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 0U);
+    BOOST_CHECK_EQUAL(peer.node.nSyncRoundHeight, -1);
+
+    peer.node.ClearBlockInFlight(uint256((uint64_t)0x6e0e0001ull));
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 1U);
+}
+
+// A peer that leaves getheaders unanswered is sent getblocks from the best block.
+BOOST_AUTO_TEST_CASE(a_round_to_a_peer_not_answering_headers_sends_getblocks)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    TestPeer peer(21142);
+    SetPeerView(peer, nBestHeight + 500, uint256(0));
+    peer.node.fGetHeadersOutstanding = true;
+    peer.node.nGetHeadersFirstSent = GetTime() - HEADERS_REPLY_WAIT - 1;
+    peer.node.nGetHeadersSent = GetTime() - HEADERS_REPLY_WAIT - 1;
+
+    BOOST_REQUIRE(Flush(peer));
+    // Queued by the round, framed on the next pass.
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getblocks"), 1U);
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 1U);
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getblocks"), 1U);
+}
+
+// Rounds that begin at an unchanged height wait twice as long each time.
+BOOST_AUTO_TEST_CASE(rounds_at_an_unchanged_height_back_off)
+{
+    CScopedSyncState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    TestPeer peer(21143);
+    SetPeerView(peer, nBestHeight + 500, uint256(0));
+    int64_t nTime = GetTime();
+
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_REQUIRE_EQUAL(CountCommand(peer.node, "getheaders"), 1U);
+
+    // Each reply adds nothing.
+    peer.node.fGetHeadersOutstanding = false;
+    nTime += SYNC_ROUND_INTERVAL;
+    SetMockTime(nTime);
+    peer.node.nLastBlockRecv = nTime;
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 2U);
+    BOOST_CHECK_EQUAL(peer.node.nSyncRoundIdle, 1);
+
+    peer.node.fGetHeadersOutstanding = false;
+    nTime += SYNC_ROUND_INTERVAL;
+    SetMockTime(nTime);
+    peer.node.nLastBlockRecv = nTime;
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_MESSAGE(CountCommand(peer.node, "getheaders") == 2U,
+                        "a round at an unchanged height did not wait longer");
+
+    nTime += SYNC_ROUND_INTERVAL;
+    SetMockTime(nTime);
+    peer.node.nLastBlockRecv = nTime;
+    BOOST_REQUIRE(Flush(peer));
+    BOOST_CHECK_EQUAL(CountCommand(peer.node, "getheaders"), 3U);
+    BOOST_CHECK_EQUAL(peer.node.nSyncRoundIdle, 2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

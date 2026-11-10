@@ -4,6 +4,8 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 # A joiner far behind syncs from block headers: the chain carries merged DAG side branches and
 # is longer than one headers reply, and getblocks is sent only as a fallback.
+# A second joiner then syncs from two peers with one suspended mid-sync, and again from one
+# peer that is suspended past the stall wait and resumed.
 # DAG_MERGE_DEPTH (64) bounds the fork depth a miner merges, so DEPTH + LEAD stays under it.
 
 set -u
@@ -75,9 +77,9 @@ count_since() {
     tail -n +"$(( $2 + 1 ))" "$f" | grep -c -- "$3"
 }
 
-# write_conf <node> <listen 0|1> [connect-target-node]
+# write_conf <node> <listen 0|1> [connect-target-node] [second-connect-target-node]
 write_conf() {
-    local node="$1" listen="$2" target="${3:-}" dir; dir="$(node_dir "$node")"
+    local node="$1" listen="$2" target="${3:-}" target2="${4:-}" dir; dir="$(node_dir "$node")"
     mkdir -p "$dir"
     {
         echo "regtest=1"
@@ -101,6 +103,7 @@ write_conf() {
         [ "$node" = "0" ] && echo "debugnet=1" && echo "logtimestamps=1"
         if [ -n "$target" ]; then
             echo "connect=127.0.0.1:$(node_port "$target")"
+            [ -n "$target2" ] && echo "connect=127.0.0.1:$(node_port "$target2")"
         else
             # A -connect target nothing listens on: the node dials nowhere.
             echo "connect=127.0.0.1:$(node_port 3)"
@@ -132,8 +135,10 @@ stop_node() {
     return 1
 }
 
+SUSPENDED_PID=""
 cleanup() {
     local n
+    [ -n "$SUSPENDED_PID" ] && kill -CONT "$SUSPENDED_PID" 2>/dev/null
     for ((n=0; n<NUM_NODES; n++)); do stop_node "$n" >/dev/null 2>&1; done
     echo
     echo "passed: $PASSED  failed: $FAILED"
@@ -270,6 +275,91 @@ echo "METRIC converged=$CONVERGED seconds=$ELAPSED height=$(height 0) getblocks=
     || fail "only $VIAHDR blocks fetched from the header queue"
 [ "$GETBLOCKS" -le "$MAX_GETBLOCKS" ] && success "$GETBLOCKS getblocks sent (bound $MAX_GETBLOCKS)" \
     || fail "$GETBLOCKS getblocks sent (bound $MAX_GETBLOCKS)"
+
+header "node2 joins from genesis with two peers, node1 suspended mid-sync"
+stop_node 0 || { fail "node0 did not stop"; exit 1; }
+write_conf 0 1
+start_node 0 || { fail "node0 did not restart listening"; exit 1; }
+[ "$(best_hash 0)" = "$(best_hash 1)" ] || { fail "node0 lost node1's tip over the restart"; exit 1; }
+stop_node 2 >/dev/null 2>&1
+rm -rf "$(node_dir 2)"
+write_conf 2 0 1 0
+TIP1="$(best_hash 1)"
+FREEZE_AT="${HDR_FETCH_FREEZE_AT:-100}"
+T2=$(date +%s)
+start_node 2 || { fail "node2 did not start"; exit 1; }
+FROZEN_AT=-1
+for _ in $(seq 1 3000); do
+    h="$(height 2)"
+    if is_int "$h" && [ "$h" -ge "$FREEZE_AT" ] && [ "$(peer_count 2)" = "2" ]; then
+        SUSPENDED_PID="$(cat "$(node_dir 1)/regtest/innovad.pid" 2>/dev/null)"
+        [ -n "$SUSPENDED_PID" ] && kill -STOP "$SUSPENDED_PID" && FROZEN_AT="$h"
+        break
+    fi
+    sleep 0.2
+done
+if [ "$FROZEN_AT" -lt 0 ]; then
+    fail "node1 was not suspended (node2 at $(height 2) with $(peer_count 2) peers)"
+elif [ "$FROZEN_AT" -ge "$TOTAL" ]; then
+    fail "node2 finished before node1 was suspended"
+else
+    success "node1 suspended with node2 at $FROZEN_AT"
+fi
+CONVERGED=0
+for ((i=0; i<CONVERGE_TIMEOUT; i++)); do
+    if [ "$(best_hash 2)" = "$TIP1" ]; then CONVERGED=1; break; fi
+    sleep 1
+done
+ELAPSED2=$(( $(date +%s) - T2 ))
+[ -n "$SUSPENDED_PID" ] && kill -CONT "$SUSPENDED_PID" 2>/dev/null
+SUSPENDED_PID=""
+ROUNDS="$(count_since 2 0 "sync round: ")"
+RECOVERIES="$(count_since 2 0 "Sync stall recovery: ")"
+REASSIGNED="$(count_since 2 0 "Sync stall recovery: .* reassigned=[1-9]")"
+echo "METRIC_TWO_PEER converged=$CONVERGED seconds=$ELAPSED2 height=$(height 2) frozen_at=$FROZEN_AT sync_rounds=$ROUNDS stall_recoveries=$RECOVERIES reassigning_recoveries=$REASSIGNED"
+[ "$CONVERGED" -eq 1 ] && success "node2 on node1's tip at $(height 2) after ${ELAPSED2}s with node1 suspended" \
+    || fail "node2 at $(height 2), tip height $(height 0)"
+stop_node 2 >/dev/null 2>&1
+
+header "node2 joins from genesis with node1 alone, suspended ${HDR_FETCH_FREEZE_SECS:-45}s mid-sync"
+rm -rf "$(node_dir 2)"
+write_conf 2 0 1
+start_node 2 || { fail "node2 did not start"; exit 1; }
+FROZEN_AT=-1
+for _ in $(seq 1 3000); do
+    h="$(height 2)"
+    if is_int "$h" && [ "$h" -ge "$FREEZE_AT" ]; then
+        SUSPENDED_PID="$(cat "$(node_dir 1)/regtest/innovad.pid" 2>/dev/null)"
+        [ -n "$SUSPENDED_PID" ] && kill -STOP "$SUSPENDED_PID" && FROZEN_AT="$h"
+        break
+    fi
+    sleep 0.2
+done
+if [ "$FROZEN_AT" -ge 0 ] && [ "$FROZEN_AT" -lt "$TOTAL" ]; then
+    success "node1 suspended with node2 at $FROZEN_AT"
+    sleep "${HDR_FETCH_FREEZE_SECS:-45}"
+    HELD_AT="$(height 2)"
+    RECOVERIES="$(count_since 2 0 "Sync stall recovery: ")"
+    ROUNDS="$(count_since 2 0 "sync round: ")"
+    kill -CONT "$SUSPENDED_PID" 2>/dev/null
+    SUSPENDED_PID=""
+    T3=$(date +%s)
+    CONVERGED=0
+    for ((i=0; i<CONVERGE_TIMEOUT; i++)); do
+        if [ "$(best_hash 2)" = "$TIP1" ]; then CONVERGED=1; break; fi
+        sleep 1
+    done
+    echo "METRIC_RESUME converged=$CONVERGED seconds_after_resume=$(( $(date +%s) - T3 )) height=$(height 2) frozen_at=$FROZEN_AT held_at=$HELD_AT stall_recoveries=$RECOVERIES sync_rounds=$ROUNDS"
+    [ "$RECOVERIES" -ge 1 ] && success "$RECOVERIES stall recoveries logged while node1 was suspended" \
+        || fail "no stall recovery logged while node1 was suspended"
+    [ "$CONVERGED" -eq 1 ] && success "node2 on node1's tip at $(height 2) after node1 resumed" \
+        || fail "node2 at $(height 2) after node1 resumed"
+else
+    [ -n "$SUSPENDED_PID" ] && kill -CONT "$SUSPENDED_PID" 2>/dev/null
+    SUSPENDED_PID=""
+    fail "node1 was not suspended mid-sync (node2 at $(height 2))"
+fi
+stop_node 2 >/dev/null 2>&1
 
 if [ -n "$COMPARE_INNOVAD" ]; then
     header "node0 joins again with $COMPARE_INNOVAD"
