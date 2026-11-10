@@ -325,7 +325,8 @@ bool FlushIBDBatch()
         writeOptions.sync = true;
         leveldb::WriteBatch batch;
         leveldb::Status status = fIBDFlushFailForTest ? leveldb::Status::IOError("injected")
-                                                      : txdb->Write(writeOptions, &batch);
+                                 : !SyncBlockFiles() ? leveldb::Status::IOError("block file sync failed")
+                                                     : txdb->Write(writeOptions, &batch);
         if (!status.ok())
         {
             pIBDFlushFailed("FlushIBDBatch: block database sync failed: " + status.ToString());
@@ -585,6 +586,15 @@ bool CTxDB::TxnCommit(bool fSync)
 {
     if (!activeBatch)
         return false;
+
+    // Block data first: a synced write makes every earlier index entry durable.
+    if (fSync && !SyncBlockFiles())
+    {
+        delete activeBatch;
+        activeBatch = NULL;
+        printf("LevelDB batch commit refused: block files could not be synced\n");
+        return false;
+    }
 
     leveldb::WriteOptions writeOptions;
     writeOptions.sync = fSync;

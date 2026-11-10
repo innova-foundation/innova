@@ -84,6 +84,10 @@ unsigned short GetListenPort();
 bool BindListenPort(const CService &bindAddr, std::string& strError=REF(std::string()), bool fWhitelisted = false);
 void StartTor(void* parg);
 void StartNode(void* parg);
+// Signals the node threads and waits a bounded time for them; false if any is left.
+bool StopNodeThreads();
+// Names of the node threads still counted as running, comma separated.
+std::string ThreadsStillRunning();
 bool StopNode();
 void SocketSendData(CNode *pnode);
 

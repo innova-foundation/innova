@@ -131,6 +131,13 @@ bool ShutdownRequested()
     return fRequestShutdown || fShutdown;
 }
 
+static void LogShutdownStep(const char* pszStep, int64_t& nStepStart)
+{
+    const int64_t nNow = GetTimeMillis();
+    printf("Shutdown : %s %" PRId64" ms\n", pszStep, nNow - nStepStart);
+    nStepStart = nNow;
+}
+
 void Shutdown(void* parg)
 {
     static CCriticalSection cs_Shutdown;
@@ -154,48 +161,81 @@ void Shutdown(void* parg)
     {
         fShutdown = true;
 
+        int64_t nStepStart = GetTimeMillis();
+        const int64_t nShutdownStart = nStepStart;
+
         // Before any teardown: a waiter left on the static vote condition variable aborts the
         // process at exit. Not in Finalise(), so a pass holding cs_main can finish.
         StopMixService();
         StopFinalityVoter();
+        LogShutdownStep("services", nStepStart);
 
-        CZKContext::Shutdown();
+        // Order from here: network threads, validation, block files, index, wallet.
+        // Not under cs_main, so a handler inside a block can finish and exit.
+        StopNodeThreads();
+        LogShutdownStep("network threads", nStepStart);
 
-        if (fHybridSPV && pwalletMain)
+        // Joined before cs_main: a flusher inside IsInitialBlockDownload() would deadlock.
+        StopWalletDBFlushThread();
+        LogShutdownStep("wallet flush thread", nStepStart);
+
         {
-            printf("Saving SPV UTXO cache...\n");
-            pwalletMain->SaveSPVUtxoCache();
-        }
+            // Held to the end of Finalise(): no block connects past this point.
+            LOCK(cs_main);
+            LogShutdownStep("validation", nStepStart);
 
-        // Save DAG clean height for incremental rebuild on restart
-        if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
-        {
-            CTxDB txdbClean;
-            txdbClean.WriteDAGCleanHeight(pindexBest->nHeight);
-            printf("IDAG: Saved DAG clean height %d\n", pindexBest->nHeight);
-        }
+            CZKContext::Shutdown();
 
-        FlushIBDBatch();
-        if (pindexBest && !IsInitialBlockDownload())
-            WriteSyncedMarker(pindexBest->GetBlockTime());
+            if (fHybridSPV && pwalletMain)
+            {
+                printf("Saving SPV UTXO cache...\n");
+                pwalletMain->SaveSPVUtxoCache();
+            }
 
-        // Make a deferred name-index cursor durable so a clean stop during
-        // initial download does not force a rebuild on the next start.
-        extern bool HasPendingNameIndexCursor();
-        extern bool FlushNameIndexCursorBatch(std::string&);
-        if (HasPendingNameIndexCursor())
-        {
-            std::string strNameFlushError;
-            if (!FlushNameIndexCursorBatch(strNameFlushError))
-                printf("Shutdown : could not flush the deferred name-index "
-                       "cursor (%s); the index rebuilds on restart\n",
-                       strNameFlushError.c_str());
-        }
+            // Save DAG clean height for incremental rebuild on restart
+            if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
+            {
+                CTxDB txdbClean;
+                txdbClean.WriteDAGCleanHeight(pindexBest->nHeight);
+                printf("IDAG: Saved DAG clean height %d\n", pindexBest->nHeight);
+            }
+            LogShutdownStep("chain state", nStepStart);
 
-        if(idns) {
-            delete idns;
+            // Block data is made durable before the index that points at it.
+            const bool fBlockFilesSynced = SyncBlockFiles();
+            if (!fBlockFilesSynced)
+                printf("Shutdown : block files could not be synced; the index is left unsynced\n");
+            LogShutdownStep("block files", nStepStart);
+
+            const bool fIndexSynced = fBlockFilesSynced && FlushIBDBatch();
+            if (!fIndexSynced)
+                printf("Shutdown : the block index could not be synced\n");
+            if (fIndexSynced && pindexBest && !IsInitialBlockDownload())
+                WriteSyncedMarker(pindexBest->GetBlockTime());
+            LogShutdownStep("block index", nStepStart);
+
+            // Make a deferred name-index cursor durable so a clean stop during
+            // initial download does not force a rebuild on the next start.
+            extern bool HasPendingNameIndexCursor();
+            extern bool FlushNameIndexCursorBatch(std::string&);
+            if (HasPendingNameIndexCursor())
+            {
+                std::string strNameFlushError;
+                if (!FlushNameIndexCursorBatch(strNameFlushError))
+                    printf("Shutdown : could not flush the deferred name-index "
+                           "cursor (%s); the index rebuilds on restart\n",
+                           strNameFlushError.c_str());
+            }
+            LogShutdownStep("name index", nStepStart);
+
+            if(idns) {
+                delete idns;
+                idns = NULL;
+            }
+            Finalise();
+            LogShutdownStep("wallet and databases", nStepStart);
         }
-        Finalise();
+        printf("Shutdown : complete in %" PRId64" ms\n", GetTimeMillis() - nShutdownStart);
         // Drop the pid file last, once the databases are flushed and the datadir lock is
         // about to go. Left behind, it names a process that has exited, so anything that
         // reads it to decide whether a node is still running gets a stale answer.

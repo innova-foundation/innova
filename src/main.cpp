@@ -18407,6 +18407,45 @@ FILE* AppendBlockFile(unsigned int& nFileRet)
     }
 }
 
+static CCriticalSection cs_BlockFilesUnsynced;
+static std::set<unsigned int> setBlockFilesUnsynced;
+bool fBlockFileSyncFailForTest = false;
+
+void NoteBlockFileWrite(unsigned int nFile, bool fCommitted)
+{
+    LOCK(cs_BlockFilesUnsynced);
+    if (fCommitted)
+        setBlockFilesUnsynced.erase(nFile);
+    else
+        setBlockFilesUnsynced.insert(nFile);
+}
+
+unsigned int BlockFilesUnsynced()
+{
+    LOCK(cs_BlockFilesUnsynced);
+    return setBlockFilesUnsynced.size();
+}
+
+// A file that fails stays listed, so the next call retries it.
+bool SyncBlockFiles()
+{
+    LOCK(cs_BlockFilesUnsynced);
+    for (std::set<unsigned int>::iterator it = setBlockFilesUnsynced.begin(); it != setBlockFilesUnsynced.end(); )
+    {
+        if (fBlockFileSyncFailForTest)
+            return false;
+        FILE* file = OpenBlockFile(*it, 0, "rb+");
+        if (!file)
+            return error("SyncBlockFiles() : cannot open block file %u", *it);
+        const bool fOk = FileCommit(file);
+        fclose(file);
+        if (!fOk)
+            return error("SyncBlockFiles() : fsync of block file %u failed", *it);
+        setBlockFilesUnsynced.erase(it++);
+    }
+    return true;
+}
+
 bool LoadBlockIndex(bool fAllowNew)
 {
     LOCK(cs_main);

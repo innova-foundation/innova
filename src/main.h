@@ -1295,6 +1295,12 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock);
 bool CheckDiskSpace(uint64_t nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");
 FILE* AppendBlockFile(unsigned int& nFileRet);
+// Block files with appended data not yet fsynced; SyncBlockFiles runs before every synced
+// index write.
+void NoteBlockFileWrite(unsigned int nFile, bool fCommitted);
+bool SyncBlockFiles();
+unsigned int BlockFilesUnsynced();
+extern bool fBlockFileSyncFailForTest;
 bool LoadBlockIndex(bool fAllowNew=true);
 void PrintBlockTree();
 CBlockIndex* FindBlockByHeight(int nHeight);
@@ -2977,8 +2983,8 @@ public:
 
         // Flush stdio buffers and commit to disk before returning
         fflush(fileout);
-        if (!IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0)
-            FileCommit(fileout);
+        const bool fCommit = !IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0;
+        NoteBlockFileWrite(nFileRet, fCommit && FileCommit(fileout));
 
         return true;
     }

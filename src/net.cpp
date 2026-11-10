@@ -3169,15 +3169,57 @@ void StartNode(void* parg)
     // DumpData();
 }
 
-bool StopNode()
+static const char* const apszThreadName[THREAD_MAX] = {
+    "ThreadSocketHandler",
+    "ThreadOpenConnections",
+    "ThreadMessageHandler",
+    "ThreadRPCListener",
+    "ThreadMapPort",
+    "ThreadDNSAddressSeed",
+    "ThreadOpenAddedConnections",
+    "ThreadDumpAddresses",
+    "ThreadsRPCServer",
+    "ThreadStakeMiner",
+    "ThreadTorNet",
+    "ThreadOnionSeed",
+    "ThreadFinalityVoter",
+    "ThreadMix",
+};
+
+std::string ThreadsStillRunning()
 {
+    std::string strNames;
+    for (int n = 0; n < THREAD_MAX; n++)
+    {
+        const int nRunning = vnThreadsRunning[n];
+        if (nRunning <= 0)
+            continue;
+        if (!strNames.empty())
+            strNames += ", ";
+        strNames += nRunning > 1 ? strprintf("%s x%d", apszThreadName[n], nRunning) : apszThreadName[n];
+    }
+    return strNames;
+}
+
+// 20 s for every thread, then 30 s more for handlers that may be inside a block or a request.
+static const int64_t STOPNODE_THREAD_WAIT_MS = 20 * 1000;
+static const int64_t STOPNODE_HANDLER_WAIT_MS = 30 * 1000;
+
+bool StopNodeThreads()
+{
+    static bool fWaited = false;
+    static bool fAllExited = false;
+    if (fWaited)
+        return fAllExited;
+    fWaited = true;
+
     printf("StopNode()\n");
     fShutdown = true;
     // Out of its wait now rather than at the 100 ms cap: the wait's mutex is a static, and a
     // handler still inside it when statics are destroyed at exit would touch a dead mutex.
     WakeMessageHandler();
     mempool.AddTransactionsUpdated(1);
-    int64_t nStart = GetTime();
+    const int64_t nStart = GetTimeMillis();
     if (semOutbound)
         for (int i=0; i<MAX_OUTBOUND_CONNECTIONS; i++)
             semOutbound->post();
@@ -3187,43 +3229,30 @@ bool StopNode()
         fAddressesInitialized = false;
     }
 
-    do
-    {
-        int nThreadsRunning = 0;
-        for (int n = 0; n < THREAD_MAX; n++)
-            nThreadsRunning += vnThreadsRunning[n];
-        if (nThreadsRunning == 0)
-            break;
-        if (GetTime() - nStart > 20)
-            break;
+    while (!ThreadsStillRunning().empty() && GetTimeMillis() - nStart < STOPNODE_THREAD_WAIT_MS)
         MilliSleep(20);
-    } while(true);
-    if (vnThreadsRunning[THREAD_SOCKETHANDLER] > 0) printf("ThreadSocketHandler still running\n");
-    if (vnThreadsRunning[THREAD_OPENCONNECTIONS] > 0) printf("ThreadOpenConnections still running\n");
-    if (vnThreadsRunning[THREAD_MESSAGEHANDLER] > 0) printf("ThreadMessageHandler still running\n");
-    if (vnThreadsRunning[THREAD_RPCLISTENER] > 0) printf("ThreadRPCListener still running\n");
-    if (vnThreadsRunning[THREAD_RPCHANDLER] > 0) printf("ThreadsRPCServer still running\n");
-#ifdef USE_UPNP
-    if (vnThreadsRunning[THREAD_UPNP] > 0) printf("ThreadMapPort still running\n");
-#endif
-    if (vnThreadsRunning[THREAD_DNSSEED] > 0) printf("ThreadDNSAddressSeed still running\n");
-    if (vnThreadsRunning[THREAD_ADDEDCONNECTIONS] > 0) printf("ThreadOpenAddedConnections still running\n");
-    if (vnThreadsRunning[THREAD_DUMPADDRESS] > 0) printf("ThreadDumpAddresses still running\n");
-    if (vnThreadsRunning[THREAD_STAKE_MINER] > 0) printf("ThreadStakeMiner still running\n");
-    if (vnThreadsRunning[THREAD_FINALITY_VOTER] > 0) printf("ThreadFinalityVoter still running\n");
     // Bounded: an RPC handler checks fShutdown only between requests, so a client that
     // connects and sends nothing holds the thread, and an unbounded wait here kept the
     // datadir lock held. Stragglers are left to the process exit.
-    const int64_t nHandlerDeadline = GetTime() + 30;
+    const int64_t nHandlerStart = GetTimeMillis();
     while ((vnThreadsRunning[THREAD_MESSAGEHANDLER] > 0 || vnThreadsRunning[THREAD_RPCHANDLER] > 0) &&
-           GetTime() < nHandlerDeadline)
+           GetTimeMillis() - nHandlerStart < STOPNODE_HANDLER_WAIT_MS)
         MilliSleep(20);
-    if (vnThreadsRunning[THREAD_MESSAGEHANDLER] > 0 || vnThreadsRunning[THREAD_RPCHANDLER] > 0)
-        printf("StopNode() : %d message and %d RPC handler(s) did not return in 30s; "
-               "exiting without them\n",
-               (int)vnThreadsRunning[THREAD_MESSAGEHANDLER],
-               (int)vnThreadsRunning[THREAD_RPCHANDLER]);
+
+    const std::string strLeft = ThreadsStillRunning();
+    fAllExited = strLeft.empty();
+    if (fAllExited)
+        printf("StopNode() : all threads exited in %" PRId64" ms\n", GetTimeMillis() - nStart);
+    else
+        printf("StopNode() : not exited after %" PRId64" ms: %s; exiting without them\n",
+               GetTimeMillis() - nStart, strLeft.c_str());
     MilliSleep(50);
+    return fAllExited;
+}
+
+bool StopNode()
+{
+    StopNodeThreads();
 
     // Retire peers here with all threads stopped; ~CNode during static destruction would
     // take locks owned by already-destroyed units.

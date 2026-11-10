@@ -1556,13 +1556,14 @@ bool RenameOver(boost::filesystem::path src, boost::filesystem::path dest)
 #endif /* WIN32 */
 }
 
-void FileCommit(FILE *fileout)
+bool FileCommit(FILE *fileout)
 {
-    fflush(fileout);                // harmless if redundantly called
+    if (fflush(fileout) != 0)       // harmless if redundantly called
+        return false;
 #ifdef WIN32
-    _commit(_fileno(fileout));
+    return _commit(_fileno(fileout)) == 0;
 #else
-    fsync(fileno(fileout));
+    return fsync(fileno(fileout)) == 0;
 #endif
 }
 
