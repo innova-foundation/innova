@@ -56,6 +56,11 @@ inline int64_t ReceiveFloodDrainWindow()
 }
 
 void AddOneShot(std::string strDest);
+// Fixed seeds are added after this many seconds with an empty address table or no outbound
+// peer, and again at the same interval while there is still none.
+static const int64_t FIXED_SEED_WAIT = 60;
+bool ShouldAddFixedSeeds(size_t nAddrman, int nOutbound, int64_t nSinceStart,
+                         int64_t nSinceLastAdd, bool fTestChain);
 bool OpenNetworkConnectionSimple(const CAddress& addrConnect, const char *strDest = NULL);
 bool RecvLine(SOCKET hSocket, std::string& strLine);
 bool GetMyExternalIP(CNetAddr& ipRet);

@@ -67,6 +67,8 @@ void ThreadOpenAddedConnections2(void* parg);
 void ThreadMapPort2(void* parg);
 #endif
 void ThreadDNSAddressSeed2(void* parg);
+
+extern bool fRegTest;
 bool OpenNetworkConnection(const CAddress& addrConnect, CSemaphoreGrant *grantOutbound = NULL, const char *strDest = NULL, bool fOneShot = false);
 
 struct ListenSocket {
@@ -2206,6 +2208,14 @@ void static ThreadStakeMiner(void* parg)
     printf("ThreadStakeMiner exiting, %d threads remaining\n", vnThreadsRunning[THREAD_STAKE_MINER]);
 }
 
+bool ShouldAddFixedSeeds(size_t nAddrman, int nOutbound, int64_t nSinceStart,
+                         int64_t nSinceLastAdd, bool fTestChain)
+{
+    if (fTestChain || nSinceStart <= FIXED_SEED_WAIT)
+        return false;
+    return (nAddrman == 0 || nOutbound == 0) && nSinceLastAdd > FIXED_SEED_WAIT;
+}
+
 void ThreadOpenConnections2(void* parg)
 {
     printf("ThreadOpenConnections started\n");
@@ -2233,6 +2243,7 @@ void ThreadOpenConnections2(void* parg)
 
     // Initiate network connections
     int64_t nStart = GetTime();
+    int64_t nLastFixedSeeds = 0;
     while (true)
     {
         ProcessOneShot();
@@ -2250,9 +2261,19 @@ void ThreadOpenConnections2(void* parg)
         if (fShutdown)
             return;
 
-        // Add seed nodes if IRC isn't working
-        if (addrman.size()==0 && (GetTime() - nStart > 60) && !fTestNet)
+        int nOutboundNow = 0;
         {
+            LOCK(cs_vNodes);
+            for (CNode* pnode : vNodes)
+                if (!pnode->fInbound)
+                    nOutboundNow++;
+        }
+
+        // Fixed seeds: an empty table, or a table that has produced no outbound peer.
+        if (ShouldAddFixedSeeds(addrman.size(), nOutboundNow, GetTime() - nStart,
+                                GetTime() - nLastFixedSeeds, fTestNet || fRegTest))
+        {
+            nLastFixedSeeds = GetTime();
             std::vector<CAddress> vAdd;
             for (unsigned int i = 0; i < ARRAYLEN(pnSeed); i++)
             {
@@ -2267,7 +2288,13 @@ void ThreadOpenConnections2(void* parg)
                 addr.nTime = GetTime()-GetRand(nOneWeek)-nOneWeek;
                 vAdd.push_back(addr);
             }
+            const bool fDial = addrman.size() > 0 && !vAdd.empty();
             addrman.Add(vAdd, CNetAddr("127.0.0.1"));
+            printf("Adding %u fixed seeds: outbound=%d addrman=%d\n", (unsigned int)vAdd.size(),
+                   nOutboundNow, addrman.size());
+            // A populated table may not select the seed for a long time: dial one directly.
+            if (fDial && OpenNetworkConnection(vAdd[GetRand(vAdd.size())], &grant))
+                continue;
         }
 
         //
