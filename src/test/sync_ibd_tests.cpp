@@ -581,4 +581,45 @@ BOOST_AUTO_TEST_CASE(peer_stats_do_not_expire_in_flight_requests)
     BOOST_CHECK(peer.node.setBlocksInFlight.count(hash));
 }
 
+BOOST_AUTO_TEST_CASE(sync_round_starts_below_half_a_window_with_the_peer_ahead)
+{
+    const int64_t nNow = 1000000;
+    BOOST_CHECK(ShouldStartSyncRound(0, 50000, 10000, 0, 0, nNow));
+    BOOST_CHECK(ShouldStartSyncRound(SYNC_ROUND_LOW_WATER - 1, 50000, 10000, 0, 0, nNow));
+    BOOST_CHECK(!ShouldStartSyncRound(SYNC_ROUND_LOW_WATER, 50000, 10000, 0, 0, nNow));
+    BOOST_CHECK(!ShouldStartSyncRound(MAX_BLOCKS_IN_FLIGHT_PER_PEER, 50000, 10000, 0, 0, nNow));
+    BOOST_CHECK_EQUAL(SYNC_ROUND_LOW_WATER, MAX_BLOCKS_IN_FLIGHT_PER_PEER / 2);
+}
+
+BOOST_AUTO_TEST_CASE(sync_round_not_started_when_pending_requests_cover_the_gap)
+{
+    const int64_t nNow = 1000000;
+    BOOST_CHECK(!ShouldStartSyncRound(0, 10000, 10000, 0, 0, nNow));
+    BOOST_CHECK(!ShouldStartSyncRound(0, 9000, 10000, 0, 0, nNow));
+    BOOST_CHECK(!ShouldStartSyncRound(0, 10000 + SYNC_ROUND_MARGIN, 10000, 0, 0, nNow));
+    BOOST_CHECK(ShouldStartSyncRound(0, 10001 + SYNC_ROUND_MARGIN, 10000, 0, 0, nNow));
+    BOOST_CHECK(!ShouldStartSyncRound(20, 10020 + SYNC_ROUND_MARGIN, 10000, 0, 0, nNow));
+    BOOST_CHECK(ShouldStartSyncRound(20, 10021 + SYNC_ROUND_MARGIN, 10000, 0, 0, nNow));
+}
+
+BOOST_AUTO_TEST_CASE(sync_round_interval_doubles_while_the_height_stands_still)
+{
+    BOOST_CHECK_EQUAL(SyncRoundInterval(0), SYNC_ROUND_INTERVAL);
+    BOOST_CHECK_EQUAL(SyncRoundInterval(1), 2 * SYNC_ROUND_INTERVAL);
+    BOOST_CHECK_EQUAL(SyncRoundInterval(2), 4 * SYNC_ROUND_INTERVAL);
+    BOOST_CHECK_EQUAL(SyncRoundInterval(5), SYNC_ROUND_INTERVAL_MAX);
+    BOOST_CHECK_EQUAL(SyncRoundInterval(1000), SYNC_ROUND_INTERVAL_MAX);
+    BOOST_CHECK_EQUAL(SyncRoundInterval(-1), SYNC_ROUND_INTERVAL);
+    for (int i = 0; i < 20; i++)
+        BOOST_CHECK(SyncRoundInterval(i) <= SyncRoundInterval(i + 1));
+
+    const int64_t nLast = 1000000;
+    BOOST_CHECK(!ShouldStartSyncRound(0, 50000, 10000, nLast, 0, nLast + SYNC_ROUND_INTERVAL - 1));
+    BOOST_CHECK(ShouldStartSyncRound(0, 50000, 10000, nLast, 0, nLast + SYNC_ROUND_INTERVAL));
+    BOOST_CHECK(!ShouldStartSyncRound(0, 50000, 10000, nLast, 3, nLast + SYNC_ROUND_INTERVAL));
+    BOOST_CHECK(ShouldStartSyncRound(0, 50000, 10000, nLast, 3, nLast + SyncRoundInterval(3)));
+    BOOST_CHECK(!ShouldStartSyncRound(0, 50000, 10000, nLast, 16, nLast + SYNC_ROUND_INTERVAL_MAX - 1));
+    BOOST_CHECK(ShouldStartSyncRound(0, 50000, 10000, nLast, 16, nLast + SYNC_ROUND_INTERVAL_MAX));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

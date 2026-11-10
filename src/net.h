@@ -525,6 +525,11 @@ public:
     // Chain height at this peer's last stall recovery; unchanged at the next one means
     // answered headers brought nothing, and getblocks is used as well.
     int nStallRecoveryHeight;
+    // Last sync round asked from this node's best block: time, chain height then, and the
+    // count of consecutive rounds that began at an unchanged height.
+    int64_t nSyncRoundSent;
+    int nSyncRoundHeight;
+    int nSyncRoundIdle;
     // Requests this peer let expire, with their request time, released once per pass.
     std::vector<std::pair<uint256, int64_t> > vExpiredBlockRequests;
 
@@ -587,6 +592,9 @@ public:
         nGetHeadersFirstSent = 0;
         fGetHeadersOutstanding = false;
         nStallRecoveryHeight = -1;
+        nSyncRoundSent = 0;
+        nSyncRoundHeight = -1;
+        nSyncRoundIdle = 0;
         nDAGHeadersRequestMs = 0;
         fDAGHeadersExhausted = false;
         nDAGHeadersServeTokens = 0;

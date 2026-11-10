@@ -19146,6 +19146,27 @@ bool MergeHeaderFetchRun(std::vector<uint256>& vQueue, size_t& nNext, int& nTail
     return true;
 }
 
+int64_t SyncRoundInterval(int nIdleRounds)
+{
+    if (nIdleRounds <= 0)
+        return SYNC_ROUND_INTERVAL;
+    if (nIdleRounds >= 5)
+        return SYNC_ROUND_INTERVAL_MAX;
+    return std::min(SYNC_ROUND_INTERVAL << nIdleRounds, SYNC_ROUND_INTERVAL_MAX);
+}
+
+bool ShouldStartSyncRound(size_t nPending, int nPeerHeight, int nOurHeight, int64_t nLastRound,
+                          int nIdleRounds, int64_t nNow)
+{
+    if (nPending >= SYNC_ROUND_LOW_WATER)
+        return false;
+    // Pending requests already cover that much of the gap; the margin keeps a node at the
+    // tip from asking on every announced block.
+    if ((int64_t)nPeerHeight <= (int64_t)nOurHeight + (int64_t)nPending + SYNC_ROUND_MARGIN)
+        return false;
+    return nNow - nLastRound >= SyncRoundInterval(nIdleRounds);
+}
+
 void ReleaseExpiredBlockRequests(CNode* pnode)
 {
     if (pnode->vExpiredBlockRequests.empty())
@@ -21239,6 +21260,46 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                     const CBlockLocator locBest(pindexBest);
                     vHave.insert(vHave.end(), locBest.GetHave().begin(), locBest.GetHave().end());
                     pto->PushGetHeaders(CBlockLocator(vHave), uint256(0));
+                }
+            }
+        }
+
+        // The next round, from this node's best block, once this peer's pending requests fall
+        // under half a window. The serving side's continuation inv is not waited on.
+        if (!fGapGated && !fImporting && !fReindex && !fSPVMode)
+        {
+            const int64_t nSecs = nNow / 1000000;
+            size_t nPending = pto->setBlocksInFlight.size() +
+                              (pto->vHeaderFetch.size() -
+                               std::min(pto->nHeaderFetchNext, pto->vHeaderFetch.size()));
+            for (std::multimap<int64_t, CInv>::const_iterator it = pto->mapAskFor.begin();
+                 nPending < SYNC_ROUND_LOW_WATER && it != pto->mapAskFor.end() && it->first <= nNow; ++it)
+                if (it->second.type == MSG_BLOCK || it->second.type == MSG_FILTERED_BLOCK)
+                    nPending++;
+            const bool fUnanswered = HeadersRequestUnanswered(pto->fGetHeadersOutstanding,
+                                                              pto->nGetHeadersFirstSent, nSecs);
+            const bool fOpen = HeadersRequestOpen(pto->fGetHeadersOutstanding,
+                                                  pto->nGetHeadersSent, nSecs);
+            if ((fUnanswered || !fOpen) &&
+                ShouldStartSyncRound(nPending, std::max(pto->nBestKnownHeight, pto->nChainHeight),
+                                     nBestHeight, pto->nSyncRoundSent, pto->nSyncRoundIdle, nSecs))
+            {
+                TRY_LOCK(cs_main, lockMain);
+                if (lockMain && pindexBest != NULL)
+                {
+                    pto->nSyncRoundIdle = pto->nSyncRoundHeight == pindexBest->nHeight ?
+                                          std::min(pto->nSyncRoundIdle + 1, 16) : 0;
+                    pto->nSyncRoundHeight = pindexBest->nHeight;
+                    pto->nSyncRoundSent = nSecs;
+                    if (fDebug)
+                        printf("sync round: from %d pending=%u idle=%d %s peer=%d\n",
+                               pindexBest->nHeight, (unsigned int)nPending, pto->nSyncRoundIdle,
+                               fUnanswered ? "getblocks" : "getheaders", (int)pto->GetId());
+                    // getblocks for a peer that leaves getheaders unanswered.
+                    if (fUnanswered)
+                        pto->PushGetBlocks(pindexBest, uint256(0));
+                    if (!fOpen)
+                        pto->PushGetHeaders(CBlockLocator(pindexBest), uint256(0));
                 }
             }
         }

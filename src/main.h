@@ -1573,6 +1573,17 @@ bool ShouldExtendHeaderFetch(size_t nQueued, size_t nNext, int nTailHeight, int 
 bool MergeHeaderFetchRun(std::vector<uint256>& vQueue, size_t& nNext, int& nTailHeight,
                          const uint256& hashRunParent, bool fParentIndexed,
                          const std::vector<uint256>& vRun, int nRunTailHeight);
+// A peer ahead of this node is asked for its next round from this node's best block once fewer
+// than SYNC_ROUND_LOW_WATER block requests are pending with it and the peer is more than
+// SYNC_ROUND_MARGIN blocks past what they cover. A round begun at the height of
+// the one before doubles the wait, from SYNC_ROUND_INTERVAL to SYNC_ROUND_INTERVAL_MAX seconds.
+static const size_t SYNC_ROUND_LOW_WATER = MAX_BLOCKS_IN_FLIGHT_PER_PEER / 2;
+static const int SYNC_ROUND_MARGIN = 2;
+static const int64_t SYNC_ROUND_INTERVAL = 2;
+static const int64_t SYNC_ROUND_INTERVAL_MAX = 60;
+int64_t SyncRoundInterval(int nIdleRounds);
+bool ShouldStartSyncRound(size_t nPending, int nPeerHeight, int nOurHeight, int64_t nLastRound,
+                          int nIdleRounds, int64_t nNow);
 void PrecheckHeaders(const std::vector<CBlock>& vHeaders, std::vector<uint256>& vHashOut,
                      std::vector<char>& vPowOkOut);
 bool ScanPeersForCatchup(const std::vector<CNode*>& vPeers, int64_t nNow, int nHeight,
