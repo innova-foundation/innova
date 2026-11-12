@@ -2096,9 +2096,20 @@ void ThreadDNSAddressSeed2(void* parg)
     {
         printf("ThreadDNSAddressSeed started\n");
         printf("Loading addresses from DNS seeds (could take a while)\n");
-        printf("%d addresses found from DNS seeds\n", QueryDNSSeeds());
+        vnThreadsRunning[THREAD_DNSSEED]--;
+        const int nFirst = QueryDNSSeeds();
+        vnThreadsRunning[THREAD_DNSSEED]++;
+        if (fShutdown)
+            return;
+        printf("%d addresses found from DNS seeds\n", nFirst);
 
         if (fRegTest || (mapArgs.count("-connect") && mapMultiArgs["-connect"].size() > 0))
+            return;
+
+        // No repeated clearnet lookups behind a proxy or with clearnet limited.
+        proxyType proxy;
+        if (!HaveNameProxy() && (GetProxy(NET_IPV4, proxy) || GetProxy(NET_IPV6, proxy) ||
+                                 (IsLimited(NET_IPV4) && IsLimited(NET_IPV6))))
             return;
 
         // Asked again, with a doubling delay, while the node has fewer than two outbound peers.
