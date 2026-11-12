@@ -797,7 +797,7 @@ private:
 };
 
 void InitIBDBatching();
-bool FlushIBDBatch();
+bool FlushIBDBatch(bool fForWallet = false);
 // Tests: force the flush to fail, and replace the shutdown on failure
 extern bool fIBDFlushFailForTest;
 extern void (*pIBDFlushFailed)(const std::string&);

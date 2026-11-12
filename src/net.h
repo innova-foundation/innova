@@ -68,6 +68,7 @@ int64_t NextDNSSeedRetryDelay(int64_t nDelay);
 bool ShouldRetryDNSSeed(int nOutbound);
 bool ShouldAddFixedSeeds(size_t nAddrman, int nOutbound, int64_t nSinceStart,
                          int64_t nSinceLastAdd, bool fTestChain);
+bool FixedSeedAllowed(const CNetAddr& addr);
 bool OpenNetworkConnectionSimple(const CAddress& addrConnect, const char *strDest = NULL);
 bool RecvLine(SOCKET hSocket, std::string& strLine);
 bool GetMyExternalIP(CNetAddr& ipRet);
@@ -472,6 +473,7 @@ public:
     int64_t nLastHeightUpdate;
     bool fStartSync;
     int64_t nLastBlockRecv;
+    int64_t nLastBlockDelivered; // accepted block deliveries only
     int64_t nLastBlockCatchupTime;
     int64_t nRecvFloodHardStart;
     int64_t nLastRecvFloodLog;
@@ -618,6 +620,7 @@ public:
         nLastHeightUpdate = 0;
         fStartSync = false;
         nLastBlockRecv = 0;
+        nLastBlockDelivered = 0;
         nLastBlockCatchupTime = 0;
         nRecvFloodHardStart = 0;
         nLastRecvFloodLog = 0;

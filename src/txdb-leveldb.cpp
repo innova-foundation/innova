@@ -312,7 +312,7 @@ void (*pIBDFlushFailed)(const std::string&) = AbortOnFlushFailure;
 
 // An empty synced write fsyncs the log, and every unsynced commit before it.
 // False (and the node shuts down) if the chain could not be made durable.
-bool FlushIBDBatch()
+bool FlushIBDBatch(bool fForWallet)
 {
     if (!fIBDBatchPending)
         return true;
@@ -324,9 +324,25 @@ bool FlushIBDBatch()
         leveldb::WriteOptions writeOptions;
         writeOptions.sync = true;
         leveldb::WriteBatch batch;
-        leveldb::Status status = fIBDFlushFailForTest ? leveldb::Status::IOError("injected")
-                                 : !SyncBlockFiles() ? leveldb::Status::IOError("block file sync failed")
-                                                     : txdb->Write(writeOptions, &batch);
+        leveldb::Status status;
+        {
+            // Held through the write: no block lands in the index between the file sync and it.
+            CCriticalBlock lockFiles(BlockFilesUnsyncedLock(), "cs_BlockFilesUnsynced", __FILE__, __LINE__);
+            if (fIBDFlushFailForTest)
+                status = leveldb::Status::IOError("injected");
+            else if (!SyncBlockFiles())
+            {
+                // The index stays pending; a wallet write does not depend on block files.
+                if (fForWallet)
+                {
+                    printf("FlushIBDBatch: block files could not be synced; index left pending\n");
+                    return true;
+                }
+                status = leveldb::Status::IOError("block file sync failed");
+            }
+            else
+                status = txdb->Write(writeOptions, &batch);
+        }
         if (!status.ok())
         {
             pIBDFlushFailed("FlushIBDBatch: block database sync failed: " + status.ToString());
@@ -587,18 +603,22 @@ bool CTxDB::TxnCommit(bool fSync)
     if (!activeBatch)
         return false;
 
-    // Block data first: a synced write makes every earlier index entry durable.
-    if (fSync && !SyncBlockFiles())
+    // Block data first: a synced write makes every earlier index entry durable. The lock keeps
+    // a block written after the file sync from landing in the index before this write.
+    leveldb::Status status;
     {
-        delete activeBatch;
-        activeBatch = NULL;
-        printf("LevelDB batch commit refused: block files could not be synced\n");
-        return false;
+        CCriticalBlock lockFiles(BlockFilesUnsyncedLock(), "cs_BlockFilesUnsynced", __FILE__, __LINE__);
+        if (fSync && !SyncBlockFiles())
+        {
+            delete activeBatch;
+            activeBatch = NULL;
+            printf("LevelDB batch commit refused: block files could not be synced\n");
+            return false;
+        }
+        leveldb::WriteOptions writeOptions;
+        writeOptions.sync = fSync;
+        status = pdb->Write(writeOptions, activeBatch);
     }
-
-    leveldb::WriteOptions writeOptions;
-    writeOptions.sync = fSync;
-    leveldb::Status status = pdb->Write(writeOptions, activeBatch);
     delete activeBatch;
     activeBatch = NULL;
     if (!status.ok()) {

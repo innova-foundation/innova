@@ -1295,8 +1295,10 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock);
 bool CheckDiskSpace(uint64_t nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");
 FILE* AppendBlockFile(unsigned int& nFileRet);
-// Block files with appended data not yet fsynced; SyncBlockFiles runs before every synced
-// index write.
+// Block files with appended data not yet fsynced. A synced index write holds
+// BlockFilesUnsyncedLock() from SyncBlockFiles through the write, and a block is noted before
+// its index entry is committed. Not covered: a leveldb compaction of unsynced entries.
+CCriticalSection& BlockFilesUnsyncedLock();
 void NoteBlockFileWrite(unsigned int nFile, bool fCommitted);
 bool SyncBlockFiles();
 unsigned int BlockFilesUnsynced();
@@ -1588,6 +1590,12 @@ static const int SYNC_ROUND_MARGIN = 2;
 static const int64_t SYNC_ROUND_INTERVAL = 2;
 static const int64_t SYNC_ROUND_INTERVAL_MAX = 60;
 int64_t SyncRoundInterval(int nIdleRounds);
+// A round is idle when this node's height or this peer's deliveries did not advance since the last.
+// From SYNC_ROUND_CLAIM_IDLE idle rounds, with no block from the peer in SYNC_ROUND_INTERVAL_MAX,
+// the peer's version height no longer starts rounds.
+static const int SYNC_ROUND_CLAIM_IDLE = 2;
+int NextSyncRoundIdle(int nIdleRounds, bool fHeightUnchanged, bool fPeerDelivered);
+int SyncRoundPeerHeight(int nBestKnownHeight, int nChainHeight, int nIdleRounds, bool fRecentDelivery);
 bool ShouldStartSyncRound(size_t nPending, int nPeerHeight, int nOurHeight, int64_t nLastRound,
                           int nIdleRounds, int64_t nNow);
 void PrecheckHeaders(const std::vector<CBlock>& vHeaders, std::vector<uint256>& vHashOut,
@@ -1601,6 +1609,8 @@ bool IsSyncStalled(bool fPeerAhead, bool fStaleInFlight, int64_t nSincePeerBlock
 // the most recent block delivery first and the fewest requests in flight on a tie.
 CNode* SelectBlockReassignPeer(const std::vector<CNode*>& vPeers, const CNode* pnodeStalled,
                                int nHeight);
+unsigned int ReassignStaleBlockRequests(CNode* pnodeStalled, const std::vector<uint256>& vStale,
+                                        int nHeight, int64_t nNow, int& nToPeer);
 bool ScanPeersForCatchup(const std::vector<CNode*>& vPeers, int64_t nNow, int nHeight,
                          int& nFreshPeerHeight, int64_t& nFreshPeerLastBlockRecv);
 std::string GetWarnings(std::string strFor);

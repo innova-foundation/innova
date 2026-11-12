@@ -2063,6 +2063,8 @@ static int QueryDNSSeeds()
     }
 
     for (unsigned int seed_idx = 0; seed_idx < nSeeds; seed_idx++) {
+        if (fShutdown)
+            break;
         if (HaveNameProxy()) {
             AddOneShot(seeds[seed_idx][1]);
         } else {
@@ -2079,6 +2081,9 @@ static int QueryDNSSeeds()
                     found++;
                 }
             }
+            // A lookup has no timeout and is not waited on at shutdown.
+            if (fShutdown)
+                break;
             addrman.Add(vAdd, CNetAddr(seeds[seed_idx][0], true));
         }
     }
@@ -2120,8 +2125,11 @@ void ThreadDNSAddressSeed2(void* parg)
                 nDelay = 0;
                 continue;
             }
+            vnThreadsRunning[THREAD_DNSSEED]--;
+            const int nFound = QueryDNSSeeds();
+            vnThreadsRunning[THREAD_DNSSEED]++;
             printf("DNS seed retry: outbound=%d, %d addresses found, next in %" PRId64"s\n",
-                   nOutbound, QueryDNSSeeds(), NextDNSSeedRetryDelay(nDelay));
+                   nOutbound, nFound, NextDNSSeedRetryDelay(nDelay));
         }
     }
 };
@@ -2259,6 +2267,12 @@ bool ShouldAddFixedSeeds(size_t nAddrman, int nOutbound, int64_t nSinceStart,
     return (nAddrman == 0 || nOutbound == 0) && nSinceLastAdd > FIXED_SEED_WAIT;
 }
 
+// A fixed seed is added or dialled only on a network the node may reach directly.
+bool FixedSeedAllowed(const CNetAddr& addr)
+{
+    return !fNativeTor && addr.IsRoutable() && !IsLimited(addr);
+}
+
 void ThreadOpenConnections2(void* parg)
 {
     printf("ThreadOpenConnections started\n");
@@ -2329,15 +2343,19 @@ void ThreadOpenConnections2(void* parg)
                 memcpy(&ip, &pnSeed[i], sizeof(ip));
                 CAddress addr(CService(ip, GetDefaultPort()));
                 addr.nTime = GetTime()-GetRand(nOneWeek)-nOneWeek;
-                vAdd.push_back(addr);
+                if (FixedSeedAllowed(addr))
+                    vAdd.push_back(addr);
             }
-            const bool fDial = addrman.size() > 0 && !vAdd.empty();
-            addrman.Add(vAdd, CNetAddr("127.0.0.1"));
-            printf("Adding %u fixed seeds: outbound=%d addrman=%d\n", (unsigned int)vAdd.size(),
-                   nOutboundNow, addrman.size());
-            // A populated table may not select the seed for a long time: dial one directly.
-            if (fDial && OpenNetworkConnection(vAdd[GetRand(vAdd.size())], &grant))
-                continue;
+            if (!vAdd.empty())
+            {
+                const bool fDial = addrman.size() > 0;
+                addrman.Add(vAdd, CNetAddr("127.0.0.1"));
+                printf("Adding %u fixed seeds: outbound=%d addrman=%d\n", (unsigned int)vAdd.size(),
+                       nOutboundNow, addrman.size());
+                // A populated table may not select the seed for a long time: dial one directly.
+                if (fDial && OpenNetworkConnection(vAdd[GetRand(vAdd.size())], &grant))
+                    continue;
+            }
         }
 
         //
@@ -3204,13 +3222,23 @@ std::string ThreadsStillRunning()
 // 20 s for every thread, then 30 s more for handlers that may be inside a block or a request.
 static const int64_t STOPNODE_THREAD_WAIT_MS = 20 * 1000;
 static const int64_t STOPNODE_HANDLER_WAIT_MS = 30 * 1000;
+static const int64_t STOPNODE_RECHECK_WAIT_MS = 5 * 1000;
+static bool fNodesLeaked = false;
 
 bool StopNodeThreads()
 {
     static bool fWaited = false;
-    static bool fAllExited = false;
     if (fWaited)
-        return fAllExited;
+    {
+        // Recounted: a thread spawned after the first wait is counted here.
+        const int64_t nRecheck = GetTimeMillis();
+        while (!ThreadsStillRunning().empty() && GetTimeMillis() - nRecheck < STOPNODE_RECHECK_WAIT_MS)
+            MilliSleep(20);
+        const std::string strLeft = ThreadsStillRunning();
+        if (!strLeft.empty())
+            printf("StopNode() : still running: %s\n", strLeft.c_str());
+        return strLeft.empty();
+    }
     fWaited = true;
 
     printf("StopNode()\n");
@@ -3240,7 +3268,7 @@ bool StopNodeThreads()
         MilliSleep(20);
 
     const std::string strLeft = ThreadsStillRunning();
-    fAllExited = strLeft.empty();
+    const bool fAllExited = strLeft.empty();
     if (fAllExited)
         printf("StopNode() : all threads exited in %" PRId64" ms\n", GetTimeMillis() - nStart);
     else
@@ -3252,7 +3280,13 @@ bool StopNodeThreads()
 
 bool StopNode()
 {
-    StopNodeThreads();
+    if (!StopNodeThreads())
+    {
+        // A straggler may still use a peer: peers and sockets are left to the process exit.
+        fNodesLeaked = true;
+        printf("StopNode() : threads still running; %u peers left allocated\n", (unsigned int)vNodes.size());
+        return false;
+    }
 
     // Retire peers here with all threads stopped; ~CNode during static destruction would
     // take locks owned by already-destroyed units.
@@ -3289,6 +3323,8 @@ public:
     }
     ~CNetCleanup()
     {
+        if (fNodesLeaked)
+            return;
         // Close sockets
         for (CNode* pnode : vNodes)
             if (pnode->hSocket != INVALID_SOCKET)

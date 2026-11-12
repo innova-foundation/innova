@@ -1123,11 +1123,17 @@ bool Finalise()
                strLocatorError.c_str());
 
     bitdb.Flush(false);
-    StopNode();
+    const bool fThreadsExited = StopNode();
     bitdb.Flush(true);
     // A start refused the lock is looking at the running node's pid file, not its own.
     if (fDataDirLockHeld)
         fs::remove(GetPidFile());
+    // A thread still running may wake into the wallet or the index: both are left to the exit.
+    if (!fThreadsExited)
+    {
+        printf("Finalise() : node threads still running; wallet and index left open\n");
+        return false;
+    }
     CWallet* pwalletDel = pwalletMain;
     pwalletMain = NULL;
     UnregisterWallet(pwalletDel);
@@ -17781,7 +17787,7 @@ static bool RepairBlockData(const CBlock& block, CBlockIndex* pindex)
             return error("RepairBlockData() : seek failed in block file %u", pindex->nFile);
         fileout << FLATDATA(pchMessageStart) << nSize;
         fileout << block;
-        FileCommit(fileout);
+        NoteBlockFileWrite(pindex->nFile, FileCommit(fileout));
     }
     CBlock check;
     if (!check.ReadFromDisk(pindex) || check.GetHash() != hash)
@@ -18408,6 +18414,7 @@ FILE* AppendBlockFile(unsigned int& nFileRet)
 }
 
 static CCriticalSection cs_BlockFilesUnsynced;
+CCriticalSection& BlockFilesUnsyncedLock() { return cs_BlockFilesUnsynced; }
 static std::set<unsigned int> setBlockFilesUnsynced;
 bool fBlockFileSyncFailForTest = false;
 
@@ -19194,6 +19201,21 @@ int64_t SyncRoundInterval(int nIdleRounds)
     return std::min(SYNC_ROUND_INTERVAL << nIdleRounds, SYNC_ROUND_INTERVAL_MAX);
 }
 
+int NextSyncRoundIdle(int nIdleRounds, bool fHeightUnchanged, bool fPeerDelivered)
+{
+    if (fHeightUnchanged || !fPeerDelivered)
+        return std::min(nIdleRounds + 1, 16);
+    return 0;
+}
+
+int SyncRoundPeerHeight(int nBestKnownHeight, int nChainHeight, int nIdleRounds, bool fRecentDelivery)
+{
+    // A claimed height counts only until rounds go idle with no recent delivery from the peer.
+    if (nIdleRounds >= SYNC_ROUND_CLAIM_IDLE && !fRecentDelivery)
+        return nBestKnownHeight;
+    return std::max(nBestKnownHeight, nChainHeight);
+}
+
 bool ShouldStartSyncRound(size_t nPending, int nPeerHeight, int nOurHeight, int64_t nLastRound,
                           int nIdleRounds, int64_t nNow)
 {
@@ -19229,8 +19251,8 @@ CNode* SelectBlockReassignPeer(const std::vector<CNode*>& vPeers, const CNode* p
             continue;
         if (pnode->setBlocksInFlight.size() >= MAX_BLOCKS_IN_FLIGHT_PER_PEER)
             continue;
-        if (pnodeBest == NULL || pnode->nLastBlockRecv > pnodeBest->nLastBlockRecv ||
-            (pnode->nLastBlockRecv == pnodeBest->nLastBlockRecv &&
+        if (pnodeBest == NULL || pnode->nLastBlockDelivered > pnodeBest->nLastBlockDelivered ||
+            (pnode->nLastBlockDelivered == pnodeBest->nLastBlockDelivered &&
              pnode->setBlocksInFlight.size() < pnodeBest->setBlocksInFlight.size()))
             pnodeBest = pnode;
     }
@@ -19238,13 +19260,16 @@ CNode* SelectBlockReassignPeer(const std::vector<CNode*>& vPeers, const CNode* p
 }
 
 // Hands a stalled peer's released requests to another peer. Returns the number queued.
-static unsigned int ReassignStaleBlockRequests(CNode* pnodeStalled, const std::vector<uint256>& vStale,
-                                               int nHeight, int64_t nNow, int& nToPeer)
+// Runs under pto->cs_vSend, so cs_vNodes is only tried: other threads take it before cs_vSend.
+unsigned int ReassignStaleBlockRequests(CNode* pnodeStalled, const std::vector<uint256>& vStale,
+                                        int nHeight, int64_t nNow, int& nToPeer)
 {
     nToPeer = -1;
     if (vStale.empty())
         return 0;
-    LOCK(cs_vNodes);
+    TRY_LOCK(cs_vNodes, lockNodes);
+    if (!lockNodes)
+        return 0;
     CNode* pnodeTo = SelectBlockReassignPeer(vNodes, pnodeStalled, nHeight);
     if (pnodeTo == NULL)
         return 0;
@@ -20246,6 +20271,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         if (fAccepted)
         {
             pfrom->nLastBlockRecv = GetTime();
+            pfrom->nLastBlockDelivered = pfrom->nLastBlockRecv;
             std::map<uint256, CBlockIndex*>::iterator miAccepted = mapBlockIndex.find(hashBlock);
             if (miAccepted != mapBlockIndex.end())
                 pfrom->UpdateBestKnownBlock(miAccepted->second->nHeight, hashBlock);
@@ -21390,14 +21416,21 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             const bool fOpen = HeadersRequestOpen(pto->fGetHeadersOutstanding,
                                                   pto->nGetHeadersSent, nSecs);
             if ((fUnanswered || !fOpen) &&
-                ShouldStartSyncRound(nPending, std::max(pto->nBestKnownHeight, pto->nChainHeight),
+                ShouldStartSyncRound(nPending,
+                                     SyncRoundPeerHeight(pto->nBestKnownHeight, pto->nChainHeight,
+                                                         pto->nSyncRoundIdle,
+                                                         nSecs - pto->nLastBlockDelivered <=
+                                                             SYNC_ROUND_INTERVAL_MAX),
                                      nBestHeight, pto->nSyncRoundSent, pto->nSyncRoundIdle, nSecs))
             {
                 TRY_LOCK(cs_main, lockMain);
                 if (lockMain && pindexBest != NULL)
                 {
-                    pto->nSyncRoundIdle = pto->nSyncRoundHeight == pindexBest->nHeight ?
-                                          std::min(pto->nSyncRoundIdle + 1, 16) : 0;
+                    const bool fFirst = pto->nSyncRoundSent == 0;
+                    pto->nSyncRoundIdle = fFirst ? 0 :
+                        NextSyncRoundIdle(pto->nSyncRoundIdle,
+                                          pto->nSyncRoundHeight == pindexBest->nHeight,
+                                          pto->nLastBlockDelivered >= pto->nSyncRoundSent);
                     pto->nSyncRoundHeight = pindexBest->nHeight;
                     pto->nSyncRoundSent = nSecs;
                     if (fDebug)
