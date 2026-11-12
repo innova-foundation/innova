@@ -13,6 +13,9 @@
 #include "util.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <map>
 #include <set>
 #include <string>
@@ -801,10 +804,10 @@ BOOST_AUTO_TEST_CASE(stale_requests_move_to_a_peer_that_is_ahead_and_delivering)
     idle.node.nChainHeight = nHeight + 500;
     busy.node.nBestKnownHeight = nHeight + 500;
     const int64_t nNow = GetTime();
-    behind.node.nLastBlockRecv = nNow;
-    full.node.nLastBlockRecv = nNow;
-    idle.node.nLastBlockRecv = nNow - 100;
-    busy.node.nLastBlockRecv = nNow - 1;
+    behind.node.nLastBlockDelivered = nNow;
+    full.node.nLastBlockDelivered = nNow;
+    idle.node.nLastBlockDelivered = nNow - 100;
+    busy.node.nLastBlockDelivered = nNow - 1;
     for (size_t i = 0; i < MAX_BLOCKS_IN_FLIGHT_PER_PEER; i++)
         full.node.setBlocksInFlight.insert(uint256((uint64_t)(0x6e0b0001ull + i)));
 
@@ -821,11 +824,80 @@ BOOST_AUTO_TEST_CASE(stale_requests_move_to_a_peer_that_is_ahead_and_delivering)
     vPeers.push_back(&busy.node);
     BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &busy.node);
     // On a tie, the fewest requests in flight.
-    idle.node.nLastBlockRecv = busy.node.nLastBlockRecv;
+    idle.node.nLastBlockDelivered = busy.node.nLastBlockDelivered;
     busy.node.setBlocksInFlight.insert(uint256((uint64_t)0x6e0b1001ull));
     BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &idle.node);
     idle.node.fDisconnect = true;
     BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &busy.node);
+}
+
+// Run under the stalled peer's cs_vSend while another thread holds cs_vNodes and waits on that
+// cs_vSend: the reassignment must not block on cs_vNodes.
+BOOST_AUTO_TEST_CASE(reassign_does_not_wait_on_vnodes_under_send_lock)
+{
+    CScopedSyncState state;
+    ScopedVNodes nodes;
+    TestPeer stalled(21139), other(21140);
+    nodes.Join(stalled.node);
+    nodes.Join(other.node);
+    other.node.nChainHeight = nBestHeight + 500;
+    const std::vector<uint256> vStale(1, uint256((uint64_t)0x6e0e0001ull));
+
+    std::atomic<bool> fHolding(false), fRelease(false), fGotSend(false);
+    std::thread holder([&]() {
+        LOCK(cs_vNodes);
+        fHolding = true;
+        while (!fRelease)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        TRY_LOCK(stalled.node.cs_vSend, lockSend);
+        fGotSend = lockSend;
+    });
+    while (!fHolding)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    std::atomic<bool> fDone(false);
+    unsigned int nQueued = 1;
+    int nTo = 0;
+    std::thread worker([&]() {
+        LOCK(stalled.node.cs_vSend);
+        nQueued = ReassignStaleBlockRequests(&stalled.node, vStale, nBestHeight, GetTime(), nTo);
+        fDone = true;
+    });
+    for (int i = 0; i < 400 && !fDone; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const bool fReturned = fDone;
+    fRelease = true;
+    holder.join();
+    worker.join();
+    BOOST_CHECK_MESSAGE(fReturned, "the reassignment blocked on cs_vNodes under cs_vSend");
+    BOOST_CHECK_EQUAL(nQueued, 0U);
+    BOOST_CHECK_EQUAL(nTo, -1);
+
+    // Uncontended, the same call queues the request.
+    {
+        LOCK(stalled.node.cs_vSend);
+        nQueued = ReassignStaleBlockRequests(&stalled.node, vStale, nBestHeight, GetTime(), nTo);
+    }
+    BOOST_CHECK_EQUAL(nQueued, 1U);
+    BOOST_CHECK_EQUAL(nTo, (int)other.node.GetId());
+}
+
+// A stall recovery stamps nLastBlockRecv; only an accepted delivery ranks a peer.
+BOOST_AUTO_TEST_CASE(reassign_rank_ignores_stall_recovery_stamp)
+{
+    TestPeer stalled(21141), recovered(21142), healthy(21143);
+    const int nHeight = 1000;
+    recovered.node.nChainHeight = nHeight + 500;
+    healthy.node.nChainHeight = nHeight + 500;
+    const int64_t nNow = GetTime();
+    recovered.node.nLastBlockRecv = nNow;
+    recovered.node.nLastBlockDelivered = nNow - 200;
+    healthy.node.nLastBlockRecv = nNow - 50;
+    healthy.node.nLastBlockDelivered = nNow - 50;
+    std::vector<CNode*> vPeers;
+    vPeers.push_back(&recovered.node);
+    vPeers.push_back(&healthy.node);
+    BOOST_CHECK(SelectBlockReassignPeer(vPeers, &stalled.node, nHeight) == &healthy.node);
 }
 
 // A stalled peer's stale request is released and queued on the other peer that is ahead;

@@ -4,6 +4,9 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
+#include <thread>
+
 #include "checkpoints.h"
 #include "init.h"
 #include "main.h"
@@ -214,13 +217,32 @@ BOOST_AUTO_TEST_CASE(a_bdb_write_fsyncs_the_pending_ibd_batch_first)
 static std::string strIBDFlushFailure;
 static void RecordIBDFlushFailure(const std::string& s) { strIBDFlushFailure = s; }
 
+// Restores the injected-failure globals and batching mode however a case exits.
+struct CFlushFailureGuard
+{
+    void (*pPrev)(const std::string&);
+    CFlushFailureGuard() : pPrev(pIBDFlushFailed)
+    {
+        pIBDFlushFailed = RecordIBDFlushFailure;
+        strIBDFlushFailure.clear();
+    }
+    ~CFlushFailureGuard()
+    {
+        fBlockFileSyncFailForTest = false;
+        fIBDFlushFailForTest = false;
+        pIBDFlushFailed = pPrev;
+        mapArgs.erase("-ibdbatchalways");
+        InitIBDBatching();
+        SyncBlockFiles();
+        FlushIBDBatch();
+    }
+};
+
 BOOST_AUTO_TEST_CASE(failed_ibd_flush_refuses_the_wallet_write)
 {
+    CFlushFailureGuard guard;
     mapArgs["-ibdbatchalways"] = "1";
     InitIBDBatching();
-    void (*pPrev)(const std::string&) = pIBDFlushFailed;
-    pIBDFlushFailed = RecordIBDFlushFailure;
-    strIBDFlushFailure.clear();
     NoteUnsyncedIBDCommit();
     fIBDFlushFailForTest = true;
     {
@@ -233,9 +255,6 @@ BOOST_AUTO_TEST_CASE(failed_ibd_flush_refuses_the_wallet_write)
     fIBDFlushFailForTest = false;
     BOOST_CHECK(FlushIBDBatch());
     BOOST_CHECK(!IBDBatchPending());
-    pIBDFlushFailed = pPrev;
-    mapArgs.erase("-ibdbatchalways");
-    InitIBDBatching();
 }
 
 BOOST_AUTO_TEST_CASE(orphans_parked_long_ago_stop_counting_toward_the_cap)
@@ -624,6 +643,7 @@ BOOST_AUTO_TEST_CASE(sync_round_interval_doubles_while_the_height_stands_still)
 
 BOOST_AUTO_TEST_CASE(a_synced_index_commit_syncs_block_files_first)
 {
+    CFlushFailureGuard guard;
     unsigned int nFile = 0;
     FILE* file = AppendBlockFile(nFile);
     BOOST_REQUIRE(file != NULL);
@@ -666,11 +686,9 @@ BOOST_AUTO_TEST_CASE(a_synced_index_commit_syncs_block_files_first)
 
 BOOST_AUTO_TEST_CASE(the_ibd_flush_syncs_block_files_before_the_index)
 {
+    CFlushFailureGuard guard;
     mapArgs["-ibdbatchalways"] = "1";
     InitIBDBatching();
-    void (*pPrev)(const std::string&) = pIBDFlushFailed;
-    pIBDFlushFailed = RecordIBDFlushFailure;
-    strIBDFlushFailure.clear();
 
     unsigned int nFile = 0;
     FILE* file = AppendBlockFile(nFile);
@@ -689,10 +707,74 @@ BOOST_AUTO_TEST_CASE(the_ibd_flush_syncs_block_files_before_the_index)
     BOOST_CHECK(FlushIBDBatch());
     BOOST_CHECK(!IBDBatchPending());
     BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+}
 
-    pIBDFlushFailed = pPrev;
-    mapArgs.erase("-ibdbatchalways");
+// A wallet write goes through when a block file cannot be synced; the index stays pending.
+BOOST_AUTO_TEST_CASE(a_wallet_write_does_not_depend_on_block_file_sync)
+{
+    CFlushFailureGuard guard;
+    mapArgs["-ibdbatchalways"] = "1";
     InitIBDBatching();
+    unsigned int nFile = 0;
+    FILE* file = AppendBlockFile(nFile);
+    BOOST_REQUIRE(file != NULL);
+    fclose(file);
+    NoteBlockFileWrite(nFile, false);
+    NoteUnsyncedIBDCommit();
+    fBlockFileSyncFailForTest = true;
+    {
+        CWalletDB walletdb(pwalletMain->strWalletFile);
+        BOOST_CHECK(walletdb.WriteName("ibd-block-sync-fail", "x"));
+    }
+    BOOST_CHECK(strIBDFlushFailure.empty());
+    BOOST_CHECK(IBDBatchPending());
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 1U);
+    fBlockFileSyncFailForTest = false;
+    BOOST_CHECK(FlushIBDBatch());
+    BOOST_CHECK(!IBDBatchPending());
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 0U);
+}
+
+// While a synced index write holds the block-file lock, a block write waits for it.
+BOOST_AUTO_TEST_CASE(a_block_write_waits_for_a_synced_index_write)
+{
+    unsigned int nFile = 0;
+    FILE* file = AppendBlockFile(nFile);
+    BOOST_REQUIRE(file != NULL);
+    fclose(file);
+    BOOST_REQUIRE(SyncBlockFiles());
+    std::atomic<bool> fNoted(false);
+    std::thread writer;
+    {
+        LOCK(BlockFilesUnsyncedLock());
+        writer = std::thread([&]() { NoteBlockFileWrite(nFile, false); fNoted = true; });
+        MilliSleep(100);
+        BOOST_CHECK(!fNoted);
+    }
+    writer.join();
+    BOOST_CHECK(fNoted);
+    BOOST_CHECK_EQUAL(BlockFilesUnsynced(), 1U);
+    BOOST_CHECK(SyncBlockFiles());
+}
+
+BOOST_AUTO_TEST_CASE(sync_round_backs_off_per_peer_without_deliveries)
+{
+    BOOST_CHECK_EQUAL(NextSyncRoundIdle(0, false, true), 0);
+    BOOST_CHECK_EQUAL(NextSyncRoundIdle(3, false, true), 0);
+    // Our height moved but this peer delivered nothing: idle.
+    BOOST_CHECK_EQUAL(NextSyncRoundIdle(0, false, false), 1);
+    BOOST_CHECK_EQUAL(NextSyncRoundIdle(0, true, true), 1);
+    BOOST_CHECK_EQUAL(NextSyncRoundIdle(16, false, false), 16);
+}
+
+BOOST_AUTO_TEST_CASE(sync_round_claimed_height_dropped_once_rounds_are_idle)
+{
+    BOOST_CHECK_EQUAL(SyncRoundPeerHeight(1000, 2000000000, 0, false), 2000000000);
+    BOOST_CHECK_EQUAL(SyncRoundPeerHeight(1000, 2000000000, SYNC_ROUND_CLAIM_IDLE - 1, false), 2000000000);
+    BOOST_CHECK_EQUAL(SyncRoundPeerHeight(1000, 2000000000, SYNC_ROUND_CLAIM_IDLE, false), 1000);
+    // A peer still delivering keeps its claim.
+    BOOST_CHECK_EQUAL(SyncRoundPeerHeight(1000, 3000, SYNC_ROUND_CLAIM_IDLE, true), 3000);
+    BOOST_CHECK_EQUAL(SyncRoundPeerHeight(5000, 1000, 0, false), 5000);
 }
 
 BOOST_AUTO_TEST_CASE(threads_still_running_are_named)

@@ -1,6 +1,11 @@
 #include <boost/test/unit_test.hpp>
 
 #include "net.h"
+#include "netbase.h"
+#include "util.h"
+
+#include <arpa/inet.h>
+#include <string.h>
 
 BOOST_AUTO_TEST_SUITE(peer_discovery_tests)
 
@@ -36,6 +41,31 @@ BOOST_AUTO_TEST_CASE(fixed_seeds_never_added_on_a_test_chain)
 {
     BOOST_CHECK(!ShouldAddFixedSeeds(0, 0, 5400, 1000000, true));
     BOOST_CHECK(!ShouldAddFixedSeeds(5000, 0, 5400, 1000000, true));
+}
+
+// A Tor-only node never adds or dials a clearnet fixed seed.
+BOOST_AUTO_TEST_CASE(fixed_seed_never_on_a_limited_network)
+{
+    struct in_addr ip;
+    BOOST_REQUIRE(inet_pton(AF_INET, "129.80.40.181", &ip) == 1);
+    const CNetAddr addr(ip);
+    const bool fSavedTor = fNativeTor;
+    const bool fSavedV4 = IsLimited(NET_IPV4);
+
+    fNativeTor = false;
+    SetLimited(NET_IPV4, false);
+    const bool fOpen = FixedSeedAllowed(addr);
+    SetLimited(NET_IPV4, true);
+    const bool fOnlyNet = FixedSeedAllowed(addr);
+    SetLimited(NET_IPV4, false);
+    fNativeTor = true;
+    const bool fTor = FixedSeedAllowed(addr);
+
+    fNativeTor = fSavedTor;
+    SetLimited(NET_IPV4, fSavedV4);
+    BOOST_CHECK(fOpen);
+    BOOST_CHECK(!fOnlyNet);
+    BOOST_CHECK(!fTor);
 }
 
 BOOST_AUTO_TEST_CASE(dns_seed_retried_only_under_two_outbound_peers)
