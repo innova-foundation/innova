@@ -481,7 +481,9 @@ BOOST_AUTO_TEST_CASE(startup_registration_is_gated_by_activation)
     fRegTest = false;
     fTestNet = false;
     BOOST_CHECK(GetCNRegistrationPolicy(1) == CN_REGISTRATION_UNUSED);
-    BOOST_CHECK(GetCNRegistrationPolicy(8790000) == CN_REGISTRATION_UNUSED);
+    BOOST_CHECK(GetCNRegistrationPolicy(9070000 - CN_REGISTRATION_LEAD_BLOCKS - 1) == CN_REGISTRATION_UNUSED);
+    BOOST_CHECK(GetCNRegistrationPolicy(9069999) == CN_REGISTRATION_OPTIONAL);
+    BOOST_CHECK(GetCNRegistrationPolicy(9070000) == CN_REGISTRATION_REQUIRED);
     fTestNet = true;
     BOOST_CHECK(GetCNRegistrationPolicy(1) == CN_REGISTRATION_UNUSED);
     BOOST_CHECK(GetCNRegistrationPolicy(9000000) == CN_REGISTRATION_UNUSED);
