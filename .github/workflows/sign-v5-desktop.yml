@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   sign-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     environment: v5-release-signing
     steps:
       - uses: actions/download-artifact@v7

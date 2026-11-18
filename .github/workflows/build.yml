@@ -450,7 +450,7 @@ jobs:
   # macOS ARM64 (Apple Silicon) — daemon + Qt
   # ─────────────────────────────────────────────────────────
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: get-version
     steps:
       - uses: actions/checkout@v5
