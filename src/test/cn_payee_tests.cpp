@@ -95,13 +95,12 @@ BOOST_AUTO_TEST_CASE(network_activation_and_legacy_boundary)
 {
     Heights heights;
     fRegTest = false;
-    BOOST_CHECK_EQUAL(FORK_HEIGHT_CN_PAYEE, PRIVACY_VNEXT_HEIGHT_UNSET);
+    BOOST_CHECK_EQUAL(FORK_HEIGHT_CN_PAYEE, 9070000);
     BOOST_CHECK_EQUAL(FORK_HEIGHT_MERGESET, 8547840);
-    BOOST_CHECK(!IsCNPayeeActiveAtHeight(8789999));
-    BOOST_CHECK(!IsCNPayeeActiveAtHeight(8790000));
+    BOOST_CHECK(!IsCNPayeeActiveAtHeight(9069999));
+    BOOST_CHECK(IsCNPayeeActiveAtHeight(9070000));
     CTransaction empty;
-    BOOST_CHECK(CheckCNPayeePayment(8789999, empty, Payee(1), COIN, {}));
-    BOOST_CHECK(CheckCNPayeePayment(8790000, empty, Payee(1), COIN, {}));
+    BOOST_CHECK(CheckCNPayeePayment(9069999, empty, Payee(1), COIN, {}));
     fTestNet = true;
     BOOST_CHECK_EQUAL(FORK_HEIGHT_CN_PAYEE, PRIVACY_VNEXT_HEIGHT_UNSET);
     BOOST_CHECK(!IsCNPayeeActiveAtHeight(PRIVACY_VNEXT_HEIGHT_UNSET));
