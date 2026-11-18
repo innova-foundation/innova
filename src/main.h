@@ -1316,6 +1316,8 @@ static const int MAX_REORG_DEPTH = 1440;
 int GetMaxReorgDepth();
 // Assumes cs_main held. Refusals never change block validity.
 bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
+bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
+bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
 
 /** Why an index was flagged BLOCK_FAILED_VALID, persisted beside the flag and erased with
  *  it. The failing block can differ from the flagged one: a reorg that fails at an ancestor
@@ -1425,14 +1427,17 @@ int64_t GetMergesetEpochTxCeiling(int nHeight);
 
 bool IsReorgResurrectable(const CTransaction& tx);
 
-/** Saves nMint/nMoneySupply of blocks connected in one db transaction; restores them unless committed. */
+/** Restores block and in-memory supply totals unless the transaction commits. */
 class CSupplyStage
 {
     struct Entry { CBlockIndex* pindex; int64_t nMint; int64_t nMoneySupply; };
     std::vector<Entry> vEntries;
     bool fCommitted;
+    int64_t nShieldedPoolBefore;
+    CSupplyStage(const CSupplyStage&) = delete;
+    CSupplyStage& operator=(const CSupplyStage&) = delete;
 public:
-    CSupplyStage() : fCommitted(false) {}
+    CSupplyStage();
     ~CSupplyStage() { if (!fCommitted) Restore(); }
     void Note(CBlockIndex* pindex);
     void Commit() { fCommitted = true; vEntries.clear(); }

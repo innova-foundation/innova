@@ -284,4 +284,119 @@ BOOST_AUTO_TEST_CASE(arrival_order_does_not_change_branch_validity)
         BOOST_CHECK(!p->IsInvalid());
 }
 
+BOOST_AUTO_TEST_CASE(v3_finality_policy_refuses_below_but_allows_at_boundary)
+{
+    LOCK(cs_main);
+    CBlockIndex* tip = Tip(FORK_HEIGHT_EPOCH_STATE_V3 + 10);
+    const int boundary = tip->nHeight - 3;
+    tip->nFinalizedHeight = boundary;
+    mapArgs["-maxreorgdepth"] = "0";
+    for (int offset = -1; offset <= 1; ++offset)
+    {
+        CBlockIndex* candidate = chain.Extend(tip->GetAncestor(boundary + offset), 5);
+        BOOST_REQUIRE(candidate);
+        BOOST_CHECK_EQUAL(AllowReorgByFinalityPolicy(tip, candidate), offset >= 0);
+        BOOST_CHECK_EQUAL(AllowReorgByPolicy(tip, candidate), offset >= 0);
+        BOOST_CHECK(!candidate->IsInvalid());
+    }
+    BOOST_CHECK(AllowReorgByPolicy(tip, tip));
+    BOOST_CHECK(AllowReorgByPolicy(tip, chain.Extend(tip, 1)));
+    BOOST_CHECK(!AllowReorgByFinalityPolicy(tip, tip->GetAncestor(boundary - 1)));
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, tip->GetAncestor(boundary)));
+}
+
+BOOST_AUTO_TEST_CASE(v3_migration_allows_unfinalized_forks_across_activation)
+{
+    LOCK(cs_main);
+    CBlockIndex* tip = Tip(FORK_HEIGHT_EPOCH_STATE_V3);
+    BOOST_REQUIRE_EQUAL(tip->nFinalizedHeight, 0);
+    CBlockIndex* below = chain.Extend(tip->GetAncestor(FORK_HEIGHT_EPOCH_STATE_V3 - 2), 3);
+    CBlockIndex* at = chain.Extend(tip->pprev, 2);
+    BOOST_REQUIRE(below && at);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, below));
+    BOOST_CHECK(AllowReorgByPolicy(tip, below));
+    mapArgs["-maxreorgdepth"] = "0";
+    BOOST_CHECK(AllowReorgByPolicy(tip, below));
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, at));
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip->pprev, below));
+    BOOST_CHECK(AllowReorgByFinalityPolicy(NULL, below));
+    const int migrationEpoch = GetEpochForHeight(FORK_HEIGHT_EPOCH_STATE_V3) - 1;
+    BOOST_CHECK_EQUAL(GetFirstV3EpochStateRebuildEpoch(FORK_HEIGHT_EPOCH_STATE_V3 - 2),
+                      migrationEpoch);
+    BOOST_CHECK(!below->IsInvalid());
+}
+
+BOOST_AUTO_TEST_CASE(v3_policy_uses_finalized_height_below_migration_base)
+{
+    LOCK(cs_main);
+    CBlockIndex* tip = Tip(FORK_HEIGHT_EPOCH_STATE_V3);
+    const int boundary = FORK_HEIGHT_EPOCH_STATE_V3 - 3;
+    tip->nFinalizedHeight = boundary;
+    mapArgs["-maxreorgdepth"] = "0";
+    CBlockIndex* below = chain.Extend(tip->GetAncestor(boundary - 1), 5);
+    CBlockIndex* at = chain.Extend(tip->GetAncestor(boundary), 4);
+    BOOST_REQUIRE(below && at);
+    BOOST_CHECK(!AllowReorgByPolicy(tip, below));
+    BOOST_CHECK(AllowReorgByPolicy(tip, at));
+}
+
+BOOST_AUTO_TEST_CASE(v3_policy_refusal_preserves_indexes_and_opens_no_transaction)
+{
+    LOCK(cs_main);
+    CBlockIndex* tip = Tip(FORK_HEIGHT_EPOCH_STATE_V3 + 10);
+    tip->nFinalizedHeight = tip->nHeight - 2;
+    CBlockIndex* candidate = chain.Extend(tip->GetAncestor(tip->nFinalizedHeight - 1), 5);
+    BOOST_REQUIRE(candidate);
+    const unsigned int flags = candidate->nFlags;
+    const uint256 invalidTrust = nBestInvalidTrust;
+    mapArgs["-maxreorgdepth"] = "0";
+    CTxDB txdb;
+    BOOST_REQUIRE(txdb.WriteBlockIndex(CDiskBlockIndex(candidate)));
+    persisted.push_back(candidate->GetBlockHash());
+
+    CBlock block;
+    bool permanent = true, policy = false;
+    CBlockFailReason reason;
+    BOOST_CHECK(!block.SetBestChain(txdb, candidate, &permanent, &reason, &policy));
+    BOOST_CHECK(!permanent);
+    BOOST_CHECK(policy);
+    BOOST_CHECK(!txdb.IsTxnActive());
+    BOOST_CHECK(pindexBest == tip);
+    BOOST_CHECK(nBestInvalidTrust == invalidTrust);
+    BOOST_CHECK_EQUAL(candidate->nFlags, flags);
+    BOOST_CHECK(!candidate->IsInvalid());
+    BOOST_CHECK(!txdb.ReadBlockFailReason(candidate->GetBlockHash(), reason));
+    W10TestTxDB reopened;
+    CDiskBlockIndex disk;
+    BOOST_REQUIRE(reopened.Read(std::make_pair(std::string("blockindex"), candidate->GetBlockHash()), disk));
+    BOOST_CHECK_EQUAL(disk.nFlags, flags);
+    BOOST_CHECK(!disk.IsInvalid());
+}
+
+BOOST_AUTO_TEST_CASE(v3_finality_policy_exempts_sync_import_and_reindex)
+{
+    LOCK(cs_main);
+    CBlockIndex* tip = Tip(FORK_HEIGHT_EPOCH_STATE_V3 + 10);
+    tip->nFinalizedHeight = tip->nHeight - 2;
+    CBlockIndex* candidate = chain.Extend(tip->GetAncestor(tip->nFinalizedHeight - 1), 5);
+    BOOST_REQUIRE(candidate);
+    BOOST_CHECK(!AllowReorgByFinalityPolicy(tip, candidate));
+    fImporting = true;
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, candidate));
+    fImporting = false;
+    fReindex = true;
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, candidate));
+    fReindex = false;
+    nBestHeaderHeight = tip->nHeight + MAX_REORG_DEPTH + 1;
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, candidate));
+    nBestHeaderHeight = -1;
+    CBlockIndex* farAhead = chain.Extend(candidate, MAX_REORG_DEPTH + 1);
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, farAhead));
+    fRegTest = false;
+    BOOST_REQUIRE(IsInitialBlockDownload());
+    BOOST_CHECK(AllowReorgByFinalityPolicy(tip, candidate));
+    BOOST_CHECK(!candidate->IsInvalid());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

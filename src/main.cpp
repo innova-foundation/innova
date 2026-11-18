@@ -13020,8 +13020,6 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
             }
             else if(pindexBest->GetBlockHash() == hashPrevBlock){
 
-                // make sure the ranks are updated to prev block
-                GetCollateralnodeRanks(pindexBest);
                 // Calculate Coin Age for Collateralnode Reward Calculation
                 uint64_t nCoinAge;
                 if (!vtx[1].GetCoinAge(txdb, nCoinAge, pindex->nHeight))
@@ -13160,9 +13158,6 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
             }
         }else if(IsProofOfWork() && pindexBest != NULL && !fCNSharedToStakers){
             if(pindexBest->GetBlockHash() == hashPrevBlock){
-
-                // make sure the ranks are updated
-                GetCollateralnodeRanks(pindexBest);
 
                 // Subsidy only: the finality settlement in the coinbase is owed to voters. Uses the
                 // same nFinalityRewardOut as the coinbase cap so miner and validator agree.
@@ -15116,6 +15111,9 @@ static void ReofferDAGUnappliedTxs(CTxDB& txdb, CBlockIndex* pindex,
         tx.AcceptToMemoryPool(txdb);
 }
 
+CSupplyStage::CSupplyStage()
+    : fCommitted(false), nShieldedPoolBefore(nShieldedPoolValue) {}
+
 void CSupplyStage::Note(CBlockIndex* pindex)
 {
     Entry e = { pindex, pindex->nMint, pindex->nMoneySupply };
@@ -15130,6 +15128,7 @@ void CSupplyStage::Restore()
         it->pindex->nMoneySupply = it->nMoneySupply;
     }
     vEntries.clear();
+    nShieldedPoolValue = nShieldedPoolBefore;
 }
 
 bool IsReorgResurrectable(const CTransaction& tx)
@@ -15198,6 +15197,12 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew,
     for (CBlockIndex* pindex = pindexNew; pindex != pfork; pindex = pindex->pprev)
         vConnect.push_back(pindex);
     reverse(vConnect.begin(), vConnect.end());
+
+    // Snapshot the whole batch before either branch changes.
+    for (CBlockIndex* pindex : vDisconnect)
+        supplyStage.Note(pindex);
+    for (CBlockIndex* pindex : vConnect)
+        supplyStage.Note(pindex);
 
     printf("REORGANIZE: Disconnect %" PRIszu" blocks; %s..%s\n", vDisconnect.size(), pfork->GetBlockHash().ToString().substr(0,20).c_str(), pindexBest->GetBlockHash().ToString().substr(0,20).c_str());
     printf("REORGANIZE: Connect %" PRIszu" blocks; %s..%s\n", vConnect.size(), pfork->GetBlockHash().ToString().substr(0,20).c_str(), pindexNew->GetBlockHash().ToString().substr(0,20).c_str());
@@ -15314,7 +15319,6 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew,
         if (pfChainStateMutated)
             *pfChainStateMutated = true;
         CBlock::ConnectResult connectResult = CBlock::CONNECT_RESULT_INVALID;
-        supplyStage.Note(pindex);
         if (!block.ConnectBlock(txdb, pindex, false, true, &connectResult))
         {
             if (ConnectResultMayPersistVerdict(connectResult))
@@ -15802,7 +15806,7 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
     BLOCK_PHASE(BP_SETBESTCHAIN);
     if (pfPermanentInvalid) *pfPermanentInvalid = false;
     if (pfReorgPolicyRefused) *pfReorgPolicyRefused = false;
-    if (!AllowReorgByDepthPolicy(pindexBest, pindexNew))
+    if (!AllowReorgByPolicy(pindexBest, pindexNew))
     {
         if (pfReorgPolicyRefused) *pfReorgPolicyRefused = true;
         return false;
@@ -15817,6 +15821,11 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
         return error("SetBestChain() : shielded-wallet recovery outbox is corrupt; restart for recovery or -reindex/resync");
     if (pendingRecoveryStatus == TXDB_READ_FOUND)
         return error("SetBestChain() : shielded-wallet recovery is still pending; refusing a later chain transition");
+    if (txdb.IsTxnActive())
+        return error("SetBestChain() : chain transaction already active");
+    // Rank scans must see committed chain state.
+    if (!fIsInitialDownload && pindexBest && !IsCNPayeeActiveAtHeight(pindexNew->nHeight))
+        GetCollateralnodeRanks(pindexBest);
     if (!txdb.TxnBegin())
         return error("SetBestChain() : TxnBegin failed");
 
@@ -15950,6 +15959,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                 printf("SetBestChain() : ReadFromDisk failed\n");
                 break;
             }
+            if (!IsInitialBlockDownload() && pindexBest && !IsCNPayeeActiveAtHeight(pindex->nHeight))
+                GetCollateralnodeRanks(pindexBest);
             if (!txdb.TxnBegin()) {
                 printf("SetBestChain() : TxnBegin 2 failed\n");
                 break;
@@ -16211,7 +16222,7 @@ static bool ReselectBestValidChain(CTxDB& txdb)
         CBlockIndex* pbest = vCandidates[i];
         if (pbest->IsInvalid())
             continue; // flagged by an earlier candidate's failure below
-        if (!AllowReorgByDepthPolicy(pindexBest, pbest))
+        if (!AllowReorgByPolicy(pindexBest, pbest))
             continue;
         int nForkHeight = 0, nFinalCur = 0, nFinalLatch = 0, nAsOfEpoch = 0;
         const ReorgFinalityVerdict switchVerdict = BestChainSwitchVerdict(
@@ -16317,6 +16328,52 @@ int GetMaxReorgDepth()
     return (int)GetArg("-maxreorgdepth", MAX_REORG_DEPTH);
 }
 
+static bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    const int nHeaderHeight = std::max(pCandidate->nHeight,
+        std::max(nBestHeaderHeight, DAGHeaderSkeleton().TopHeight()));
+    return fImporting || fReindex || IsInitialBlockDownload() ||
+           (int64_t)nHeaderHeight - pTip->nHeight > MAX_REORG_DEPTH;
+}
+
+bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    if (!pTip || !pCandidate || pTip->nHeight < FORK_HEIGHT_EPOCH_STATE_V3 ||
+        pCandidate == pTip || pCandidate->pprev == pTip)
+        return true;
+
+    const CBlockIndex* pa = pTip;
+    const CBlockIndex* pb = pCandidate;
+    while (pa && pb && pa != pb)
+    {
+        if (pa->nHeight > pb->nHeight)
+            pa = pa->pprev;
+        else if (pb->nHeight > pa->nHeight)
+            pb = pb->pprev;
+        else
+        {
+            pa = pa->pprev;
+            pb = pb->pprev;
+        }
+    }
+    const int nBoundary = pTip->nFinalizedHeight;
+    if (!pa || !pb || pa->nHeight >= nBoundary ||
+        ReorgPolicySyncExempt(pTip, pCandidate))
+        return true;
+
+    printf("Reorg finality policy: refused candidate %s at height %d, fork %d, "
+           "tip %d, boundary %d; kept as a valid side branch\n",
+           pCandidate->GetBlockHash().ToString().substr(0,20).c_str(),
+           pCandidate->nHeight, pa->nHeight, pTip->nHeight, nBoundary);
+    return false;
+}
+
+bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    return AllowReorgByFinalityPolicy(pTip, pCandidate) &&
+           AllowReorgByDepthPolicy(pTip, pCandidate);
+}
+
 bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
 {
     const int nMaxDepth = GetMaxReorgDepth();
@@ -16344,10 +16401,7 @@ bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandid
         return true;
 
     // Header lag also exempts regtest, whose IBD check ends at the first block.
-    const int nHeaderHeight = std::max(pCandidate->nHeight,
-        std::max(nBestHeaderHeight, DAGHeaderSkeleton().TopHeight()));
-    if (fImporting || fReindex || IsInitialBlockDownload() ||
-        (int64_t)nHeaderHeight - pTip->nHeight > MAX_REORG_DEPTH)
+    if (ReorgPolicySyncExempt(pTip, pCandidate))
         return true;
 
     printf("Reorg depth policy: refused candidate %s at height %d, fork %d, tip %d, "
@@ -16592,7 +16646,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
         fAttemptBestChain = pindexNew->nChainTrust > nBestChainTrust;
         if (!fAttemptBestChain || hashPrevBlock == hashBestChain)
             return true;
-        if (!AllowReorgByDepthPolicy(pindexBest, pindexNew))
+        if (!AllowReorgByPolicy(pindexBest, pindexNew))
         {
             fAttemptBestChain = false;
             return true;
@@ -16970,7 +17024,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
                                !pLateBest->IsInvalid() &&
                                pLateBest->nChainTrust > nBestChainTrust;
         if (fLateSwitchable)
-            fLateSwitchable = AllowReorgByDepthPolicy(pindexBest, pLateBest);
+            fLateSwitchable = AllowReorgByPolicy(pindexBest, pLateBest);
         if (fLateSwitchable)
         {
             // Same decision as above: a late best tip this node may not follow is left

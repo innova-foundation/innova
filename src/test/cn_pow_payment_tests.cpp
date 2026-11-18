@@ -653,6 +653,37 @@ BOOST_AUTO_TEST_CASE(a_payment_below_the_expected_share_is_not_a_last_payment)
                         << mnUnpaid.nBlockLastPaid);
 }
 
+BOOST_AUTO_TEST_CASE(deterministic_blocks_do_not_grow_legacy_rank_histories)
+{
+    LOCK(cs_main);
+    CNPaymentEraGuard eraGuard;
+    CollateralnodeViewGuard cnGuard;
+    DetachedWalletGuard walletGuard;
+    BOOST_REQUIRE(fRegTest);
+    BOOST_REQUIRE(pindexBest != NULL);
+    nRegtestCNPaymentsHeight = 0;
+    nRegtestCNPayeeHeight = pindexBest->nHeight + 1;
+    CKey key;
+    key.MakeNewKey(true);
+    {
+        LOCK(cs_collateralnodes);
+        vecCollateralnodes.push_back(MakeUnitTestNode(key));
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        CandidateBlock next;
+        BOOST_REQUIRE(BuildCandidate(next));
+        BOOST_REQUIRE(Seal(next));
+        BOOST_REQUIRE(IsCNPayeeActiveAtHeight(next.Height()));
+        BOOST_REQUIRE(!IsInitialBlockDownload());
+        BOOST_REQUIRE(ProcessBlock(NULL, &next.block));
+        BOOST_REQUIRE(pindexBest->GetBlockHash() == next.hash);
+        LOCK(cs_collateralnodes);
+        BOOST_REQUIRE_EQUAL(vecCollateralnodes.size(), 1u);
+        BOOST_CHECK(vecCollateralnodes.front().payData.empty());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(deterministic_payment_is_enforced_by_connect_even_without_gossip)
 {
     CNPaymentEraGuard eraGuard;
