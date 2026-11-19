@@ -232,6 +232,7 @@ CBlock::ConnectResult ConnectAndRollBack(CandidateBlock& cb)
     LOCK(cs_main);
     CTxDB txdb;
     CBlock::ConnectResult result = CBlock::CONNECT_RESULT_INVALID;
+    BOOST_REQUIRE(cb.block.PrepareConnectBlock(txdb, cb.Index()));
     BOOST_REQUIRE(txdb.TxnBegin());
     const bool fConnected = cb.block.ConnectBlock(txdb, cb.Index(), false, false, &result);
     BOOST_REQUIRE(txdb.TxnAbort());

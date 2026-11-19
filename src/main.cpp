@@ -11683,6 +11683,23 @@ bool ComputeMergesetReward(CTxDB& txdb, const CBlockIndex* pindexPrev, int nHeig
     return true;
 }
 
+bool CBlock::PrepareConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck) const
+{
+    if (txdb.IsTxnActive())
+        return error("PrepareConnectBlock() : chain transaction already active");
+    if (!pindexBest || pindexBest->GetBlockHash() != hashPrevBlock ||
+        IsCNPayeeActiveAtHeight(pindex->nHeight) ||
+        !CollateralnodePaymentRuleApplies(fJustCheck, GetBlockTime(), GetTime(),
+            CollateralnodePaymentsEnabledAtHeight(pindex->nHeight), IsInitialBlockDownload()))
+        return true;
+    if (IsProofOfStake() &&
+        (vtx[1].nVersion == SHIELDED_TX_VERSION_NULLSTAKE ||
+         vtx[1].nVersion == SHIELDED_TX_VERSION_NULLSTAKE_V2 ||
+         vtx[1].nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD))
+        return true;
+    return GetCollateralnodeRanks(pindexBest);
+}
+
 bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                           bool fWriteNames, ConnectResult* pResult)
 {
@@ -15821,11 +15838,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
         return error("SetBestChain() : shielded-wallet recovery outbox is corrupt; restart for recovery or -reindex/resync");
     if (pendingRecoveryStatus == TXDB_READ_FOUND)
         return error("SetBestChain() : shielded-wallet recovery is still pending; refusing a later chain transition");
-    if (txdb.IsTxnActive())
-        return error("SetBestChain() : chain transaction already active");
-    // Rank scans must see committed chain state.
-    if (!fIsInitialDownload && pindexBest && !IsCNPayeeActiveAtHeight(pindexNew->nHeight))
-        GetCollateralnodeRanks(pindexBest);
+    if (!PrepareConnectBlock(txdb, pindexNew))
+        return false;
     if (!txdb.TxnBegin())
         return error("SetBestChain() : TxnBegin failed");
 
@@ -15959,8 +15973,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                 printf("SetBestChain() : ReadFromDisk failed\n");
                 break;
             }
-            if (!IsInitialBlockDownload() && pindexBest && !IsCNPayeeActiveAtHeight(pindex->nHeight))
-                GetCollateralnodeRanks(pindexBest);
+            if (!block.PrepareConnectBlock(txdb, pindex))
+                break;
             if (!txdb.TxnBegin()) {
                 printf("SetBestChain() : TxnBegin 2 failed\n");
                 break;

@@ -17,6 +17,7 @@
 #include "../key.h"
 #include "../main.h"
 #include "../miner.h"
+#include "../txdb.h"
 #include "../util.h"
 #include "../version.h"
 #include "../wallet.h"
@@ -401,6 +402,72 @@ BOOST_AUTO_TEST_CASE(the_ranking_excludes_a_collateralnode_below_the_protocol_fl
     BOOST_CHECK_MESSAGE(
         vecCollateralnodeScores[0].second->protocolVersion >= FORK_MIN_CN_PROTO_VERSION,
         "a collateralnode below FORK_MIN_CN_PROTO_VERSION entered the ranking");
+}
+
+BOOST_AUTO_TEST_CASE(connection_prepares_legacy_ranks_only_for_live_payments_on_its_tip)
+{
+    LOCK(cs_main);
+    CollateralnodeViewGuard guard;
+    BOOST_REQUIRE(fRegTest);
+    BOOST_REQUIRE(EnsureChainHeight(4));
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    struct PaymentEraRestore
+    {
+        int payments, payee;
+        PaymentEraRestore() : payments(nRegtestCNPaymentsHeight), payee(nRegtestCNPayeeHeight) {}
+        ~PaymentEraRestore()
+        {
+            nRegtestCNPaymentsHeight = payments;
+            nRegtestCNPayeeHeight = payee;
+        }
+    } restore;
+
+    CBlock block;
+    block.hashPrevBlock = pindexBest->GetBlockHash();
+    block.nTime = GetTime();
+    CBlockIndex index;
+    index.pprev = pindexBest;
+    index.nHeight = pindexBest->nHeight + 1;
+    nRegtestCNPayeeHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
+    {
+        LOCK(cs_collateralnodes);
+        vecCollateralnodes.push_back(MakeNode(CountedHash(1003), 0, PROTOCOL_VERSION));
+    }
+    CTxDB txdb;
+    nRegtestCNPaymentsHeight = 0;
+    BOOST_REQUIRE(block.PrepareConnectBlock(txdb, &index));
+    BOOST_CHECK(mapCollateralnodeScoresCache.empty());
+
+    nRegtestCNPaymentsHeight = index.nHeight;
+    BOOST_REQUIRE(block.PrepareConnectBlock(txdb, &index, true));
+    BOOST_CHECK(mapCollateralnodeScoresCache.empty());
+
+    block.nTime = GetTime() - CollateralnodePaymentWindowSeconds() - 1;
+    BOOST_REQUIRE(block.PrepareConnectBlock(txdb, &index));
+    BOOST_CHECK(mapCollateralnodeScoresCache.empty());
+    block.nTime = GetTime();
+
+    block.hashPrevBlock = CountedHash(1004);
+    BOOST_REQUIRE(block.PrepareConnectBlock(txdb, &index));
+    BOOST_CHECK(mapCollateralnodeScoresCache.empty());
+    block.hashPrevBlock = pindexBest->GetBlockHash();
+
+    nRegtestCNPayeeHeight = index.nHeight;
+    BOOST_REQUIRE(block.PrepareConnectBlock(txdb, &index));
+    BOOST_CHECK(mapCollateralnodeScoresCache.empty());
+    nRegtestCNPayeeHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
+
+    BOOST_REQUIRE(txdb.TxnBegin());
+    const bool preparedInTransaction = block.PrepareConnectBlock(txdb, &index);
+    BOOST_REQUIRE(txdb.TxnAbort());
+    BOOST_CHECK(!preparedInTransaction);
+    BOOST_CHECK(mapCollateralnodeScoresCache.empty());
+
+    BOOST_REQUIRE(block.PrepareConnectBlock(txdb, &index));
+    BOOST_REQUIRE_EQUAL(mapCollateralnodeScoresCache.count(pindexBest->GetBlockHash()), 1u);
+    BOOST_REQUIRE_EQUAL(vecCollateralnodeScores.size(), 1u);
+    BOOST_CHECK(!vecCollateralnodes.front().payData.empty());
+    BOOST_CHECK(!txdb.IsTxnActive());
 }
 
 // From FORK_HEIGHT_CN_PAYMENT_VALIDATION a collateralnode with more than 100

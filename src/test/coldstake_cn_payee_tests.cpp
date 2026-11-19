@@ -283,6 +283,7 @@ CBlock::ConnectResult ConnectAndRollBack(ColdStakeBlock& cs)
     LOCK(cs_main);
     CTxDB txdb;
     CBlock::ConnectResult result = CBlock::CONNECT_RESULT_INVALID;
+    BOOST_REQUIRE(cs.block.PrepareConnectBlock(txdb, cs.Index()));
     // Without an open batch the writes would land, so this is not optional.
     BOOST_REQUIRE(txdb.TxnBegin());
     const bool fConnected = cs.block.ConnectBlock(txdb, cs.Index(), false, false, &result);

@@ -216,21 +216,21 @@ BOOST_AUTO_TEST_CASE(rank_scans_run_outside_chain_transactions)
     BOOST_REQUIRE(reorg.find("GetCollateralnodeRanks(") != std::string::npos);
     BOOST_REQUIRE(reorg.find("txdb.TxnCommit(true)") != std::string::npos);
     BOOST_CHECK(reorg.find("GetCollateralnodeRanks(") > reorg.find("txdb.TxnCommit(true)"));
+    const std::string prepare = SourceRange(source, "bool CBlock::PrepareConnectBlock(",
+                                            "bool CBlock::ConnectBlock(");
+    BOOST_REQUIRE(prepare.find("GetCollateralnodeRanks(pindexBest);") != std::string::npos);
+    BOOST_REQUIRE(prepare.find("txdb.IsTxnActive()") != std::string::npos);
+    BOOST_CHECK(prepare.find("txdb.IsTxnActive()") < prepare.find("GetCollateralnodeRanks(pindexBest);"));
     const std::string best = SourceRange(source, "bool CBlock::SetBestChain(CTxDB&",
                                          "// Switch to new best branch");
-    BOOST_CHECK(best.find("if (!fIsInitialDownload && pindexBest && !IsCNPayeeActiveAtHeight(pindexNew->nHeight))\n"
-                          "        GetCollateralnodeRanks(pindexBest);") != std::string::npos);
-    BOOST_REQUIRE(best.find("GetCollateralnodeRanks(pindexBest);") != std::string::npos);
+    BOOST_REQUIRE(best.find("PrepareConnectBlock(txdb, pindexNew)") != std::string::npos);
     BOOST_REQUIRE(best.find("txdb.TxnBegin()") != std::string::npos);
-    BOOST_CHECK(best.find("txdb.IsTxnActive()") < best.find("GetCollateralnodeRanks(pindexBest);"));
-    BOOST_CHECK(best.find("GetCollateralnodeRanks(pindexBest);") < best.find("txdb.TxnBegin()"));
+    BOOST_CHECK(best.find("PrepareConnectBlock(txdb, pindexNew)") < best.find("txdb.TxnBegin()"));
     const std::string postponed = SourceRange(source, "// Connect further blocks",
                                               "// A postponed reconnect may fail");
-    BOOST_CHECK(postponed.find("if (!IsInitialBlockDownload() && pindexBest && !IsCNPayeeActiveAtHeight(pindex->nHeight))\n"
-                               "                GetCollateralnodeRanks(pindexBest);") != std::string::npos);
-    BOOST_REQUIRE(postponed.find("GetCollateralnodeRanks(pindexBest);") != std::string::npos);
+    BOOST_REQUIRE(postponed.find("block.PrepareConnectBlock(txdb, pindex)") != std::string::npos);
     BOOST_REQUIRE(postponed.find("txdb.TxnBegin()") != std::string::npos);
-    BOOST_CHECK(postponed.find("GetCollateralnodeRanks(pindexBest);") <
+    BOOST_CHECK(postponed.find("block.PrepareConnectBlock(txdb, pindex)") <
                 postponed.find("txdb.TxnBegin()"));
 }
 

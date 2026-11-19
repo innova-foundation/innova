@@ -3063,6 +3063,8 @@ public:
         CONNECT_RESULT_TRANSIENT
     };
 
+    // Refresh legacy ranks before opening the connection transaction. Assumes cs_main held.
+    bool PrepareConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck=false) const;
     bool ConnectBlock(CTxDB& txdb, CBlockIndex* pindex,
                       bool fJustCheck=false, bool fWriteNames = true,
                       ConnectResult* pResult = NULL);
