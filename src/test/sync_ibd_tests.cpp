@@ -4,10 +4,18 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
+#ifndef WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "checkpoints.h"
+#include "dag.h"
 #include "init.h"
 #include "main.h"
 #include "net.h"
@@ -795,5 +803,376 @@ BOOST_AUTO_TEST_CASE(threads_still_running_are_named)
     }
     vnThreadsRunning = vnSaved;
 }
+
+namespace {
+
+struct ServingArgs
+{
+    std::map<std::string, std::string> saved;
+    ServingArgs()
+    {
+        for (const char* key : {"-maxsendbuffer", "-getdatablockbatch"})
+        {
+            if (mapArgs.count(key))
+                saved[key] = mapArgs[key];
+            mapArgs.erase(key);
+        }
+    }
+    ~ServingArgs()
+    {
+        for (const char* key : {"-maxsendbuffer", "-getdatablockbatch"})
+        {
+            mapArgs.erase(key);
+            if (saved.count(key))
+                mapArgs[key] = saved[key];
+        }
+    }
+};
+
+void InitServingPeer(CNode& node)
+{
+    node.nVersion = MIN_PEER_PROTO_VERSION;
+    node.ssSend.SetVersion(MIN_PEER_PROTO_VERSION);
+    node.nPingNonceSent = 1;
+    node.fStartSync = false;
+    node.fWhitelisted = true;
+}
+
+std::string ServingCommand(const CSerializeData& data)
+{
+    const size_t offset = CMessageHeader::MESSAGE_SIZE_OFFSET - CMessageHeader::COMMAND_SIZE;
+    return std::string(&data[offset]);
+}
+
+size_t CountServingMessages(CNode& node, const std::string& command)
+{
+    LOCK(node.cs_vSend);
+    size_t count = 0;
+    for (const CSerializeData& data : node.vSendMsg)
+        if (ServingCommand(data) == command)
+            ++count;
+    return count;
+}
+
+template <typename T>
+std::vector<T> ServingPayload(CNode& node, const std::string& command)
+{
+    LOCK(node.cs_vSend);
+    for (const CSerializeData& data : node.vSendMsg)
+    {
+        if (ServingCommand(data) != command)
+            continue;
+        CDataStream ss(&data[0] + CMessageHeader::HEADER_SIZE, &data[0] + data.size(),
+                       SER_NETWORK, MIN_PEER_PROTO_VERSION);
+        std::vector<T> result;
+        ss >> result;
+        return result;
+    }
+    return std::vector<T>();
+}
+
+struct ServingChain
+{
+    std::vector<CBlockIndex> index;
+    std::vector<uint256> hashes;
+    std::vector<CBlockIndex> mergeIndex;
+    std::vector<uint256> mergeHashes;
+    ServingChain() : index(std::max(MAX_GETBLOCKS_RESULTS, MAX_HEADERS_RESULTS) + 3), hashes(index.size())
+    {
+        LOCK(cs_main);
+        for (size_t i = 0; i < index.size(); ++i)
+        {
+            hashes[i] = uint256((uint64_t)(0x5e120000 + i));
+            BOOST_REQUIRE(mapBlockIndex.insert(std::make_pair(hashes[i], &index[i])).second);
+            index[i].phashBlock = &hashes[i];
+            index[i].nHeight = -1; // No DAG disk reads for this synthetic chain.
+            index[i].pprev = i ? &index[i - 1] : NULL;
+            index[i].pnext = i + 1 < index.size() ? &index[i + 1] : NULL;
+        }
+    }
+    ~ServingChain()
+    {
+        LOCK(cs_main);
+        for (const uint256& hash : hashes)
+            mapBlockIndex.erase(hash);
+        for (const uint256& hash : mergeHashes)
+            if (hash != 0)
+                mapBlockIndex.erase(hash);
+    }
+
+    void AddMergeParents()
+    {
+        BOOST_REQUIRE(fRegTest);
+        LOCK(cs_main);
+        mergeIndex.resize(index.size());
+        mergeHashes.resize(index.size());
+        const auto writeBlock = [&](CBlockIndex& entry, uint256& hash,
+                                    const std::vector<uint256>& parents, int height) {
+            CBlock block;
+            block.hashPrevBlock = parents.front();
+            block.nTime = 1700000000 + height;
+            block.nBits = 0x207fffff;
+            CTransaction coinbase;
+            coinbase.vin.resize(1);
+            coinbase.vin[0].prevout.SetNull();
+            coinbase.vin[0].scriptSig = CScript() << height << OP_0;
+            coinbase.vout.push_back(CTxOut(0, BuildDAGParentScript(parents)));
+            block.vtx.push_back(coinbase);
+            block.hashMerkleRoot = block.BuildMerkleTree();
+            CBigNum target;
+            target.SetCompact(block.nBits);
+            while (block.GetPoWHash() > target.getuint256())
+                ++block.nNonce;
+            BOOST_REQUIRE(block.WriteToDisk(entry.nFile, entry.nBlockPos));
+            if (hash != 0)
+                mapBlockIndex.erase(hash);
+            hash = block.GetHash();
+            entry.phashBlock = &hash;
+            entry.nHeight = height;
+            BOOST_REQUIRE(mapBlockIndex.insert(std::make_pair(hash, &entry)).second);
+        };
+        index[0].nHeight = FORK_HEIGHT_DAG;
+        for (size_t i = 1; i < index.size(); ++i)
+        {
+            const int height = FORK_HEIGHT_DAG + (int)i;
+            std::vector<uint256> parents(1, hashes[i - 1]);
+            writeBlock(mergeIndex[i], mergeHashes[i], parents, height);
+            mergeIndex[i].pprev = &index[i - 1];
+            parents.push_back(mergeHashes[i]);
+            writeBlock(index[i], hashes[i], parents, height);
+        }
+    }
+};
+
+void RequestServingChain(CNode& node, const char* command, const uint256& root)
+{
+    Peer sender;
+    InitServingPeer(sender.node);
+    sender.node.PushMessage(command, CBlockLocator(std::vector<uint256>(1, root)), uint256(0));
+    CSerializeData data;
+    {
+        LOCK(sender.node.cs_vSend);
+        data = sender.node.vSendMsg.back();
+    }
+    BOOST_REQUIRE(node.ReceiveMsgBytes(&data[0], (unsigned int)data.size()));
+    LOCK(node.cs_vRecvMsg);
+    BOOST_REQUIRE(ProcessMessages(&node));
+}
+
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(serving_buffer_default_and_override, ServingArgs)
+{
+    Peer peer;
+    BOOST_CHECK_EQUAL(SendBufferSize(), 64000000U);
+    peer.node.nSendSize = SendBufferSize() - 1;
+    BOOST_CHECK(!peer.node.SendBufferFull());
+    ++peer.node.nSendSize;
+    BOOST_CHECK(peer.node.SendBufferFull());
+    BOOST_CHECK(SendDrainUnblocksGetData(peer.node.nSendSize, peer.node.nSendSize - 1, SendBufferSize()));
+    mapArgs["-maxsendbuffer"] = "1";
+    BOOST_CHECK_EQUAL(SendBufferSize(), 1000U);
+}
+
+BOOST_FIXTURE_TEST_CASE(getdata_serves_a_full_window_to_a_minimum_peer, ServingArgs)
+{
+    BOOST_REQUIRE(pindexGenesisBlock != NULL);
+    Peer peer;
+    InitServingPeer(peer.node);
+    const uint256 hash = pindexGenesisBlock->GetBlockHash();
+    peer.node.hashContinue = hash;
+    peer.node.vRecvGetData.assign(MAX_BLOCKS_IN_FLIGHT_PER_PEER, CInv(MSG_BLOCK, hash));
+    {
+        LOCK(peer.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer.node));
+    }
+    BOOST_CHECK(peer.node.vRecvGetData.empty());
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "block"), MAX_BLOCKS_IN_FLIGHT_PER_PEER);
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "inv"), 1U);
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "notfound"), 0U);
+    BOOST_CHECK(peer.node.hashContinue == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(getdata_backpressure_preserves_pending_requests, ServingArgs)
+{
+    Peer peer;
+    InitServingPeer(peer.node);
+    peer.node.nSendSize = SendBufferSize();
+    peer.node.vRecvGetData.push_back(CInv(MSG_BLOCK, uint256(0x5e13)));
+    {
+        LOCK(peer.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer.node));
+    }
+    BOOST_CHECK_EQUAL(peer.node.vRecvGetData.size(), 1U);
+    BOOST_CHECK(peer.node.vSendMsg.empty());
+    peer.node.nSendSize = 0;
+    {
+        LOCK(peer.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer.node));
+    }
+    BOOST_CHECK(peer.node.vRecvGetData.empty());
+    BOOST_CHECK_EQUAL(ServingPayload<CInv>(peer.node, "notfound").size(), 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(getdata_skips_unreadable_and_mismatched_blocks, ServingArgs)
+{
+    ServingChain chain;
+    BOOST_REQUIRE(pindexGenesisBlock != NULL);
+    chain.index[1].nFile = pindexGenesisBlock->nFile;
+    chain.index[1].nBlockPos = pindexGenesisBlock->nBlockPos;
+    Peer peer;
+    InitServingPeer(peer.node);
+    const CInv unreadable(MSG_BLOCK, chain.hashes[0]);
+    const CInv mismatch(MSG_BLOCK, chain.hashes[1]);
+    const CInv filtered(MSG_FILTERED_BLOCK, chain.hashes[0]);
+    peer.node.hashContinue = mismatch.hash;
+    peer.node.vRecvGetData.push_back(unreadable);
+    peer.node.vRecvGetData.push_back(mismatch);
+    peer.node.vRecvGetData.push_back(filtered);
+    {
+        LOCK(peer.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer.node));
+    }
+    const std::vector<CInv> missing = ServingPayload<CInv>(peer.node, "notfound");
+    BOOST_REQUIRE_EQUAL(missing.size(), 3U);
+    BOOST_CHECK_EQUAL(missing[0].type, unreadable.type);
+    BOOST_CHECK(missing[0].hash == unreadable.hash);
+    BOOST_CHECK_EQUAL(missing[1].type, mismatch.type);
+    BOOST_CHECK(missing[1].hash == mismatch.hash);
+    BOOST_CHECK_EQUAL(missing[2].type, filtered.type);
+    BOOST_CHECK(missing[2].hash == filtered.hash);
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "block"), 0U);
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "merkleblock"), 0U);
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "inv"), 0U);
+    BOOST_CHECK(peer.node.hashContinue == mismatch.hash);
+}
+
+BOOST_AUTO_TEST_CASE(getblocks_leaves_receiver_inventory_headroom)
+{
+    ServingChain chain;
+    chain.AddMergeParents();
+    Peer peer;
+    InitServingPeer(peer.node);
+    RequestServingChain(peer.node, "getblocks", chain.hashes[0]);
+    BOOST_REQUIRE_EQUAL(peer.node.vInventoryToSend.size(), MAX_GETBLOCKS_RESULTS);
+    BOOST_CHECK(peer.node.vInventoryToSend.size() <= MAX_INV_SZ);
+    BOOST_CHECK(peer.node.vInventoryToSend.size() < INV_RATE_LIMIT_ITEMS);
+    const size_t mainCount = MAX_GETBLOCKS_RESULTS / 2;
+    BOOST_REQUIRE_EQUAL(mainCount * 2, MAX_GETBLOCKS_RESULTS);
+    for (size_t i = 1; i <= mainCount; ++i)
+    {
+        BOOST_CHECK(peer.node.vInventoryToSend[2 * (i - 1)].hash == chain.mergeHashes[i]);
+        BOOST_CHECK(peer.node.vInventoryToSend[2 * i - 1].hash == chain.hashes[i]);
+    }
+    BOOST_CHECK(peer.node.hashContinue == chain.hashes[mainCount]);
+    BOOST_CHECK(peer.node.vInventoryToSend.back().hash == peer.node.hashContinue);
+
+    Peer next;
+    InitServingPeer(next.node);
+    RequestServingChain(next.node, "getblocks", peer.node.hashContinue);
+    BOOST_REQUIRE_EQUAL(next.node.vInventoryToSend.size(), MAX_GETBLOCKS_RESULTS);
+    BOOST_CHECK(next.node.vInventoryToSend.front().hash == chain.mergeHashes[mainCount + 1]);
+    BOOST_CHECK(next.node.vInventoryToSend[1].hash == chain.hashes[mainCount + 1]);
+    BOOST_CHECK(next.node.hashContinue == chain.hashes[2 * mainCount]);
+
+    BOOST_REQUIRE(fRegTest);
+    BOOST_REQUIRE(pindexBest != NULL);
+    struct TipTimeGuard
+    {
+        CBlockIndex* tip;
+        unsigned int saved;
+        TipTimeGuard() : tip(pindexBest), saved(tip->nTime) { tip->nTime = GetTime(); }
+        ~TipTimeGuard() { tip->nTime = saved; }
+    } tipTime;
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    Peer receiver;
+    InitServingPeer(receiver.node);
+    receiver.node.fWhitelisted = false;
+
+    const auto receiveInventory = [&](const std::vector<CInv>& inventory) {
+        peer.node.PushMessage("inv", inventory);
+        CSerializeData data;
+        {
+            LOCK(peer.node.cs_vSend);
+            data = peer.node.vSendMsg.back();
+        }
+        BOOST_REQUIRE(receiver.node.ReceiveMsgBytes(&data[0], (unsigned int)data.size()));
+        LOCK(receiver.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&receiver.node));
+    };
+    receiveInventory(peer.node.vInventoryToSend);
+    BOOST_CHECK_EQUAL(receiver.node.nInvCount, MAX_GETBLOCKS_RESULTS);
+    BOOST_CHECK_EQUAL(receiver.node.nMisbehavior, 0);
+
+    const std::vector<CInv> announcement(1, CInv(MSG_BLOCK, chain.hashes[1]));
+    for (unsigned int i = 0; i < 4; ++i)
+    {
+        receiveInventory(announcement);
+        BOOST_CHECK_EQUAL(receiver.node.nInvCount, MAX_GETBLOCKS_RESULTS + i + 1);
+        BOOST_CHECK_EQUAL(receiver.node.nMisbehavior, 0);
+        BOOST_CHECK(!receiver.node.fDisconnect);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(getheaders_keeps_the_minimum_peer_wire_limit)
+{
+    ServingChain chain;
+    Peer peer;
+    InitServingPeer(peer.node);
+    RequestServingChain(peer.node, "getheaders", chain.hashes[0]);
+    BOOST_CHECK_EQUAL(ServingPayload<CBlock>(peer.node, "headers").size(), MAX_HEADERS_RESULTS);
+    BOOST_CHECK_EQUAL(MAX_HEADERS_RESULTS, 2000U);
+}
+
+#ifndef WIN32
+BOOST_FIXTURE_TEST_CASE(getdata_disk_read_releases_main_and_survives_index_removal, ServingArgs)
+{
+    const unsigned int file = 9998;
+    const boost::filesystem::path path = GetDataDir() / strprintf("blk%04u.dat", file);
+    BOOST_REQUIRE(!boost::filesystem::exists(path));
+    BOOST_REQUIRE_EQUAL(mkfifo(path.string().c_str(), 0600), 0);
+    ServingChain chain;
+    chain.index[0].nFile = file;
+    chain.index[0].nBlockPos = 0;
+    Peer peer;
+    InitServingPeer(peer.node);
+    peer.node.vRecvGetData.push_back(CInv(MSG_BLOCK, chain.hashes[0]));
+    std::atomic<bool> done(false);
+    boost::thread reader([&]() {
+        LOCK(peer.node.cs_vRecvMsg);
+        ProcessMessages(&peer.node);
+        done = true;
+    });
+
+    // Opening the writer proves the reader reached disk I/O.
+    int writer = -1;
+    for (int i = 0; i < 1000 && writer < 0 && !done; ++i)
+    {
+        writer = open(path.string().c_str(), O_WRONLY | O_NONBLOCK);
+        if (writer < 0)
+            MilliSleep(5);
+    }
+    bool mainAvailable = false;
+    if (writer >= 0)
+    {
+        {
+            TRY_LOCK(cs_main, lockMain);
+            mainAvailable = lockMain;
+            if (lockMain)
+                mapBlockIndex.erase(chain.hashes[0]);
+        }
+        const char truncated = 0;
+        const ssize_t written = write(writer, &truncated, 1);
+        BOOST_CHECK_EQUAL(written, 1);
+        close(writer);
+    }
+    reader.join();
+    boost::filesystem::remove(path);
+    BOOST_REQUIRE(writer >= 0);
+    BOOST_CHECK(mainAvailable);
+    BOOST_CHECK_EQUAL(CountServingMessages(peer.node, "block"), 0U);
+    BOOST_CHECK_EQUAL(ServingPayload<CInv>(peer.node, "notfound").size(), 1U);
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()
