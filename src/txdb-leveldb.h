@@ -174,6 +174,18 @@ private:
     // A batch stores up writes and deletes for atomic application. When this
     // field is non-NULL, writes/deletes go there instead of directly to disk.
     leveldb::WriteBatch *activeBatch;
+    std::map<std::string, std::pair<bool, std::string> > batchValues;
+
+    void StageBatchPut(const std::string& key, const std::string& value)
+    {
+        batchValues[key] = std::make_pair(false, value);
+        activeBatch->Put(key, value);
+    }
+    void StageBatchDelete(const std::string& key)
+    {
+        batchValues[key] = std::make_pair(true, std::string());
+        activeBatch->Delete(key);
+    }
     leveldb::Options options;
     bool fReadOnly;
     int nVersion;
@@ -417,7 +429,7 @@ protected:
         ssValue << value;
 
         if (activeBatch) {
-            activeBatch->Put(ssKey.str(), ssValue.str());
+            StageBatchPut(ssKey.str(), ssValue.str());
             return true;
         }
         leveldb::Status status = pdb->Put(leveldb::WriteOptions(), ssKey.str(), ssValue.str());
@@ -443,7 +455,7 @@ protected:
         ssKey.reserve(1000);
         ssKey << key;
         if (activeBatch) {
-            activeBatch->Delete(ssKey.str());
+            StageBatchDelete(ssKey.str());
             return true;
         }
         leveldb::Status status = pdb->Delete(leveldb::WriteOptions(), ssKey.str());
@@ -502,6 +514,7 @@ public:
     bool IsTxnActive() const { return activeBatch != NULL; }
     bool TxnAbort()
     {
+        batchValues.clear();
         delete activeBatch;
         activeBatch = NULL;
         return true;
@@ -688,6 +701,18 @@ public:
     bool ReadBestInvalidTrust(CBigNum& bnBestInvalidTrust);
     bool WriteBestInvalidTrust(CBigNum bnBestInvalidTrust);
     bool LoadBlockIndex();
+    TxDBReadStatus ReadStartupRollback(int& height)
+    {
+        return ReadExactStatus(std::string("startuprollback"), height);
+    }
+    bool WriteStartupRollback(int height)
+    {
+        return Write(std::string("startuprollback"), height);
+    }
+    bool EraseStartupRollback() { return Erase(std::string("startuprollback")); }
+    TxDBReadStatus ReadStartupReconnect(std::set<uint256>& tips);
+    bool WriteStartupReconnect(const std::set<uint256>& tips);
+    bool EraseStartupReconnect();
 
     // DAG link persistence
     bool WriteDAGLinks(const uint256& hash, const CBlockDAGData& data);
@@ -812,6 +837,9 @@ void MaybeFinishInitialBlockDownload();
 bool IBDBatchShouldSync(bool fIBD, int nPending, int64_t nMsSinceSync, int nBatchSize, int64_t nSliceMs);
 
 static const int DEFAULT_CHECKBLOCKS = 288;
+bool ConsumeCleanShutdownMarker();
+bool WriteCleanShutdownMarker();
+extern bool fStartupWasUnclean;
 extern std::string strLoadBlockIndexError;
 void ClampStartupCheck(int& nLevel, int& nDepth, int nBestHeight);
 std::string StartupCheckFailureMessage(int nHeight);

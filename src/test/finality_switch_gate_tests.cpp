@@ -394,4 +394,79 @@ BOOST_AUTO_TEST_CASE(epoch_records_leave_as_the_chain_built_them)
     CheckEpochRecordsAreTheChains("on exit");
 }
 
+BOOST_AUTO_TEST_CASE(startup_body_repair_preserves_the_finalized_anchor)
+{
+    LOCK(cs_main);
+    BOOST_REQUIRE(fRegTest);
+    MineTo(FORK_HEIGHT_EPOCH_STATE_V3 + 20);
+    KeepEpochClearFor(5);
+    MineTo(BestIndex()->nHeight + 3);
+    struct StartupRecords
+    {
+        int height = -1;
+        std::set<uint256> reconnect;
+        TxDBReadStatus rollbackStatus;
+        TxDBReadStatus reconnectStatus;
+        StartupRecords()
+        {
+            CTxDB db;
+            rollbackStatus = db.ReadStartupRollback(height);
+            reconnectStatus = db.ReadStartupReconnect(reconnect);
+            BOOST_REQUIRE(rollbackStatus != TXDB_READ_ERROR);
+            BOOST_REQUIRE(reconnectStatus != TXDB_READ_ERROR);
+            BOOST_REQUIRE(db.EraseStartupRollback());
+            BOOST_REQUIRE(db.EraseStartupReconnect());
+        }
+        ~StartupRecords()
+        {
+            CTxDB db;
+            if (rollbackStatus == TXDB_READ_FOUND)
+                db.WriteStartupRollback(height);
+            else
+                db.EraseStartupRollback();
+            if (db.TxnBegin())
+            {
+                if (db.WriteStartupReconnect(reconnect))
+                    db.TxnCommit(true);
+                else
+                    db.TxnAbort();
+            }
+        }
+    } records;
+    CTxDB db;
+    CBlockIndex* tip = BestIndex();
+    const int64_t supply = tip->nMoneySupply;
+    const int epoch = GetEpochForHeight(tip->nHeight) - 1;
+    CBlock tipBlock;
+    BOOST_REQUIRE(ReadStartupBlock(tipBlock, tip));
+
+    for (int offset = 1; offset >= 0; --offset)
+    {
+        ScopedFinalizedHeights anchors;
+        CBlockIndex* anchor = tip->GetAncestor(tip->nHeight - offset);
+        anchors.Install(epoch, std::vector<int>(1, anchor->nHeight));
+        CBlockIndex* missing = offset != 0 ? anchor : anchor->pprev;
+        CBlock body;
+        BOOST_REQUIRE(ReadStartupBlock(body, missing));
+        BOOST_REQUIRE(PlanStartupRollback(db, missing->pprev));
+        BOOST_REQUIRE(!IsBlockDataRepairPending());
+        QueueBlockDataRepair(missing);
+        BOOST_REQUIRE(ProcessBlock(NULL, &body));
+        BOOST_REQUIRE(!IsBlockDataRepairPending());
+
+        std::string reason;
+        BOOST_REQUIRE_MESSAGE(VerifyAndRecoverStartupChain(reason), reason);
+        BOOST_CHECK(BestIndex() == anchor);
+        int height = -1;
+        BOOST_CHECK(db.ReadStartupRollback(height) == TXDB_READ_NOT_FOUND);
+        if (offset != 0)
+            BOOST_REQUIRE(ProcessBlock(NULL, &tipBlock));
+        BOOST_CHECK(BestIndex() == tip);
+        BOOST_CHECK_EQUAL(BestIndex()->nMoneySupply, supply);
+        BOOST_REQUIRE_MESSAGE(VerifyAndRecoverStartupChain(reason), reason);
+        BOOST_CHECK(BestIndex() == tip);
+    }
+    CheckEpochRecordsAreTheChains("after startup recovery");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

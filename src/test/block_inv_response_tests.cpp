@@ -228,4 +228,45 @@ BOOST_AUTO_TEST_CASE(tip_announcement_to_a_plain_peer_stays_inv)
         << SentJoined(peer.node) << ")");
 }
 
+BOOST_AUTO_TEST_CASE(startup_recovery_serves_requested_block_bodies)
+{
+    struct RecoveryGuard
+    {
+        bool previous;
+        RecoveryGuard() : previous(StartupRecoveryActive()) { SetStartupRecoveryActive(true); }
+        ~RecoveryGuard() { SetStartupRecoveryActive(previous); }
+    } recovery;
+
+    TestPeer requester(18454);
+    TestPeer server(18455);
+    server.node.fDisconnect = false;
+    const uint256 hash = pindexBest->GetBlockHash();
+    requester.node.PushMessage("getdata", std::vector<CInv>(1, CInv(MSG_BLOCK, hash)));
+    CSerializeData request;
+    {
+        LOCK(requester.node.cs_vSend);
+        BOOST_REQUIRE(!requester.node.vSendMsg.empty());
+        request = requester.node.vSendMsg.back();
+    }
+    BOOST_REQUIRE(server.node.ReceiveMsgBytes(&request[0], (unsigned int)request.size()));
+    {
+        LOCK(server.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&server.node));
+    }
+    BOOST_REQUIRE_MESSAGE(SentAny(server.node, "block"), SentJoined(server.node));
+    BOOST_CHECK(server.node.vRecvGetData.empty());
+    LOCK(server.node.cs_vSend);
+    for (const CSerializeData& data : server.node.vSendMsg)
+    {
+        if (CommandOf(data) != "block")
+            continue;
+        CDataStream payload(&data[0] + CMessageHeader::HEADER_SIZE,
+                            &data[0] + data.size(), SER_NETWORK, PROTOCOL_VERSION);
+        CBlock block;
+        payload >> block;
+        BOOST_CHECK(block.GetHash() == hash);
+        BOOST_CHECK(!block.vtx.empty());
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

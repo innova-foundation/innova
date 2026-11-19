@@ -218,10 +218,12 @@ void Shutdown(void* parg)
             // initial download does not force a rebuild on the next start.
             extern bool HasPendingNameIndexCursor();
             extern bool FlushNameIndexCursorBatch(std::string&);
+            bool fNameIndexSynced = true;
             if (HasPendingNameIndexCursor())
             {
                 std::string strNameFlushError;
-                if (!FlushNameIndexCursorBatch(strNameFlushError))
+                fNameIndexSynced = FlushNameIndexCursorBatch(strNameFlushError);
+                if (!fNameIndexSynced)
                     printf("Shutdown : could not flush the deferred name-index "
                            "cursor (%s); the index rebuilds on restart\n",
                            strNameFlushError.c_str());
@@ -232,8 +234,13 @@ void Shutdown(void* parg)
                 delete idns;
                 idns = NULL;
             }
-            Finalise();
+            const bool fFinalised = Finalise();
             LogShutdownStep("wallet and databases", nStepStart);
+            if (fDataDirLockHeld && fSuccessfullyLoaded && fIndexSynced &&
+                fNameIndexSynced && fFinalised &&
+                !StartupRecoveryActive() && nShutdownExitCode == 0 &&
+                !WriteCleanShutdownMarker())
+                printf("Shutdown : could not write clean-shutdown marker\n");
         }
         printf("Shutdown : complete in %" PRId64" ms\n", GetTimeMillis() - nShutdownStart);
         // Drop the pid file last, once the databases are flushed and the datadir lock is
@@ -2010,6 +2017,14 @@ bool AppInit2()
     // Taken: from here the pid file and the databases in this directory are this
     // process's to remove and close. A start refused the lock owns neither.
     fDataDirLockHeld = true;
+    try
+    {
+        fStartupWasUnclean = !ConsumeCleanShutdownMarker();
+    }
+    catch (const std::exception& e)
+    {
+        return InitError(strprintf("Cannot clear clean-shutdown marker: %s", e.what()));
+    }
 
     hooks = InitHook(); //Initialized Innova Name Hooks
     if (GetBoolArg("-shrinkdebugfile", !fDebug))
@@ -2472,17 +2487,56 @@ bool AppInit2()
             txdb.EraseCNPayeeUndo(p->GetBlockHash());
     }
 
-    // Missing block data is repaired first; the checks that read it run after a restart.
-    const bool fBlockDataRepair = IsBlockDataRepairPending();
-    if (fBlockDataRepair)
+    uiInterface.InitMessage(_("Loading addresses..."));
+    printf("Loading addresses...\n");
+    nStart = GetTimeMillis();
+
     {
-        printf("Block data repair mode: fetching missing block data, then shutting down for a restart\n");
-        uiInterface.InitMessage(_("Repairing block data: fetching missing blocks, then restarting..."));
+        CAddrDB adb;
+        if (!adb.Read(addrman))
+            printf("Invalid or missing peers.dat; recreating\n");
+    }
+
+    printf("Loaded %i addresses from peers.dat  %" PRId64"ms\n",
+           addrman.size(), GetTimeMillis() - nStart);
+
+
+    // Restore queued bodies locally before waiting for peers. Import new blocks after recovery.
+    if (IsBlockDataRepairPending())
+    {
+        std::vector<fs::path> repairFiles;
+        for (const std::string& file : mapMultiArgs["-loadblock"])
+            repairFiles.push_back(fs::path(file));
+        repairFiles.push_back(GetDataDir() / "bootstrap.dat");
+        for (const fs::path& path : repairFiles)
+        {
+            if (!IsBlockDataRepairPending() || ShutdownRequested())
+                break;
+            FILE* file = fopen(path.string().c_str(), "rb");
+            if (file)
+                LoadExternalBlockFile(file, true);
+        }
+        if (ShutdownRequested())
+            return false;
+    }
+
+    // Fetch remaining bodies before any wallet or state checks use them.
+    const bool fNodeStartedForRepair = IsBlockDataRepairPending();
+    if (fNodeStartedForRepair)
+    {
+        SetStartupRecoveryActive(true);
+        printf("Block data repair mode: fetching missing blocks before startup recovery\n");
+        uiInterface.InitMessage(_("Repairing block data from peers..."));
+        if (!NewThread(StartNode, NULL))
+            return InitError(_("Could not start block data repair networking"));
+        while (IsBlockDataRepairPending() && !ShutdownRequested())
+            MilliSleep(100);
+        if (ShutdownRequested())
+            return false;
     }
 
     // Validate the retained connect-time DAG plans before loading any wallet or worker. Legacy
     // databases recover only with an exact CTxIndex position for every tx; otherwise fail closed.
-    if (!fBlockDataRepair)
     {
         CTxDB txdbDAGActiveSets("r+");
         std::string strDAGActiveSetError;
@@ -2588,7 +2642,7 @@ bool AppInit2()
             !ValidateNameIndexTip(pindexBest, strNameIndexError))
         {
             std::string strCatchUpError;
-            if (!fBlockDataRepair && CatchUpNameIndex(pindexBest, strCatchUpError) &&
+            if (CatchUpNameIndex(pindexBest, strCatchUpError) &&
                 ValidateNameIndexTip(pindexBest, strCatchUpError))
                 printf("Name index caught up from its cursor (%s)\n", strNameIndexError.c_str());
             else
@@ -2604,9 +2658,7 @@ bool AppInit2()
             printf("Name index is missing. Rebuilding...\n");
         }
 
-        if (fNeedRebuild && fBlockDataRepair)
-            printf("Name index rebuild waits for the restart after the block data repair\n");
-        else if (fNeedRebuild)
+        if (fNeedRebuild)
         {
             // Berkeley DB handles must be closed through the environment before
             // removal.  Removing the path directly can leave a cached handle
@@ -2754,7 +2806,7 @@ bool AppInit2()
 
     bool fPendingShieldedWalletAcknowledgement = false;
     CShieldedWalletRecoveryRecord pendingShieldedWalletAcknowledgement;
-    if (nLoadWalletRet == DB_LOAD_OK && !fBlockDataRepair)
+    if (nLoadWalletRet == DB_LOAD_OK)
     {
         std::string strShieldedRecoveryError;
         if (!RecoverPendingShieldedWalletTransition(
@@ -2848,7 +2900,7 @@ bool AppInit2()
         fRepairWalletLocator = true;
     }
 
-    if (!fBlockDataRepair && pindexBest != pindexRescan && pindexBest && pindexRescan &&
+    if (pindexBest != pindexRescan && pindexBest && pindexRescan &&
         pindexBest->nHeight > pindexRescan->nHeight)
     {
         uiInterface.InitMessage(strprintf(_("Rescanning wallet: blocks %d to %d..."), pindexRescan->nHeight, pindexBest->nHeight));
@@ -2865,10 +2917,10 @@ bool AppInit2()
         printf(" rescan      %15" PRId64"ms\n", GetTimeMillis() - nStart);
     };
 
-    if (fRepairWalletLocator && !fBlockDataRepair &&
+    if (fRepairWalletLocator &&
         !pwalletMain->SetBestChainChecked(CBlockLocator(pindexBest)))
         return InitError("Wallet rescan completed but its best-block locator could not be persisted; check wallet storage and restart with -rescan.");
-    if (fBootstrapRescan && !fBlockDataRepair)
+    if (fBootstrapRescan)
     {
         boost::system::error_code ecRescan;
         fs::remove(GetDataDir() / Bootstrap::RESCAN_FILENAME, ecRescan);
@@ -2876,7 +2928,6 @@ bool AppInit2()
 
     // Close a recorded IV5 scan gap here: its notes are unrecoverable by any other route now
     // that unshield is retired.
-    if (!fBlockDataRepair)
     {
         const int nScanGap = pwalletMain->GetPrivacyVNextScanGapHeight();
         if (nScanGap >= 0 && !pwalletMain->IsPrivacyVNextSeedUnlocked())
@@ -2939,142 +2990,6 @@ bool AppInit2()
 
     // Init Bloom Filters
     //pwalletMain->InitBloomFilter();
-
-    // ********************************************************* Step 9: import blocks
-
-    fFullReplayVerify = GetBoolArg("-fullreplayverify", false);
-
-    // The import paths below run ConnectBlock, which for shielded chains needs the
-    // ZK proof context (SeedGenesisCommitments / CreateBlindCommitment). It is
-    // otherwise initialized at node start (Step 11), after this step, so initialize
-    // it now when importing. Idempotent (boost::call_once) -> the Step 11 call no-ops.
-    if (mapArgs.count("-replayblocks") || mapArgs.count("-loadblock"))
-    {
-        if (!CZKContext::Initialize())
-            return InitError(_("Failed to initialize the zero-knowledge proof context for block import."));
-    }
-
-    // -replayblocks=<dir|file>: in-binary full-validation replay. Imports every
-    // blkNNNN.dat in <dir> (or a single file) through the real ProcessBlock pipeline
-    // with full ECDSA verification forced (no checkpoint signature skip), into the
-    // active datadir. Used to re-validate chain history end to end without an
-    // external tool. Files are imported in name order. An empty source, an unreadable file,
-    // or a file yielding no new block fails the replay; release evidence uses a fresh datadir.
-    if (mapArgs.count("-replayblocks"))
-    {
-        fFullReplayVerify = true;
-        fs::path pathSrc = fs::path(GetArg("-replayblocks", ""));
-        uiInterface.InitMessage(_("Replaying blocks with full verification..."));
-
-        if (!mapArgs.count("-replayexpectedheight") ||
-            !mapArgs.count("-replayexpectedhash"))
-            return ReplayFail(
-                "-replayblocks requires both -replayexpectedheight and "
-                "-replayexpectedhash so a partial history cannot pass");
-        const int64_t nExpectedHeight64 =
-            GetArg("-replayexpectedheight", (int64_t)-1);
-        const std::string strExpectedHash =
-            GetArg("-replayexpectedhash", "");
-        if (nExpectedHeight64 < 0 ||
-            nExpectedHeight64 > std::numeric_limits<int>::max() ||
-            strExpectedHash.size() != 64 || !IsHex(strExpectedHash))
-            return ReplayFail(
-                "-replayexpectedheight/-replayexpectedhash are malformed");
-        uint256 hashExpected;
-        hashExpected.SetHex(strExpectedHash);
-
-        std::vector<fs::path> vFiles;
-        if (fs::is_directory(pathSrc))
-        {
-            for (fs::directory_iterator it(pathSrc), end; it != end; ++it)
-            {
-                std::string name = it->path().filename().string();
-                if (name.size() >= 8 && name.compare(0, 3, "blk") == 0 &&
-                    name.compare(name.size() - 4, 4, ".dat") == 0)
-                    vFiles.push_back(it->path());
-            }
-            std::sort(vFiles.begin(), vFiles.end());
-        }
-        else if (fs::exists(pathSrc))
-        {
-            vFiles.push_back(pathSrc);
-        }
-
-        if (vFiles.empty())
-            return ReplayFail(strprintf(
-                "-replayblocks found no blkNNNN.dat files at %s",
-                pathSrc.string().c_str()));
-
-        printf("-replayblocks: %d block file(s) from %s, full ECDSA verify ON\n",
-               (int)vFiles.size(), pathSrc.string().c_str());
-        for (const fs::path& f : vFiles)
-        {
-            FILE *file = fopen(f.string().c_str(), "rb");
-            if (!file)
-                return ReplayFail(strprintf(
-                    "-replayblocks could not open %s",
-                    f.string().c_str()));
-            if (!LoadExternalBlockFile(file))
-                return ReplayFail(strprintf(
-                    "-replayblocks did not cleanly validate every block in %s",
-                    f.string().c_str()));
-        }
-        if (!pindexBest ||
-            pindexBest->nHeight != (int)nExpectedHeight64 ||
-            pindexBest->GetBlockHash() != hashExpected)
-            return ReplayFail(strprintf(
-                "-replayblocks terminal tip mismatch: expected %d/%s, got %d/%s",
-                (int)nExpectedHeight64, hashExpected.ToString().c_str(),
-                pindexBest ? pindexBest->nHeight : -1,
-                pindexBest ? pindexBest->GetBlockHash().ToString().c_str()
-                           : uint256(0).ToString().c_str()));
-        printf("-replayblocks: trusted terminal tip verified at %d/%s\n",
-               (int)nExpectedHeight64, hashExpected.ToString().c_str());
-        AppendStateDigest(true);
-        ReplayExit(0);
-    }
-
-    if (mapArgs.count("-loadblock"))
-    {
-        uiInterface.InitMessage(_("Importing blockchain data file."));
-
-        for (string strFile : mapMultiArgs["-loadblock"])
-        {
-            FILE *file = fopen(strFile.c_str(), "rb");
-            if (file)
-                LoadExternalBlockFile(file);
-        }
-        AppendStateDigest(true);
-        exit(0);
-    }
-
-    fs::path pathBootstrap = GetDataDir() / "bootstrap.dat";
-    if (fs::exists(pathBootstrap)) {
-        uiInterface.InitMessage(_("Importing bootstrap blockchain data file."));
-
-        FILE *file = fopen(pathBootstrap.string().c_str(), "rb");
-        if (file) {
-            fs::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
-            LoadExternalBlockFile(file);
-            RenameOver(pathBootstrap, pathBootstrapOld);
-        }
-    }
-
-    // ********************************************************* Step 10: load peers
-
-    uiInterface.InitMessage(_("Loading addresses..."));
-    printf("Loading addresses...\n");
-    nStart = GetTimeMillis();
-
-    {
-        CAddrDB adb;
-        if (!adb.Read(addrman))
-            printf("Invalid or missing peers.dat; recreating\n");
-    }
-
-    printf("Loaded %i addresses from peers.dat  %" PRId64"ms\n",
-           addrman.size(), GetTimeMillis() - nStart);
-
 
     // ********************************************************* Step 10.1: startup secure messaging
 
@@ -3299,8 +3214,134 @@ bool AppInit2()
         }
     }
 
-    // Background workers start only after every DAG and epoch-state integrity/schema
-    // guard above has passed.
+    // Recover after the DAG and epoch-state guards, before imports advance the tip.
+    {
+        std::string strRecoveryError;
+        if (!VerifyAndRecoverStartupChain(strRecoveryError))
+            return InitError("Startup chain recovery failed: " + strRecoveryError);
+    }
+
+    // ********************************************************* Step 9: import blocks
+
+    fFullReplayVerify = GetBoolArg("-fullreplayverify", false);
+
+    // The import paths below run ConnectBlock, which for shielded chains needs the
+    // ZK proof context (SeedGenesisCommitments / CreateBlindCommitment). It is
+    // otherwise initialized at node start (Step 11), after this step, so initialize
+    // it now when importing. Idempotent (boost::call_once) -> the Step 11 call no-ops.
+    if (mapArgs.count("-replayblocks") || mapArgs.count("-loadblock"))
+    {
+        if (!CZKContext::Initialize())
+            return InitError(_("Failed to initialize the zero-knowledge proof context for block import."));
+    }
+
+    // -replayblocks=<dir|file>: in-binary full-validation replay. Imports every
+    // blkNNNN.dat in <dir> (or a single file) through the real ProcessBlock pipeline
+    // with full ECDSA verification forced (no checkpoint signature skip), into the
+    // active datadir. Used to re-validate chain history end to end without an
+    // external tool. Files are imported in name order. An empty source, an unreadable file,
+    // or a file yielding no new block fails the replay; release evidence uses a fresh datadir.
+    if (mapArgs.count("-replayblocks"))
+    {
+        fFullReplayVerify = true;
+        fs::path pathSrc = fs::path(GetArg("-replayblocks", ""));
+        uiInterface.InitMessage(_("Replaying blocks with full verification..."));
+
+        if (!mapArgs.count("-replayexpectedheight") ||
+            !mapArgs.count("-replayexpectedhash"))
+            return ReplayFail(
+                "-replayblocks requires both -replayexpectedheight and "
+                "-replayexpectedhash so a partial history cannot pass");
+        const int64_t nExpectedHeight64 =
+            GetArg("-replayexpectedheight", (int64_t)-1);
+        const std::string strExpectedHash =
+            GetArg("-replayexpectedhash", "");
+        if (nExpectedHeight64 < 0 ||
+            nExpectedHeight64 > std::numeric_limits<int>::max() ||
+            strExpectedHash.size() != 64 || !IsHex(strExpectedHash))
+            return ReplayFail(
+                "-replayexpectedheight/-replayexpectedhash are malformed");
+        uint256 hashExpected;
+        hashExpected.SetHex(strExpectedHash);
+
+        std::vector<fs::path> vFiles;
+        if (fs::is_directory(pathSrc))
+        {
+            for (fs::directory_iterator it(pathSrc), end; it != end; ++it)
+            {
+                std::string name = it->path().filename().string();
+                if (name.size() >= 8 && name.compare(0, 3, "blk") == 0 &&
+                    name.compare(name.size() - 4, 4, ".dat") == 0)
+                    vFiles.push_back(it->path());
+            }
+            std::sort(vFiles.begin(), vFiles.end());
+        }
+        else if (fs::exists(pathSrc))
+        {
+            vFiles.push_back(pathSrc);
+        }
+
+        if (vFiles.empty())
+            return ReplayFail(strprintf(
+                "-replayblocks found no blkNNNN.dat files at %s",
+                pathSrc.string().c_str()));
+
+        printf("-replayblocks: %d block file(s) from %s, full ECDSA verify ON\n",
+               (int)vFiles.size(), pathSrc.string().c_str());
+        for (const fs::path& f : vFiles)
+        {
+            FILE *file = fopen(f.string().c_str(), "rb");
+            if (!file)
+                return ReplayFail(strprintf(
+                    "-replayblocks could not open %s",
+                    f.string().c_str()));
+            if (!LoadExternalBlockFile(file))
+                return ReplayFail(strprintf(
+                    "-replayblocks did not cleanly validate every block in %s",
+                    f.string().c_str()));
+        }
+        if (!pindexBest ||
+            pindexBest->nHeight != (int)nExpectedHeight64 ||
+            pindexBest->GetBlockHash() != hashExpected)
+            return ReplayFail(strprintf(
+                "-replayblocks terminal tip mismatch: expected %d/%s, got %d/%s",
+                (int)nExpectedHeight64, hashExpected.ToString().c_str(),
+                pindexBest ? pindexBest->nHeight : -1,
+                pindexBest ? pindexBest->GetBlockHash().ToString().c_str()
+                           : uint256(0).ToString().c_str()));
+        printf("-replayblocks: trusted terminal tip verified at %d/%s\n",
+               (int)nExpectedHeight64, hashExpected.ToString().c_str());
+        AppendStateDigest(true);
+        ReplayExit(0);
+    }
+
+    if (mapArgs.count("-loadblock"))
+    {
+        uiInterface.InitMessage(_("Importing blockchain data file."));
+
+        for (string strFile : mapMultiArgs["-loadblock"])
+        {
+            FILE *file = fopen(strFile.c_str(), "rb");
+            if (file)
+                LoadExternalBlockFile(file);
+        }
+        AppendStateDigest(true);
+        exit(0);
+    }
+
+    fs::path pathBootstrap = GetDataDir() / "bootstrap.dat";
+    if (fs::exists(pathBootstrap)) {
+        uiInterface.InitMessage(_("Importing bootstrap blockchain data file."));
+
+        FILE *file = fopen(pathBootstrap.string().c_str(), "rb");
+        if (file) {
+            fs::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
+            LoadExternalBlockFile(file);
+            RenameOver(pathBootstrap, pathBootstrapOld);
+        }
+    }
+
+    // Start workers after recovery and imports.
     LoadCollateralnodeAnnouncements();
     NewThread(ThreadCheckCollaTeralPool, NULL);
     // Closes a recorded IV5 scan gap once a seed exists. The unlock path must not: it runs
@@ -3357,7 +3398,7 @@ bool AppInit2()
 	else
         printf("Debugging is not enabled.\n");
 
-    if (!NewThread(StartNode, NULL))
+    if (!fNodeStartedForRepair && !NewThread(StartNode, NULL))
         InitError(_("Error: could not start node"));
 
     if (fServer)
@@ -3414,6 +3455,9 @@ bool AppInit2()
         return InitError(strErrors.str());
 
     fSuccessfullyLoaded = true;
+    SetStartupRecoveryActive(false);
+    if (fNodeStartedForRepair && !StartStakeMiner())
+        return InitError(_("Could not start staking after block data recovery"));
 
 #if !defined(QT_GUI)
     startupBanner.Ready();
