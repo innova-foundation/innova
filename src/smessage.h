@@ -536,6 +536,8 @@ struct NyxGroupView
 /** Groups this wallet belongs or belonged to; fRequest when the owner is not a known contact. */
 void SecureMsgCollectGroups(std::vector<NyxGroupView>& out);
 bool SecureMsgGetGroup(const std::string& gid, NyxGroupView& out);
+/** Process queued catch-up outside cs_smsg and cs_smsgDB. */
+void SecureMsgGroupCatchUp();
 /** Group messages after applying roster, replies, reactions, edits and deletes; deduplicated by mid. */
 void SecureMsgCollectGroupThread(const std::string& gid, std::vector<NyxThreadMsg>& out, std::vector<bool>& mine);
 int SecureMsgGroupCreate(const std::string& from, const std::string& name, const std::vector<std::string>& members,

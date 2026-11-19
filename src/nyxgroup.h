@@ -23,6 +23,7 @@ static const size_t NYX_GROUP_NAME_MAX = 48;
 static const size_t NYX_GROUP_ADDR_MAX = 64;
 static const size_t NYX_TYPING_GROUP_MAX = 3;
 static const int NYX_GROUP_OPS_MAX = 64;       // chained ops after genesis
+static const int64_t NYX_GROUP_HINT_MAX_AGE = 5 * 60;
 static const size_t NYX_GID_HEX = 64;
 
 enum NyxGroupOp
@@ -121,8 +122,11 @@ bool NyxGroupMsgAllowed(const NyxGroupState& s, const std::string& signer, int64
 
 /** Catch-up records for a peer's epoch and head; no message body is included. */
 std::vector<NyxGroupRec> NyxGroupCatchUpRecords(const NyxGroupState& s, int epoch, const std::string& head, size_t maxBytes);
-/** A current member advertised a roster this node has not applied yet. */
+/** A current member advertised a head missing from verified history. */
 bool NyxGroupRosterPending(const NyxGroupState& s, const std::string& sender, const NyxGroupRec& rec);
+/** Missing heads keep requesting catch-up; hints for known older heads expire. */
+bool NyxGroupCatchUpHint(const NyxGroupState& s, const std::string& sender, const NyxGroupRec& rec,
+                         int64_t received, int64_t now, NyxGroupRec& hint);
 
 struct NyxGroupEvent
 {

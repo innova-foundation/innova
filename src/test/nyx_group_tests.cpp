@@ -3,10 +3,21 @@
 #include "nyxembed.h"
 #include "nyxext.h"
 #include "nyxgroup.h"
+#include "nyxidentity.h"
+#include "base58.h"
+#include "init.h"
+#include "smessage.h"
+#include "util.h"
+#include "json/json_spirit_utils.h"
 
 #include <algorithm>
+#include <boost/filesystem.hpp>
 #include <map>
+#include <memory>
 #include <stdio.h>
+#include <string.h>
+
+extern leveldb::DB* smsgDB;
 
 BOOST_AUTO_TEST_SUITE(nyx_group_tests)
 
@@ -133,6 +144,221 @@ static NyxGroupEvent Ev(const std::string& sender, int64_t ts, const std::string
     return e;
 }
 
+struct LegacyGroupPeers
+{
+    CWallet wallet;
+    CWallet* savedWallet;
+    leveldb::DB* savedDB;
+    bool savedEnabled;
+    std::vector<SecMsgAddress> savedAddresses;
+    boost::filesystem::path dir;
+    std::unique_ptr<leveldb::DB> dbs[3];
+    std::string addresses[3];
+
+    LegacyGroupPeers() : savedWallet(pwalletMain), savedDB(smsgDB), savedEnabled(fSecMsgEnabled),
+                         savedAddresses(smsgAddresses)
+    {
+        pwalletMain = &wallet;
+        fSecMsgEnabled = true;
+        NyxGroupSetRecover(0);
+    }
+
+    ~LegacyGroupPeers()
+    {
+        smsgDB = savedDB;
+        pwalletMain = savedWallet;
+        fSecMsgEnabled = savedEnabled;
+        smsgAddresses = savedAddresses;
+        NyxGroupSetRecover(FakeRecover);
+        for (auto& db : dbs)
+            db.reset();
+        if (!dir.empty())
+            boost::filesystem::remove_all(dir);
+    }
+
+    void Init()
+    {
+        {
+            LOCK(wallet.cs_wallet);
+            for (auto& address : addresses)
+            {
+                CKey key;
+                key.MakeNewKey(true);
+                BOOST_REQUIRE(wallet.AddKeyPubKey(key, key.GetPubKey()));
+                address = CBitcoinAddress(key.GetPubKey().GetID()).ToString();
+            }
+            wallet.mapAddressBook[CBitcoinAddress(addresses[0]).Get()] = "group";
+        }
+        dir = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("nyx-group-%%%%-%%%%");
+        boost::filesystem::create_directories(dir);
+        for (int i = 0; i < 3; ++i)
+        {
+            leveldb::Options options;
+            options.create_if_missing = true;
+            leveldb::DB* db = NULL;
+            const auto status = leveldb::DB::Open(options, (dir / std::to_string(i)).string(), &db);
+            dbs[i].reset(db);
+            BOOST_REQUIRE_MESSAGE(status.ok(), status.ToString());
+        }
+        Select(0);
+    }
+
+    void Select(int i)
+    {
+        smsgDB = dbs[i].get();
+        smsgAddresses.assign(1, SecMsgAddress(addresses[i], true, false));
+    }
+
+    void SignAs(NyxGroupRec& rec, const std::string& address)
+    {
+        CKeyID id;
+        CKey key;
+        BOOST_REQUIRE(CBitcoinAddress(address).GetKeyID(id));
+        BOOST_REQUIRE(wallet.GetKey(id, key));
+        unsigned char digest[32];
+        NyxGroupDigest(rec, digest);
+        uint256 hash;
+        std::copy(digest, digest + 32, hash.begin());
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(key.SignCompact(hash, sig));
+        rec.sig = HexStr(sig.begin(), sig.end());
+    }
+
+    void SendRecord(int from, int to, const NyxGroupRec& rec)
+    {
+        Select(from);
+        std::string sender = addresses[from], recipient = addresses[to], error;
+        std::string plain = NyxGroupPlain("team", "", rec, {}, SMSG_MAX_MSG_BYTES);
+        BOOST_REQUIRE(!plain.empty());
+        BOOST_REQUIRE_EQUAL(SecureMsgSend(sender, recipient, plain, error, 0, false), 0);
+    }
+
+    NyxGroupRec DecodeRecord(SecMsgStored stored)
+    {
+        unsigned char *header = NULL, *payload = NULL;
+        uint32_t size = 0;
+        MessageData msg;
+        BOOST_REQUIRE(SecureMsgSplitStored(stored.vchMessage, header, payload, size));
+        BOOST_REQUIRE_EQUAL(SecureMsgDecrypt(false, stored.sAddrTo, header, payload, size, msg), 0);
+        std::string text, ext;
+        NyxSplitPlain(SecureMsgPlaintext(msg), text, ext);
+        const NyxRecords records = NyxParseRecords(ext);
+        BOOST_REQUIRE(records.fGroup);
+        return records.group;
+    }
+
+    std::vector<SecMsgStored> TakeQueue()
+    {
+        LOCK(cs_smsgDB);
+        SecMsgDB db;
+        BOOST_REQUIRE(db.Open("cw"));
+        std::string prefix = "qm";
+        unsigned char key[18];
+        SecMsgStored stored;
+        std::vector<SecMsgStored> out;
+        std::vector<std::vector<unsigned char> > keys;
+        std::unique_ptr<leveldb::Iterator> it(db.pdb->NewIterator(leveldb::ReadOptions()));
+        while (db.NextSmesg(it.get(), prefix, key, stored))
+        {
+            out.push_back(stored);
+            keys.push_back(std::vector<unsigned char>(key, key + sizeof(key)));
+        }
+        it.reset();
+        for (auto& k : keys)
+            BOOST_REQUIRE(db.EraseSmesg(k.data()));
+        return out;
+    }
+
+    void Deliver(int i, std::vector<SecMsgStored> records, bool catchUp = true)
+    {
+        Select(i);
+        for (auto& record : records)
+        {
+            if (record.sAddrTo != addresses[i])
+                continue;
+            unsigned char *header = NULL, *payload = NULL;
+            uint32_t size = 0;
+            BOOST_REQUIRE(SecureMsgSplitStored(record.vchMessage, header, payload, size));
+            LOCK(cs_smsg);
+            BOOST_REQUIRE_EQUAL(SecureMsgScanMessage(header, payload, size, false), 0);
+        }
+        if (catchUp)
+            SecureMsgGroupCatchUp();
+    }
+};
+
+struct V2GroupRows
+{
+    LegacyGroupPeers peers;
+    bool savedV2;
+    std::string local;
+    unsigned char sk[32];
+    uint64_t sequence;
+
+    V2GroupRows() : savedV2(fNyxV2), sequence(0)
+    {
+        fNyxV2 = true;
+        NyxIdForget();
+    }
+
+    ~V2GroupRows()
+    {
+        NyxIdForget();
+        fNyxV2 = savedV2;
+    }
+
+    void Init()
+    {
+        peers.Init();
+        json_spirit::Object out;
+        std::string error;
+        BOOST_REQUIRE(NyxIdKeyringInit(peers.addresses[1], NYX_MODE_CLASSICAL, out, error));
+        CKeyID id;
+        BOOST_REQUIRE(CBitcoinAddress(peers.addresses[1]).GetKeyID(id));
+        local.assign((const char*)id.begin(), 20);
+        LOCK(cs_smsgDB);
+        std::string stored;
+        BOOST_REQUIRE(smsgDB->Get(leveldb::ReadOptions(), "nyxsk", &stored).ok());
+        BOOST_REQUIRE_EQUAL(stored.size(), 33u);
+        BOOST_REQUIRE_EQUAL(stored[0], 0);
+        memcpy(sk, stored.data() + 1, 32);
+    }
+
+    // Persist the same sealed row format used by group delivery.
+    void Put(const std::string& sender, const NyxGroupRec& rec, bool outgoing = false,
+             int64_t age = NYX_GROUP_HINT_MAX_AGE + 10)
+    {
+        CKeyID id;
+        BOOST_REQUIRE(CBitcoinAddress(sender).GetKeyID(id));
+        const auto gid = ParseHex(rec.gid);
+        BOOST_REQUIRE_EQUAL(gid.size(), 32u);
+        const int64_t received = GetTime() - age;
+        unsigned char logical[16] = {0};
+        ++sequence;
+        memcpy(logical, &sequence, sizeof(sequence));
+        std::string key = "nyg" + local + std::string((const char*)gid.data(), gid.size());
+        for (int i = 7; i >= 0; --i)
+            key.push_back((char)(received >> (8 * i)));
+        key.append((const char*)logical, sizeof(logical));
+        key.push_back((char)outgoing);
+        key.append((const char*)id.begin(), 20);
+        std::string value(1, (char)outgoing);
+        value.append((const char*)id.begin(), 20);
+        value.append(16, '\0');
+        value.append((const char*)&received, sizeof(received));
+        value.append((const char*)logical, sizeof(logical));
+        value.push_back(NYX_MODE_CLASSICAL);
+        value.append((const char*)gid.data(), gid.size());
+        const std::string text = NyxGroupPlain("team", "", rec, {}, 4000);
+        BOOST_REQUIRE(!text.empty());
+        value.append(text);
+        std::string sealed;
+        BOOST_REQUIRE(NyxStoreSeal(sk, key, value, sealed));
+        LOCK(cs_smsgDB);
+        BOOST_REQUIRE(smsgDB->Put(leveldb::WriteOptions(), key, sealed).ok());
+    }
+};
+
 BOOST_GLOBAL_FIXTURE(FakeSigs);
 
 BOOST_AUTO_TEST_CASE(group_codec_roundtrip)
@@ -144,7 +370,7 @@ BOOST_AUTO_TEST_CASE(group_codec_roundtrip)
     recs.push_back(Op(5, NYX_GOP_LEAVE));
     recs.push_back(Op(6, NYX_GOP_RENAME, "new name"));
     recs.push_back(Op(7, NYX_GOP_OWNER, B));
-    recs.push_back(Op(65535, NYX_GOP_MSG));
+    recs.push_back(Op(NYX_GROUP_OPS_MAX, NYX_GOP_MSG));
     recs.push_back(Op(3, NYX_GOP_SYNC));
     for (const NyxGroupRec& g : recs)
     {
@@ -808,6 +1034,859 @@ BOOST_AUTO_TEST_CASE(v2_group_missed_removal_epoch_catchup)
     BOOST_CHECK(NyxGroupMsgAllowed(owner, A, 5, stale.epoch, stale.head));
     BOOST_CHECK(NyxGroupOthers(stale.members, A) == std::vector<std::string>({O}));
     BOOST_CHECK(!NyxGroupMsgAllowed(owner, B, 5, stale.epoch, stale.head));
+}
+
+BOOST_AUTO_TEST_CASE(group_epoch_limit_on_wire)
+{
+    const int ops[] = {NYX_GOP_MSG, NYX_GOP_SYNC, NYX_GOP_LEAVE, NYX_GOP_ADD,
+                       NYX_GOP_REMOVE, NYX_GOP_RENAME, NYX_GOP_OWNER};
+    for (int op : ops)
+    {
+        NyxGroupRec rec = Op(NYX_GROUP_OPS_MAX, op, A);
+        const std::string wire = NyxEncodeGroup(rec);
+        BOOST_REQUIRE(!wire.empty());
+        NyxGroupRec decoded;
+        BOOST_REQUIRE(NyxDecodeGroup(wire, decoded));
+        for (const std::string& epoch : {std::string("0041"), std::string("ffff")})
+        {
+            std::string bad = wire;
+            bad.replace(2 + NYX_GID_HEX, 4, epoch);
+            BOOST_CHECK(!NyxDecodeGroup(bad, decoded));
+            NyxGroupRec bundle;
+            bundle.gid = rec.gid;
+            bundle.op = NYX_GOP_CHAIN;
+            bundle.chain.push_back(bad);
+            BOOST_CHECK(NyxEncodeGroup(bundle).empty());
+        }
+        rec.epoch = NYX_GROUP_OPS_MAX + 1;
+        BOOST_CHECK(NyxEncodeGroup(rec).empty());
+        rec.epoch = 65535;
+        BOOST_CHECK(NyxEncodeGroup(rec).empty());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(group_future_heads_block_until_verified_without_expiry)
+{
+    NyxGroupState s;
+    BOOST_REQUIRE(NyxGroupApply(s, O, 1, G0));
+    const int64_t received = 1000;
+    for (int op : {NYX_GOP_MSG, NYX_GOP_SYNC})
+        for (int epoch : {1, NYX_GROUP_OPS_MAX, 65535})
+        {
+            NyxGroupRec rec = Op(epoch, op), hint;
+            const bool valid = epoch <= NYX_GROUP_OPS_MAX;
+            BOOST_CHECK_EQUAL(NyxGroupRosterPending(s, A, rec), valid);
+            BOOST_CHECK_EQUAL(NyxGroupRosterPending(s, O, rec), valid);
+            BOOST_CHECK_EQUAL(NyxGroupCatchUpHint(s, A, rec, received, received, hint),
+                              epoch <= NYX_GROUP_OPS_MAX);
+            BOOST_CHECK_EQUAL(NyxGroupCatchUpHint(s, A, rec, received,
+                              received + NYX_GROUP_HINT_MAX_AGE + 1, hint), valid);
+            BOOST_CHECK(!NyxGroupCatchUpHint(s, X, rec, received, received, hint));
+            BOOST_CHECK_EQUAL(NyxGroupCatchUpHint(s, A, rec, received + 1, received, hint), valid);
+            BOOST_CHECK(NyxGroupMsgAllowed(s, A, received, s.epoch, s.head));
+        }
+    NyxGroupRec rec = Op(1, NYX_GOP_MSG), hint;
+    BOOST_CHECK(NyxGroupCatchUpHint(s, A, rec, received, received + NYX_GROUP_HINT_MAX_AGE, hint));
+    rec.epoch = s.epoch;
+    rec.prev = s.head;
+    BOOST_CHECK(!NyxGroupCatchUpHint(s, A, rec, received, received, hint));
+    BOOST_CHECK(NyxGroupCatchUpRecords(s, 65535, std::string(32, 'a'), 4000).empty());
+    BOOST_CHECK(NyxGroupCatchUpRecords(s, -1, std::string(32, 'a'), 4000).empty());
+}
+
+BOOST_AUTO_TEST_CASE(group_pending_roster_checks_signatures)
+{
+    NyxGroupState s;
+    BOOST_REQUIRE(NyxGroupApply(s, O, 1, G0));
+    NyxGroupRec rec = Next(s, NYX_GOP_RENAME, "later", O);
+    rec.epoch = 2;
+    Sign(rec, O);
+    BOOST_CHECK(NyxGroupRosterPending(s, A, rec));
+    NyxGroupRec hint;
+    BOOST_REQUIRE(NyxGroupCatchUpHint(s, A, rec, 1000, 2000, hint));
+    BOOST_CHECK_EQUAL(hint.epoch, rec.epoch);
+    BOOST_CHECK_EQUAL(hint.prev, NyxGroupOpHash(rec));
+    BOOST_CHECK_EQUAL(hint.op, NYX_GOP_SYNC);
+    BOOST_CHECK(!NyxGroupRosterPending(s, X, rec));
+    NyxGroupRec forged = rec;
+    forged.sig = std::string(130, 'f');
+    BOOST_CHECK(!NyxGroupRosterPending(s, A, forged));
+    BOOST_CHECK(!NyxGroupCatchUpHint(s, A, forged, 1000, 1000, hint));
+    forged.epoch = s.epoch + 1;
+    Sign(forged, A);
+    BOOST_CHECK(!NyxGroupRosterPending(s, A, forged));
+    BOOST_CHECK(!NyxGroupCatchUpHint(s, A, forged, 1000, 1000, hint));
+    forged = rec;
+    forged.epoch = 65535;
+    Sign(forged, O);
+    BOOST_CHECK(!NyxGroupRosterPending(s, A, forged));
+    BOOST_CHECK(!NyxGroupCatchUpHint(s, A, forged, 1000, 1000, hint));
+    NyxGroupRec bundle;
+    bundle.gid = s.gid;
+    bundle.op = NYX_GOP_CHAIN;
+    bundle.chain = {NyxEncodeGroup(rec)};
+    BOOST_CHECK(NyxGroupRosterPending(s, A, bundle));
+    BOOST_CHECK(NyxGroupCatchUpHint(s, A, bundle, 1000, 2000, hint));
+    forged = rec;
+    forged.epoch = NYX_GROUP_OPS_MAX;
+    forged.sig = std::string(130, 'f');
+    bundle.chain.insert(bundle.chain.begin(), NyxEncodeGroup(forged));
+    BOOST_CHECK(NyxGroupRosterPending(s, A, bundle));
+    BOOST_REQUIRE(NyxGroupCatchUpHint(s, A, bundle, 1000, 1000, hint));
+    BOOST_CHECK_EQUAL(hint.epoch, rec.epoch);
+    BOOST_CHECK_EQUAL(hint.prev, NyxGroupOpHash(rec));
+    rec.epoch = s.epoch + 1;
+    Sign(rec, A);
+    bundle.chain = {NyxEncodeGroup(rec)};
+    BOOST_CHECK(!NyxGroupRosterPending(s, A, bundle));
+    BOOST_CHECK(!NyxGroupCatchUpHint(s, A, bundle, 1000, 1000, hint));
+    BOOST_REQUIRE(NyxGroupApply(s, O, 2, Next(s, NYX_GOP_OWNER, A, O)));
+    rec = Next(s, NYX_GOP_RENAME, "old owner", O);
+    BOOST_CHECK(!NyxGroupRosterPending(s, O, rec));
+}
+
+BOOST_AUTO_TEST_CASE(group_missing_predecessor_keeps_a_recovered_tampered_hint)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    const std::string& owner = peers.addresses[0];
+    const std::string& member = peers.addresses[1];
+    const NyxGroupRec genesis = Roster(0, {owner, member}, "team", owner);
+    NyxGroupState initial;
+    BOOST_REQUIRE(NyxGroupApply(initial, owner, 1, genesis));
+    NyxGroupState current = initial;
+    NyxGroupRec handover = Next(current, NYX_GOP_OWNER, member, owner);
+    peers.SignAs(handover, owner);
+    BOOST_REQUIRE(NyxGroupApply(current, owner, 2, handover));
+    NyxGroupRec rename = Next(current, NYX_GOP_RENAME, "later", member);
+    peers.SignAs(rename, member);
+    BOOST_REQUIRE(NyxGroupApply(current, member, 3, rename));
+
+    NyxGroupRec tampered = rename;
+    tampered.epoch = NYX_GROUP_OPS_MAX;
+    tampered.prev = std::string(32, 'a');
+    peers.SignAs(tampered, member);
+    BOOST_REQUIRE_EQUAL(NyxGroupRecover(tampered), member);
+    tampered.name = "tampered";
+    const std::string recovered = NyxGroupRecover(tampered);
+    BOOST_REQUIRE(!recovered.empty());
+    BOOST_REQUIRE(recovered != owner && recovered != member);
+    NyxGroupRec invalid = tampered;
+    invalid.sig = std::string(130, 'f');
+    BOOST_CHECK(NyxGroupRecover(invalid).empty());
+    BOOST_CHECK(!NyxGroupRosterPending(initial, member, invalid));
+    // The missing predecessor prevents authenticating the recovered signer.
+    BOOST_CHECK(NyxGroupRosterPending(initial, member, tampered));
+    NyxGroupRec hint;
+    BOOST_REQUIRE(NyxGroupCatchUpHint(initial, member, tampered, 1, 10000, hint));
+    BOOST_CHECK_EQUAL(hint.epoch, tampered.epoch);
+    BOOST_CHECK_EQUAL(hint.prev, NyxGroupOpHash(tampered));
+    for (bool reverse : {false, true})
+    {
+        std::vector<std::string> chain = {NyxEncodeGroup(tampered), NyxEncodeGroup(rename)};
+        if (reverse)
+            std::reverse(chain.begin(), chain.end());
+        const auto bundles = NyxGroupChainBundles(genesis.gid, chain, 4000);
+        BOOST_REQUIRE_EQUAL(bundles.size(), 1u);
+        BOOST_CHECK(NyxGroupRosterPending(initial, member, bundles[0]));
+        BOOST_REQUIRE(NyxGroupCatchUpHint(initial, member, bundles[0], 1, 10000, hint));
+        BOOST_CHECK_EQUAL(hint.epoch, tampered.epoch);
+        BOOST_CHECK_EQUAL(hint.prev, NyxGroupOpHash(tampered));
+        const auto states = NyxBuildGroups({Ev(owner, 1, "g", genesis),
+                                          Ev(owner, 2, "h", handover), Ev(member, 3, "b", bundles[0])});
+        const auto it = states.find(genesis.gid);
+        BOOST_REQUIRE(it != states.end());
+        BOOST_CHECK_EQUAL(it->second.head, current.head);
+        BOOST_CHECK(!it->second.fFrozen);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(group_head_claims_resolve_only_against_verified_history)
+{
+    NyxGroupState owner;
+    const NyxGroupRec genesis = Roster(0, {O, A, B});
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 1, genesis));
+    const NyxGroupState initial = owner;
+    const NyxGroupRec removal = Next(owner, NYX_GOP_REMOVE, B, O);
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 2, removal));
+    const NyxGroupState removed = owner;
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 3, Next(owner, NYX_GOP_OWNER, A, O)));
+    const NyxGroupRec leave = Leave(owner, O);
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 4, leave));
+
+    std::vector<NyxGroupRec> claims;
+    for (int op : {NYX_GOP_MSG, NYX_GOP_SYNC})
+    {
+        NyxGroupRec rec;
+        rec.gid = owner.gid;
+        rec.op = op;
+        rec.epoch = removed.epoch;
+        rec.prev = removed.head;
+        claims.push_back(rec);
+    }
+    claims.push_back(leave);
+    const auto bundles = NyxGroupChainBundles(owner.gid, {NyxEncodeGroup(leave)}, 4000);
+    BOOST_REQUIRE_EQUAL(bundles.size(), 1u);
+    claims.push_back(bundles[0]);
+    for (const auto& claim : claims)
+    {
+        std::vector<NyxGroupEvent> rows = {Ev(O, 1, "genesis", genesis), Ev(A, 5, "head", claim)};
+        NyxGroupState stale = NyxBuildGroups(rows)[owner.gid];
+        BOOST_REQUIRE_EQUAL(stale.head, initial.head);
+        BOOST_REQUIRE(stale.IsMember(B));
+        BOOST_CHECK(NyxGroupRosterPending(stale, A, claim));
+        NyxGroupRec hint;
+        BOOST_REQUIRE(NyxGroupCatchUpHint(stale, A, claim, 5, 10000, hint));
+        BOOST_CHECK_EQUAL(hint.epoch, claim.op == NYX_GOP_CHAIN ? leave.epoch : claim.epoch);
+        BOOST_CHECK_EQUAL(hint.prev, claim.op == NYX_GOP_CHAIN ? leave.prev : claim.prev);
+        const auto request = NyxGroupCatchUpRecords(stale, hint.epoch, hint.prev, 4000);
+        BOOST_REQUIRE_EQUAL(request.size(), 1u);
+        const auto replies = NyxGroupCatchUpRecords(owner, request[0].epoch, request[0].prev, 4000);
+        BOOST_REQUIRE(!replies.empty());
+        for (const auto& reply : replies)
+            rows.push_back(Ev(A, 10001, "chain", reply));
+        stale = NyxBuildGroups(rows)[owner.gid];
+        BOOST_CHECK_EQUAL(stale.head, owner.head);
+        BOOST_CHECK(!NyxGroupRosterPending(stale, A, claim));
+        BOOST_CHECK(NyxGroupOthers(stale.members, A).empty());
+    }
+
+    for (int op : {NYX_GOP_MSG, NYX_GOP_SYNC})
+        for (const auto& state : {initial, removed, owner})
+        {
+            NyxGroupRec rec, hint;
+            rec.gid = owner.gid;
+            rec.op = op;
+            rec.epoch = state.epoch;
+            rec.prev = state.head;
+            BOOST_CHECK(!NyxGroupRosterPending(owner, A, rec));
+            BOOST_CHECK(!NyxGroupCatchUpHint(owner, A, rec, 1, 10000, hint));
+            BOOST_CHECK_EQUAL(NyxGroupCatchUpHint(owner, A, rec, 10000, 10000, hint),
+                              state.epoch < owner.epoch);
+            rec.prev = std::string(32, 'f');
+            BOOST_CHECK(NyxGroupRosterPending(owner, A, rec));
+            BOOST_CHECK(NyxGroupCatchUpHint(owner, A, rec, 1, 10000, hint));
+            BOOST_CHECK(!NyxGroupRosterPending(owner, B, rec));
+            rec.prev.clear();
+            BOOST_CHECK(!NyxGroupRosterPending(owner, A, rec));
+            rec.prev = state.head;
+            rec.gid = GID;
+            BOOST_CHECK(!NyxGroupRosterPending(owner, A, rec));
+        }
+}
+
+BOOST_AUTO_TEST_CASE(group_bundle_hint_uses_the_highest_missing_head)
+{
+    NyxGroupState initial;
+    BOOST_REQUIRE(NyxGroupApply(initial, O, 1, G0));
+    NyxGroupState current = initial;
+    const NyxGroupRec handover = Next(current, NYX_GOP_OWNER, A, O);
+    BOOST_REQUIRE(NyxGroupApply(current, O, 2, handover));
+    const NyxGroupRec rename = Next(current, NYX_GOP_RENAME, "later", A);
+    const auto bundles = NyxGroupChainBundles(current.gid,
+                         {NyxEncodeGroup(rename), NyxEncodeGroup(handover)}, 4000);
+    BOOST_REQUIRE_EQUAL(bundles.size(), 1u);
+    NyxGroupRec hint;
+    BOOST_CHECK(NyxGroupRosterPending(initial, A, bundles[0]));
+    BOOST_REQUIRE(NyxGroupCatchUpHint(initial, A, bundles[0], 1, 10000, hint));
+    BOOST_CHECK_EQUAL(hint.epoch, rename.epoch);
+    BOOST_CHECK_EQUAL(hint.prev, NyxGroupOpHash(rename));
+    NyxGroupRec invalid = bundles[0];
+    invalid.chain.push_back("bad");
+    BOOST_CHECK(!NyxGroupRosterPending(initial, A, invalid));
+    BOOST_CHECK(!NyxGroupCatchUpHint(initial, A, invalid, 1, 10000, hint));
+    initial.fFrozen = true;
+    BOOST_CHECK(!NyxGroupRosterPending(initial, A, bundles[0]));
+    BOOST_CHECK(!NyxGroupCatchUpHint(initial, A, bundles[0], 1, 10000, hint));
+    initial.fFrozen = false;
+    initial.fValid = false;
+    BOOST_CHECK(!NyxGroupRosterPending(initial, A, bundles[0]));
+}
+
+BOOST_AUTO_TEST_CASE(group_send_gate_waits_for_authenticated_missing_removal)
+{
+    NyxGroupState owner;
+    const NyxGroupRec genesis = Roster(0, {O, A, B});
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 1, genesis));
+    const NyxGroupRec rename = Next(owner, NYX_GOP_RENAME, "renamed", O);
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 2, rename));
+    const NyxGroupRec removal = Next(owner, NYX_GOP_REMOVE, B, O);
+    BOOST_REQUIRE(NyxGroupApply(owner, O, 3, removal));
+    NyxGroupRec partial;
+    partial.gid = owner.gid;
+    partial.op = NYX_GOP_CHAIN;
+    partial.chain = {NyxEncodeGroup(removal)};
+    std::vector<NyxGroupEvent> rows = {Ev(O, 1, "g", genesis), Ev(A, 3, "r", partial)};
+    NyxGroupState stale = NyxBuildGroups(rows)[owner.gid];
+    BOOST_REQUIRE_EQUAL(stale.epoch, 0);
+    BOOST_REQUIRE(stale.IsMember(B));
+    // A signed removal pauses fan-out until its predecessors arrive.
+    BOOST_CHECK(NyxGroupRosterPending(stale, rows.back().sender, rows.back().rec));
+    NyxGroupRec hint;
+    BOOST_REQUIRE(NyxGroupCatchUpHint(stale, A, partial, 3, 1000, hint));
+    const auto request = NyxGroupCatchUpRecords(stale, hint.epoch, hint.prev, 4000);
+    BOOST_REQUIRE_EQUAL(request.size(), 1u);
+    const auto reply = NyxGroupCatchUpRecords(owner, request[0].epoch, request[0].prev, 4000);
+    BOOST_REQUIRE(!reply.empty());
+    for (const auto& bundle : reply)
+        rows.push_back(Ev(O, 1001, "sync", bundle));
+    stale = NyxBuildGroups(rows)[owner.gid];
+    BOOST_REQUIRE_EQUAL(stale.head, owner.head);
+    for (const auto& row : rows)
+        BOOST_CHECK(!NyxGroupRosterPending(stale, row.sender, row.rec));
+    BOOST_CHECK(NyxGroupOthers(stale.members, A) == std::vector<std::string>({O}));
+    BOOST_CHECK(!NyxGroupMsgAllowed(stale, B, 1002, stale.epoch, stale.head));
+}
+
+BOOST_AUTO_TEST_CASE(group_missed_handover_blocks_until_caught_up)
+{
+    const std::string C = Addr('c');
+    for (const std::string& successor : {A, X})
+    {
+        NyxGroupState owner;
+        const NyxGroupRec genesis = Roster(0, {O, A, B, C});
+        BOOST_REQUIRE(NyxGroupApply(owner, O, 1, genesis));
+        if (successor == X)
+            BOOST_REQUIRE(NyxGroupApply(owner, O, 2, Next(owner, NYX_GOP_ADD, X, O)));
+        BOOST_REQUIRE(NyxGroupApply(owner, O, 3, Next(owner, NYX_GOP_OWNER, successor, O)));
+        const NyxGroupRec removal = Next(owner, NYX_GOP_REMOVE, B, successor);
+        BOOST_REQUIRE(NyxGroupApply(owner, successor, 4, removal));
+        NyxGroupRec bundle;
+        bundle.gid = owner.gid;
+        bundle.op = NYX_GOP_CHAIN;
+        bundle.chain = {NyxEncodeGroup(removal)};
+        for (const NyxGroupRec& delivered : {removal, bundle})
+        {
+            std::vector<NyxGroupEvent> rows = {Ev(O, 1, "g", genesis), Ev(A, 4, "r", delivered)};
+            NyxGroupState stale = NyxBuildGroups(rows)[owner.gid];
+            BOOST_REQUIRE_EQUAL(stale.epoch, 0);
+            BOOST_CHECK_EQUAL(stale.owner, O);
+            BOOST_REQUIRE(stale.IsMember(B));
+            BOOST_CHECK(NyxGroupRosterPending(stale, A, delivered));
+            NyxGroupRec hint;
+            BOOST_REQUIRE(NyxGroupCatchUpHint(stale, A, delivered, 1000, 1000, hint));
+            BOOST_CHECK_EQUAL(hint.epoch, removal.epoch);
+            BOOST_CHECK_EQUAL(hint.prev, NyxGroupOpHash(removal));
+            NyxGroupRec expired;
+            BOOST_CHECK(NyxGroupCatchUpHint(stale, A, delivered, 1000,
+                                           1001 + NYX_GROUP_HINT_MAX_AGE, expired));
+            BOOST_CHECK(!NyxGroupRosterPending(stale, X, delivered));
+            const auto request = NyxGroupCatchUpRecords(stale, hint.epoch, hint.prev, 4000);
+            BOOST_REQUIRE_EQUAL(request.size(), 1u);
+            const auto replies = NyxGroupCatchUpRecords(owner, request[0].epoch, request[0].prev, 4000);
+            BOOST_REQUIRE(!replies.empty());
+            for (const auto& reply : replies)
+                rows.push_back(Ev(A, 1001, "sync", reply));
+            stale = NyxBuildGroups(rows)[owner.gid];
+            BOOST_REQUIRE_EQUAL(stale.head, owner.head);
+            BOOST_CHECK(!stale.IsMember(B));
+            BOOST_CHECK(!NyxGroupRosterPending(stale, A, delivered));
+            BOOST_CHECK(NyxGroupOthers(stale.members, C) == NyxGroupOthers(owner.members, C));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(v2_group_send_and_changes_wait_for_every_missing_head_path)
+{
+    V2GroupRows rows;
+    rows.Init();
+    const std::string& owner = rows.peers.addresses[0];
+    const std::string& member = rows.peers.addresses[1];
+    const std::string& removed = rows.peers.addresses[2];
+    for (int path = 0; path < 7; ++path)
+    {
+        const NyxGroupRec genesis = Roster(0, {owner, member, removed}, "team" + std::to_string(path), owner);
+        NyxGroupState current;
+        BOOST_REQUIRE(NyxGroupApply(current, owner, 1, genesis));
+        NyxGroupRec handover;
+        handover.gid = genesis.gid;
+        handover.op = NYX_GOP_OWNER;
+        handover.epoch = 1;
+        handover.prev = current.head;
+        handover.addr = member;
+        rows.peers.SignAs(handover, owner);
+        BOOST_REQUIRE(NyxGroupApply(current, owner, 2, handover));
+        NyxGroupRec removal;
+        removal.gid = genesis.gid;
+        removal.op = NYX_GOP_REMOVE;
+        removal.epoch = 2;
+        removal.prev = current.head;
+        removal.addr = removed;
+        rows.peers.SignAs(removal, member);
+        BOOST_REQUIRE(NyxGroupApply(current, member, 3, removal));
+        NyxGroupRec leave;
+        leave.gid = genesis.gid;
+        leave.op = NYX_GOP_LEAVE;
+        leave.epoch = current.epoch;
+        leave.prev = current.head;
+        rows.peers.SignAs(leave, owner);
+
+        NyxGroupRec claim;
+        claim.gid = genesis.gid;
+        claim.epoch = current.epoch;
+        claim.prev = current.head;
+        claim.op = path == 1 ? NYX_GOP_SYNC : NYX_GOP_MSG;
+        if (path == 2 || path == 3)
+            claim = removal;
+        if (path == 4 || path == 5)
+            claim = leave;
+        if (path == 3 || path == 5)
+        {
+            const auto bundles = NyxGroupChainBundles(genesis.gid, {NyxEncodeGroup(claim)}, 4000);
+            BOOST_REQUIRE_EQUAL(bundles.size(), 1u);
+            claim = bundles[0];
+        }
+        rows.Put(owner, genesis);
+        const bool outgoing = path == 6;
+        rows.Put(outgoing ? member : owner, claim, outgoing);
+        NyxIdForget(); // Reload the persisted claim as after a restart.
+        json_spirit::Object out;
+        std::string error;
+        BOOST_CHECK(!NyxGroupSend2(member, genesis.gid, "private", out, error));
+        BOOST_CHECK(error.find("catch-up") != std::string::npos);
+        BOOST_CHECK(out.empty());
+        for (const std::string& op : {std::string("leave"), std::string("add"), std::string("remove")})
+        {
+            error.clear();
+            BOOST_CHECK(!NyxGroupChange2(op, member, genesis.gid, removed, out, error));
+            BOOST_CHECK(error.find("catch-up") != std::string::npos);
+        }
+
+        rows.Put(owner, handover);
+        rows.Put(member, removal);
+        rows.Put(owner, leave);
+        error.clear();
+        BOOST_REQUIRE(NyxGroupSend2(member, genesis.gid, "private", out, error));
+        BOOST_CHECK_EQUAL(json_spirit::find_value(out, "copies").get_int(), 0);
+        const auto& members = json_spirit::find_value(out, "members").get_array();
+        BOOST_REQUIRE_EQUAL(members.size(), 1u);
+        BOOST_CHECK_EQUAL(json_spirit::find_value(members[0].get_obj(), "member").get_str(), member);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(v2_group_newer_head_supersedes_a_queued_older_hint)
+{
+    V2GroupRows rows;
+    rows.Init();
+    const std::string& owner = rows.peers.addresses[0];
+    const std::string& member = rows.peers.addresses[1];
+    json_spirit::Object out;
+    std::string error;
+    BOOST_REQUIRE(NyxIdKeyringInit(owner, NYX_MODE_CLASSICAL, out, error));
+    const NyxGroupRec genesis = Roster(0, {owner, member}, "team", owner);
+    NyxGroupRec rename;
+    rename.gid = genesis.gid;
+    rename.op = NYX_GOP_RENAME;
+    rename.epoch = 1;
+    rename.prev = NyxGroupOpHash(genesis);
+    rename.name = "later";
+    rows.peers.SignAs(rename, owner);
+    rows.Put(owner, genesis);
+    rows.Put(owner, rename);
+    NyxGroupRec old;
+    old.gid = genesis.gid;
+    old.op = NYX_GOP_SYNC;
+    old.prev = NyxGroupOpHash(genesis);
+    rows.Put(owner, old, false, 0);
+    NyxGroupRec future = old;
+    future.op = NYX_GOP_MSG;
+    future.epoch = 2;
+    future.prev = std::string(32, 'f');
+    rows.Put(owner, future, false, 0);
+    out.clear();
+    BOOST_CHECK(!NyxGroupSend2(member, genesis.gid, "private", out, error));
+    BOOST_CHECK(error.find("catch-up") != std::string::npos);
+
+    const auto gid = ParseHex(genesis.gid);
+    const std::string prefix = "nyg" + rows.local + std::string((const char*)gid.data(), gid.size());
+    size_t requests = 0;
+    LOCK(cs_smsgDB);
+    std::unique_ptr<leveldb::Iterator> it(smsgDB->NewIterator(leveldb::ReadOptions()));
+    for (it->Seek(prefix); it->Valid() && it->key().starts_with(prefix); it->Next())
+    {
+        std::string plain;
+        BOOST_REQUIRE(NyxStoreOpen(rows.sk, it->key().ToString(), it->value().ToString(), plain));
+        if (plain.empty() || plain[0] == 0)
+            continue;
+        BOOST_REQUIRE(plain.size() >= 94);
+        NyxGroupRec rec;
+        std::string body;
+        BOOST_REQUIRE(NyxGroupFromText(plain.substr(94), gid.data(), rec, body));
+        BOOST_CHECK_EQUAL(rec.op, NYX_GOP_SYNC);
+        BOOST_CHECK_EQUAL(rec.epoch, rename.epoch);
+        BOOST_CHECK_EQUAL(rec.prev, NyxGroupOpHash(rename));
+        BOOST_CHECK(body.empty());
+        ++requests;
+    }
+    BOOST_CHECK_EQUAL(requests, 1u);
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_invite_after_handover_preserves_history_and_catchup)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    const std::string& creator = peers.addresses[0];
+    const std::string& owner = peers.addresses[1];
+    const std::string& member = peers.addresses[2];
+    std::string gid, error;
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupCreate(creator, "team", {owner}, gid, error), 0);
+    peers.Deliver(1, peers.TakeQueue());
+    peers.Select(0);
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupSetOwner(gid, owner, error), 0);
+    peers.Deliver(1, peers.TakeQueue());
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupAdd(gid, member, error), 0);
+    const auto invitation = peers.TakeQueue();
+    BOOST_REQUIRE(!invitation.empty());
+    for (const auto& record : invitation)
+        if (record.sAddrTo == member)
+            BOOST_CHECK_EQUAL(peers.DecodeRecord(record).op, NYX_GOP_CHAIN);
+    peers.Deliver(2, invitation);
+
+    NyxGroupView view;
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.creator, creator);
+    BOOST_CHECK_EQUAL(view.owner, owner);
+    BOOST_CHECK_EQUAL(view.epoch, 2);
+    BOOST_CHECK(view.fMember);
+    BOOST_REQUIRE(SecureMsgGroupAccept(gid));
+    peers.Select(1);
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupSend(gid, "saved history", {}, error), 0);
+    peers.Deliver(2, peers.TakeQueue());
+    std::vector<NyxThreadMsg> thread;
+    std::vector<bool> mine;
+    SecureMsgCollectGroupThread(gid, thread, mine);
+    BOOST_REQUIRE_EQUAL(thread.size(), 1u);
+    BOOST_CHECK_EQUAL(thread[0].text, "saved history");
+    BOOST_CHECK_EQUAL(thread[0].sender, owner);
+
+    peers.Select(1);
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "missing", error), 0);
+    peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "later", error), 0);
+    peers.Deliver(2, peers.TakeQueue());
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 2);
+    const auto request = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(request.size(), 1u);
+    BOOST_CHECK_EQUAL(request[0].sAddrTo, owner);
+    peers.Deliver(1, request);
+    const auto replies = peers.TakeQueue();
+    BOOST_REQUIRE(!replies.empty());
+    peers.Deliver(2, replies);
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 4);
+    BOOST_CHECK_EQUAL(view.name, "later");
+    SecureMsgCollectGroupThread(gid, thread, mine);
+    BOOST_REQUIRE_EQUAL(thread.size(), 1u);
+    BOOST_CHECK_EQUAL(thread[0].text, "saved history");
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_catchup_uses_receive_and_send_queue)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    const std::string& owner = peers.addresses[0];
+    const std::string& member = peers.addresses[1];
+    const std::string& removed = peers.addresses[2];
+    std::string gid, error;
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupCreate(owner, "team", {member, removed}, gid, error), 0);
+    peers.Deliver(1, peers.TakeQueue());
+    NyxGroupView view;
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 0);
+
+    peers.Select(0);
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "renamed", error), 0);
+    BOOST_REQUIRE_EQUAL(peers.TakeQueue().size(), 2u); // Drop epoch 1.
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRemove(gid, removed, error), 0);
+    peers.Deliver(1, peers.TakeQueue());
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_REQUIRE_EQUAL(view.epoch, 0);
+    BOOST_CHECK(std::find(view.members.begin(), view.members.end(), removed) != view.members.end());
+    const auto initial = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(initial.size(), 1u);
+    BOOST_CHECK_EQUAL(initial[0].sAddrTo, owner);
+
+    // Lose the first request; a send retry must request the chain again.
+    BOOST_CHECK(SecureMsgGroupSend(gid, "wait", {}, error) != 0);
+    BOOST_CHECK(error.find("catch-up") != std::string::npos);
+    const auto retry = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(retry.size(), 1u);
+    BOOST_CHECK_EQUAL(retry[0].sAddrTo, owner);
+    BOOST_CHECK(SecureMsgGroupLeave(gid, error) != 0);
+    BOOST_CHECK(error.find("catch-up") != std::string::npos);
+    BOOST_REQUIRE_EQUAL(peers.TakeQueue().size(), 1u);
+
+    peers.Deliver(0, retry);
+    const auto replies = peers.TakeQueue();
+    BOOST_REQUIRE(!replies.empty());
+    for (const auto& reply : replies)
+        BOOST_CHECK_EQUAL(reply.sAddrTo, member);
+    peers.Deliver(1, replies);
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 2);
+    BOOST_CHECK_EQUAL(view.name, "renamed");
+    BOOST_CHECK(std::find(view.members.begin(), view.members.end(), removed) == view.members.end());
+    BOOST_CHECK(peers.TakeQueue().empty());
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupSend(gid, "caught up", {}, error), 0);
+    const auto sent = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(sent.size(), 1u);
+    BOOST_CHECK_EQUAL(sent[0].sAddrTo, owner);
+    peers.Deliver(0, sent);
+    std::vector<NyxThreadMsg> thread;
+    std::vector<bool> mine;
+    SecureMsgCollectGroupThread(gid, thread, mine);
+    BOOST_CHECK(std::any_of(thread.begin(), thread.end(), [](const NyxThreadMsg& msg) {
+        return msg.text == "caught up";
+    }));
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_future_message_and_sync_block_private_fanout)
+{
+    for (int op : {NYX_GOP_MSG, NYX_GOP_SYNC})
+    {
+        LegacyGroupPeers peers;
+        peers.Init();
+        const std::string& owner = peers.addresses[0];
+        const std::string& member = peers.addresses[1];
+        const std::string& removed = peers.addresses[2];
+        std::string gid, error;
+        BOOST_REQUIRE_EQUAL(SecureMsgGroupCreate(owner, "team", {member, removed}, gid, error), 0);
+        peers.Deliver(1, peers.TakeQueue());
+        peers.Select(0);
+        BOOST_REQUIRE_EQUAL(SecureMsgGroupRemove(gid, removed, error), 0);
+        const auto removalCopies = peers.TakeQueue();
+        BOOST_REQUIRE(!removalCopies.empty());
+        const NyxGroupRec removal = peers.DecodeRecord(removalCopies[0]);
+        BOOST_REQUIRE_EQUAL(removal.op, NYX_GOP_REMOVE);
+
+        NyxGroupRec claim;
+        claim.gid = gid;
+        claim.op = op;
+        claim.epoch = removal.epoch;
+        claim.prev = NyxGroupOpHash(removal);
+        peers.SendRecord(0, 1, claim);
+        peers.Deliver(1, peers.TakeQueue(), false);
+        BOOST_CHECK(peers.TakeQueue().empty());
+        NyxGroupView view;
+        BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+        BOOST_REQUIRE_EQUAL(view.epoch, 0);
+        BOOST_REQUIRE(std::find(view.members.begin(), view.members.end(), removed) != view.members.end());
+
+        // No worker has run; the send gate must request history before fan-out.
+        BOOST_CHECK(SecureMsgGroupSend(gid, "private", {}, error) != 0);
+        BOOST_CHECK(error.find("catch-up") != std::string::npos);
+        const auto request = peers.TakeQueue();
+        BOOST_REQUIRE_EQUAL(request.size(), 1u);
+        BOOST_CHECK_EQUAL(request[0].sAddrTo, owner);
+        BOOST_CHECK_EQUAL(peers.DecodeRecord(request[0]).op, NYX_GOP_SYNC);
+        BOOST_CHECK(SecureMsgGroupLeave(gid, error) != 0);
+        const auto retry = peers.TakeQueue();
+        BOOST_REQUIRE_EQUAL(retry.size(), 1u);
+        BOOST_CHECK_EQUAL(retry[0].sAddrTo, owner);
+
+        peers.Deliver(0, request);
+        const auto replies = peers.TakeQueue();
+        BOOST_REQUIRE(!replies.empty());
+        peers.Deliver(1, replies);
+        BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+        BOOST_CHECK_EQUAL(view.epoch, 1);
+        BOOST_CHECK(std::find(view.members.begin(), view.members.end(), removed) == view.members.end());
+        peers.TakeQueue();
+        BOOST_REQUIRE_EQUAL(SecureMsgGroupSend(gid, "private", {}, error), 0);
+        const auto sent = peers.TakeQueue();
+        BOOST_REQUIRE_EQUAL(sent.size(), 1u);
+        BOOST_CHECK_EQUAL(sent[0].sAddrTo, owner);
+        BOOST_CHECK_EQUAL(peers.DecodeRecord(sent[0]).op, NYX_GOP_MSG);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_catchup_defers_until_receive_lock_is_released)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    const std::string& owner = peers.addresses[0];
+    const std::string& member = peers.addresses[1];
+    std::string gid, error;
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupCreate(owner, "team", {member}, gid, error), 0);
+    auto records = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "missing", error), 0);
+    peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "later", error), 0);
+    const auto later = peers.TakeQueue();
+    records.insert(records.end(), later.begin(), later.end());
+
+    // Receive both records under cs_smsg; only the worker may send a reply.
+    peers.Deliver(1, records, false);
+    BOOST_CHECK(peers.TakeQueue().empty());
+    SecureMsgGroupCatchUp();
+    const auto request = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(request.size(), 1u);
+    BOOST_CHECK_EQUAL(request[0].sAddrTo, owner);
+    SecureMsgGroupCatchUp();
+    BOOST_CHECK(peers.TakeQueue().empty());
+    peers.Deliver(1, records);
+    BOOST_CHECK(peers.TakeQueue().empty());
+
+    peers.Deliver(0, request);
+    peers.Deliver(1, peers.TakeQueue());
+    NyxGroupView view;
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 2);
+    BOOST_CHECK_EQUAL(view.name, "later");
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_forged_genesis_cannot_trigger_catchup)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    {
+        LOCK(peers.wallet.cs_wallet);
+        peers.wallet.mapAddressBook.clear();
+        peers.wallet.mapAddressBook[CBitcoinAddress(peers.addresses[2]).Get()] = "outbox";
+    }
+    const std::string& attacker = peers.addresses[0];
+    const std::string& victim = peers.addresses[1];
+    for (bool bundled : {false, true})
+    {
+        const NyxGroupRec genesis = Roster(0, {victim, attacker}, bundled ? "bundle" : "bare", victim);
+        BOOST_REQUIRE(NyxGroupIdBinds(genesis));
+        NyxGroupRec delivered = genesis;
+        if (bundled)
+        {
+            delivered = NyxGroupRec();
+            delivered.gid = genesis.gid;
+            delivered.op = NYX_GOP_CHAIN;
+            delivered.chain = {NyxEncodeGroup(genesis)};
+        }
+        peers.SendRecord(0, 1, delivered);
+        peers.Deliver(1, peers.TakeQueue());
+        NyxGroupView view;
+        BOOST_REQUIRE(SecureMsgGetGroup(genesis.gid, view));
+        BOOST_CHECK_EQUAL(view.epoch, 0);
+        BOOST_CHECK(peers.TakeQueue().empty());
+
+        NyxGroupRec sync;
+        sync.gid = genesis.gid;
+        sync.op = NYX_GOP_SYNC;
+        sync.epoch = 1;
+        sync.prev = std::string(32, 'a');
+        peers.SendRecord(0, 1, sync);
+        peers.Deliver(1, peers.TakeQueue());
+        BOOST_REQUIRE(SecureMsgGetGroup(genesis.gid, view));
+        BOOST_CHECK_EQUAL(view.epoch, 0);
+        BOOST_CHECK(peers.TakeQueue().empty());
+        std::string error;
+        BOOST_CHECK(SecureMsgGroupSend(genesis.gid, "wait", {}, error) != 0);
+        BOOST_CHECK(error.find("catch-up") != std::string::npos);
+        BOOST_CHECK(peers.TakeQueue().empty());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_unauthorized_next_ops_do_not_block_owner)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    const std::string& owner = peers.addresses[0];
+    const std::string& member = peers.addresses[1];
+    std::string gid, error;
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupCreate(owner, "team", {member}, gid, error), 0);
+    const auto created = peers.TakeQueue();
+    BOOST_REQUIRE(!created.empty());
+    const NyxGroupRec genesis = peers.DecodeRecord(created[0]);
+    peers.Deliver(1, created);
+
+    NyxGroupRec forged;
+    forged.gid = gid;
+    forged.op = NYX_GOP_RENAME;
+    forged.epoch = 1;
+    forged.prev = NyxGroupOpHash(genesis);
+    forged.name = "forged";
+    peers.SignAs(forged, member);
+    BOOST_REQUIRE_EQUAL(NyxGroupRecover(forged), member);
+    NyxGroupRec tampered = forged;
+    peers.SignAs(tampered, owner);
+    BOOST_REQUIRE_EQUAL(NyxGroupRecover(tampered), owner);
+    tampered.name = "tampered";
+    BOOST_REQUIRE(!NyxGroupRecover(tampered).empty());
+    BOOST_REQUIRE(NyxGroupRecover(tampered) != owner);
+
+    for (const auto& rec : {forged, tampered})
+        for (bool bundled : {false, true})
+        {
+            NyxGroupRec delivered = rec;
+            if (bundled)
+            {
+                delivered = NyxGroupRec();
+                delivered.gid = gid;
+                delivered.op = NYX_GOP_CHAIN;
+                delivered.chain = {NyxEncodeGroup(rec)};
+            }
+            peers.SendRecord(1, 0, delivered);
+            peers.Deliver(0, peers.TakeQueue());
+            peers.TakeQueue(); // Drop the hint's reply.
+            NyxGroupView view;
+            BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+            BOOST_CHECK_EQUAL(view.epoch, 0);
+            BOOST_CHECK(!view.fFrozen);
+            BOOST_REQUIRE_EQUAL(SecureMsgGroupSend(gid, "still sending", {}, error), 0);
+            BOOST_CHECK_EQUAL(peers.TakeQueue().size(), 1u);
+        }
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRemove(gid, member, error), 0);
+    NyxGroupView view;
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 1);
+    BOOST_CHECK(std::find(view.members.begin(), view.members.end(), member) == view.members.end());
+}
+
+BOOST_AUTO_TEST_CASE(legacy_group_catchup_waits_for_invite_acceptance)
+{
+    LegacyGroupPeers peers;
+    peers.Init();
+    {
+        LOCK(peers.wallet.cs_wallet);
+        peers.wallet.mapAddressBook.clear();
+        peers.wallet.mapAddressBook[CBitcoinAddress(peers.addresses[2]).Get()] = "outbox";
+    }
+    const std::string& owner = peers.addresses[0];
+    const std::string& member = peers.addresses[1];
+    std::string gid, error;
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupCreate(owner, "team", {member}, gid, error), 0);
+    peers.Deliver(1, peers.TakeQueue());
+    NyxGroupView view;
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_REQUIRE(view.fRequest);
+    BOOST_CHECK(peers.TakeQueue().empty());
+
+    peers.Select(0);
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "missing", error), 0);
+    peers.TakeQueue(); // Drop epoch 1.
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupRename(gid, "later", error), 0);
+    peers.Deliver(1, peers.TakeQueue());
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 0);
+    BOOST_CHECK(view.fRequest);
+    BOOST_CHECK(peers.TakeQueue().empty());
+    BOOST_CHECK(SecureMsgGroupSend(gid, "wait", {}, error) != 0);
+    BOOST_CHECK(peers.TakeQueue().empty());
+    BOOST_CHECK(SecureMsgGroupLeave(gid, error) != 0);
+    BOOST_CHECK(peers.TakeQueue().empty());
+
+    BOOST_REQUIRE(SecureMsgGroupAccept(gid));
+    BOOST_CHECK(SecureMsgGroupSend(gid, "catch up", {}, error) != 0);
+    BOOST_CHECK(error.find("catch-up") != std::string::npos);
+    const auto request = peers.TakeQueue();
+    BOOST_REQUIRE_EQUAL(request.size(), 1u);
+    BOOST_CHECK_EQUAL(request[0].sAddrTo, owner);
+    peers.Deliver(0, request);
+    const auto replies = peers.TakeQueue();
+    BOOST_REQUIRE(!replies.empty());
+    peers.Deliver(1, replies);
+    BOOST_REQUIRE(SecureMsgGetGroup(gid, view));
+    BOOST_CHECK_EQUAL(view.epoch, 2);
+    BOOST_CHECK(!view.fRequest);
+    BOOST_REQUIRE_EQUAL(SecureMsgGroupSend(gid, "accepted", {}, error), 0);
+    BOOST_CHECK_EQUAL(peers.TakeQueue().size(), 1u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

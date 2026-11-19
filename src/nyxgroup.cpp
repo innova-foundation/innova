@@ -183,7 +183,7 @@ static const size_t NYX_CHAIN_RECS_MAX = NYX_GROUP_OPS_MAX + 1;
 
 static std::string EncodeBody(const NyxGroupRec& g)
 {
-    if (!NyxIsGroupId(g.gid) || g.epoch < 0 || g.epoch > 0xFFFF)
+    if (!NyxIsGroupId(g.gid) || g.epoch < 0 || g.epoch > NYX_GROUP_OPS_MAX)
         return std::string();
     const bool fChained = NyxGroupOpSigned(g.op);
     if (fChained && ((NyxGroupOpChained(g.op) && g.epoch < 1) || !IsHexN(g.prev, 32)))
@@ -333,7 +333,7 @@ bool NyxDecodeGroup(const std::string& rec, NyxGroupRec& g)
         return false;
     size_t pos = 2 + NYX_GID_HEX;
     uint64_t v;
-    if (!ReadHex(rec, pos, 4, v))
+    if (!ReadHex(rec, pos, 4, v) || v > NYX_GROUP_OPS_MAX)
         return false;
     g.epoch = (int)v;
     if (!ReadHex(rec, pos, 2, v))
@@ -600,9 +600,16 @@ bool NyxGroupMsgAllowed(const NyxGroupState& s, const std::string& signer, int64
     return it->second.count(signer) && s.IsMember(signer);
 }
 
+static bool KnownGroupHead(const NyxGroupState& s, int epoch, const std::string& head)
+{
+    NyxGroupRec op;
+    return epoch >= 0 && epoch <= s.epoch && (size_t)epoch < s.chain.size()
+           && NyxDecodeGroup(s.chain[epoch], op) && head == NyxGroupOpHash(op);
+}
+
 bool NyxGroupRosterPending(const NyxGroupState& s, const std::string& sender, const NyxGroupRec& rec)
 {
-    if (!s.fValid || rec.gid != s.gid || !s.IsMember(sender))
+    if (!s.fValid || s.fFrozen || rec.gid != s.gid || !s.IsMember(sender) || NyxEncodeGroup(rec).empty())
         return false;
     if (rec.op == NYX_GOP_CHAIN)
     {
@@ -614,14 +621,63 @@ bool NyxGroupRosterPending(const NyxGroupState& s, const std::string& sender, co
         }
         return false;
     }
-    return (rec.op == NYX_GOP_MSG || rec.op == NYX_GOP_SYNC || NyxGroupOpChained(rec.op))
-           && rec.epoch > s.epoch;
+    // Member head claims gate sends without changing the roster.
+    if (rec.op == NYX_GOP_MSG || rec.op == NYX_GOP_SYNC)
+        return !KnownGroupHead(s, rec.epoch, rec.prev);
+    if (!NyxGroupOpSigned(rec.op))
+        return false;
+    const std::string signer = NyxGroupRecover(rec);
+    if (signer.empty())
+        return false;
+    if (rec.op == NYX_GOP_LEAVE)
+        return !KnownGroupHead(s, rec.epoch, rec.prev);
+    // A missing predecessor may contain a removal or owner handover.
+    return !KnownGroupHead(s, rec.epoch - 1, rec.prev)
+           || (rec.epoch > s.epoch && signer == s.owner);
+}
+
+bool NyxGroupCatchUpHint(const NyxGroupState& s, const std::string& sender, const NyxGroupRec& rec,
+                         int64_t received, int64_t now, NyxGroupRec& hint)
+{
+    if (!s.fValid || s.fFrozen || rec.gid != s.gid || !s.IsMember(sender) || NyxEncodeGroup(rec).empty())
+        return false;
+    if (rec.op == NYX_GOP_CHAIN)
+    {
+        bool found = false;
+        for (const auto& raw : rec.chain)
+        {
+            NyxGroupRec op, candidate;
+            if (NyxDecodeGroup(raw, op) && NyxGroupCatchUpHint(s, sender, op, received, now, candidate)
+                && (!found || candidate.epoch > hint.epoch))
+            {
+                hint = candidate;
+                found = true;
+            }
+        }
+        return found;
+    }
+    if (NyxGroupRosterPending(s, sender, rec))
+    {
+        hint = NyxGroupRec();
+        hint.gid = rec.gid;
+        hint.op = NYX_GOP_SYNC;
+        hint.epoch = rec.epoch;
+        hint.prev = NyxGroupOpChained(rec.op) ? NyxGroupOpHash(rec) : rec.prev;
+        return true;
+    }
+    if ((rec.op != NYX_GOP_MSG && rec.op != NYX_GOP_SYNC) || received > now
+        || received < now - NYX_GROUP_HINT_MAX_AGE
+        || (rec.epoch == s.epoch && rec.prev == s.head))
+        return false;
+    hint = rec;
+    return true;
 }
 
 std::vector<NyxGroupRec> NyxGroupCatchUpRecords(const NyxGroupState& s, int epoch, const std::string& head, size_t maxBytes)
 {
     std::vector<NyxGroupRec> out;
-    if (!s.fValid || s.fFrozen || (epoch == s.epoch && head == s.head))
+    if (!s.fValid || s.fFrozen || epoch < 0 || epoch > NYX_GROUP_OPS_MAX
+        || (epoch == s.epoch && head == s.head))
         return out;
     if (epoch > s.epoch)
     {

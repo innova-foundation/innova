@@ -1102,6 +1102,7 @@ void ThreadSecureMsg(void* parg)
 
         // Dandelion++ stem timeout check (every second)
         SecureMsgCheckStemTimeouts();
+        SecureMsgGroupCatchUp();
 
         delay++;
         if (delay < SMSG_THREAD_DELAY) // check every SMSG_THREAD_DELAY seconds
@@ -2965,7 +2966,100 @@ void SecureMsgCollectGroups(std::vector<NyxGroupView>& out)
     NyxGroupViews(rows, states, out);
 }
 
-static bool NyxLoadGroupState(const std::string& gid, NyxGroupState& out)
+static void NyxGroupCatchUpTo(const NyxGroupState& st, const std::vector<NyxGroupRow>& rows,
+                             const std::string& local, const std::string& peer,
+                             const NyxGroupRec& rec, int64_t received)
+{
+    if (local == peer || !st.IsMember(local) || !st.IsMember(peer) || NyxIsBlocked(peer)
+        || NyxIsBlocked(GroupKey(st.gid)))
+        return;
+    // An unsigned roster needs creator evidence before automatic replies.
+    if (st.epoch == 0)
+    {
+        bool trusted = false;
+        for (const auto& row : rows)
+            if (row.ev.sender == st.creator && row.ev.rec.gid == st.gid
+                && (NyxEncodeGroup(row.ev.rec) == st.chain.front()
+                    || std::find(row.ev.rec.chain.begin(), row.ev.rec.chain.end(), st.chain.front())
+                       != row.ev.rec.chain.end()))
+            {
+                trusted = true;
+                break;
+            }
+        if (!trusted)
+            return;
+    }
+    NyxGroupView view;
+    if (!SecureMsgGetGroup(st.gid, view) || view.fRequest || view.fHidden)
+        return;
+    NyxGroupRec hint;
+    if (!NyxGroupCatchUpHint(st, peer, rec, received, GetTime(), hint))
+        return;
+    const auto replies = NyxGroupCatchUpRecords(st, hint.epoch, hint.prev, SMSG_MAX_MSG_BYTES - 400);
+    for (const auto& reply : replies)
+    {
+        std::string from = local, to = peer, error;
+        std::string plain = NyxGroupPlain(st.name, "", reply, std::vector<std::string>(), SMSG_MAX_MSG_BYTES);
+        if (!plain.empty())
+            SecureMsgSend(from, to, plain, error, 0, false);
+    }
+}
+
+static void NyxGroupCatchUpReceive(const std::string& local, const std::string& peer,
+                                  const NyxGroupRec& rec, int64_t received)
+{
+    std::vector<NyxGroupRow> rows;
+    NyxCollectGroupRows(rows);
+    std::vector<NyxGroupEvent> events;
+    for (const auto& row : rows)
+        if (row.ev.rec.gid == rec.gid)
+            events.push_back(row.ev);
+    const auto states = NyxBuildGroups(events);
+    const auto it = states.find(rec.gid);
+    if (it != states.end())
+        NyxGroupCatchUpTo(it->second, rows, local, peer, rec, received);
+}
+
+struct NyxLegacyGroupCatchUp
+{
+    std::string local, peer;
+    NyxGroupRec rec;
+    int64_t received;
+};
+static CCriticalSection cs_groupCatchUp;
+static std::vector<NyxLegacyGroupCatchUp> groupCatchUp;
+
+static void NyxQueueGroupCatchUp(const std::string& local, const std::string& peer,
+                                const NyxGroupRec& rec, int64_t received)
+{
+    if (local == peer)
+        return;
+    LOCK(cs_groupCatchUp);
+    for (auto& pending : groupCatchUp)
+        if (pending.local == local && pending.peer == peer && pending.rec.gid == rec.gid)
+        {
+            pending.rec = rec;
+            pending.received = received;
+            return;
+        }
+    if (groupCatchUp.size() < 256)
+        groupCatchUp.push_back(NyxLegacyGroupCatchUp{local, peer, rec, received});
+}
+
+void SecureMsgGroupCatchUp()
+{
+    if (!fSecMsgEnabled || !pwalletMain || pwalletMain->IsLocked())
+        return;
+    std::vector<NyxLegacyGroupCatchUp> pending;
+    {
+        LOCK(cs_groupCatchUp);
+        pending.swap(groupCatchUp);
+    }
+    for (const auto& request : pending)
+        NyxGroupCatchUpReceive(request.local, request.peer, request.rec, request.received);
+}
+
+static bool NyxLoadGroupState(const std::string& gid, NyxGroupState& out, std::string& sError)
 {
     std::vector<NyxGroupRow> rows;
     NyxCollectGroupRows(rows);
@@ -2974,8 +3068,25 @@ static bool NyxLoadGroupState(const std::string& gid, NyxGroupState& out)
     NyxGroupViews(rows, states, views);
     auto it = states.find(gid);
     if (it == states.end())
+    {
+        sError = "Unknown group.";
         return false;
+    }
     out = it->second;
+    bool pending = false;
+    std::set<std::pair<std::string, std::string> > requested;
+    for (const auto& row : rows)
+        if (NyxGroupRosterPending(out, row.ev.sender, row.ev.rec))
+        {
+            pending = true;
+            if (!row.fMine && requested.insert(std::make_pair(row.myAddr, row.ev.sender)).second)
+                NyxGroupCatchUpTo(out, rows, row.myAddr, row.ev.sender, row.ev.rec, GetTime());
+        }
+    if (pending)
+    {
+        sError = "Group roster catch-up required; retry after the missing changes arrive.";
+        return false;
+    }
     return true;
 }
 
@@ -3127,11 +3238,8 @@ static bool NyxGroupSignAs(const std::string& addr, NyxGroupRec& rec, std::strin
 static bool NyxGroupSignNext(const std::string& gid, int op, const std::string& arg, NyxGroupState& st,
                              NyxGroupRec& rec, std::string& sError, const std::string& signer = std::string())
 {
-    if (!NyxLoadGroupState(gid, st))
-    {
-        sError = "Unknown group.";
+    if (!NyxLoadGroupState(gid, st, sError))
         return false;
-    }
     if (op != NYX_GOP_LEAVE && st.epoch >= NYX_GROUP_OPS_MAX)
     {
         sError = "This group has reached its change limit; create a new group.";
@@ -3215,15 +3323,17 @@ int SecureMsgGroupSend(const std::string& gid, const std::string& body, const st
     NyxGroupRec rec;
     rec.gid = gid;
     NyxGroupState st;
-    if (!NyxLoadGroupState(gid, st))
+    if (!NyxLoadGroupState(gid, st, sError))
+        return 1;
+    if (st.fFrozen || !st.IsMember(g.myAddr))
     {
-        sError = "Unknown group.";
+        sError = "Group history changed; reload the group before sending.";
         return 1;
     }
     rec.epoch = st.epoch;
     rec.prev = st.head;
     rec.op = NYX_GOP_MSG;
-    return NyxGroupFanout(g.myAddr, g.name, body, rec, extraRecs, Others(g.members, g.myAddr), sError);
+    return NyxGroupFanout(g.myAddr, st.name, body, rec, extraRecs, Others(st.members, g.myAddr), sError);
 }
 
 // A chained op travels with every leave the owner knows, so recipients that missed a leave still converge.
@@ -4205,6 +4315,7 @@ int SecureMsgScanMessage(unsigned char *pHeader, unsigned char *pPayload, uint32
         memcpy(&smsgInbox.vchMessage[0], pHeader, SMSG_HDR_LEN);
         memcpy(&smsgInbox.vchMessage[SMSG_HDR_LEN], pPayload, nPayload);
 
+        bool fNew = false;
         {
             LOCK(cs_smsgDB);
             SecMsgDB dbInbox;
@@ -4217,7 +4328,7 @@ int SecureMsgScanMessage(unsigned char *pHeader, unsigned char *pPayload, uint32
                         printf("Message already exists in inbox db.\n");
                 } else
                 {
-                    dbInbox.WriteSmesg(chKey, smsgInbox);
+                    fNew = dbInbox.WriteSmesg(chKey, smsgInbox);
 
                     if (reportToGui)
                         NotifySecMsgInboxChanged(smsgInbox);
@@ -4234,6 +4345,8 @@ int SecureMsgScanMessage(unsigned char *pHeader, unsigned char *pPayload, uint32
         {
             NyxSplitPlain(SecureMsgPlaintext(full), text, ext);
             NyxRecords r = NyxParseRecords(ext);
+            if (fNew && r.fGroup)
+                NyxQueueGroupCatchUp(addressTo, full.sFromAddress, r.group, smsgInbox.timeReceived);
             if (r.fDelete)
                 SecureMsgWipeMid(full.sFromAddress, r.delMid);
         }

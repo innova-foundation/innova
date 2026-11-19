@@ -2343,10 +2343,30 @@ struct NyxGroupCatchUp
 {
     std::string local, peer;
     NyxGroupRec rec;
+    int64_t received;
 };
 static std::vector<NyxGroupCatchUp> groupCatchUp;
 
-// cs_nyxid held. Keep newer heads so sends remain blocked until catch-up completes.
+// cs_nyxid held. Coalesce requests per peer and group.
+static void QueueGroupCatchUp(const std::string& local, const std::string& peer, const NyxGroupRec& rec,
+                              int64_t received)
+{
+    if (local == peer)
+        return;
+    for (auto& pending : groupCatchUp)
+        if (pending.local == local && pending.peer == peer && pending.rec.gid == rec.gid)
+        {
+            if (rec.epoch >= pending.rec.epoch)
+            {
+                pending.rec = rec;
+                pending.received = received;
+            }
+            return;
+        }
+    groupCatchUp.push_back(NyxGroupCatchUp{local, peer, rec, received});
+}
+
+// cs_nyxid held. Store missing heads so the send gate survives retries.
 static bool GroupReceive(const std::string& local, const std::string& peer, const NyxGroupRec& rec)
 {
     const bool message = rec.op == NYX_GOP_MSG || rec.op == NYX_GOP_SYNC;
@@ -2360,28 +2380,14 @@ static bool GroupReceive(const std::string& local, const std::string& peer, cons
     if (it == states.end() || it->second.fFrozen || !it->second.IsMember(AddrStr((const uint8_t*)peer.data())))
         return !message;
     const NyxGroupState& st = it->second;
+    const int64_t now = GetTime();
+    NyxGroupRec hint;
+    if (NyxGroupCatchUpHint(st, AddrStr((const uint8_t*)peer.data()), rec, now, now, hint))
+        QueueGroupCatchUp(local, peer, hint, now);
     if (!message)
-    {
-        NyxGroupRec hint = rec;
-        if (rec.op == NYX_GOP_CHAIN)
-            for (const auto& encoded : rec.chain)
-            {
-                NyxGroupRec op;
-                if (NyxDecodeGroup(encoded, op) && NyxGroupOpChained(op.op) && op.epoch > hint.epoch)
-                    hint = op;
-            }
-        if (peer != local && NyxGroupOpChained(hint.op) && hint.epoch > st.epoch + 1)
-        {
-            hint.prev = NyxGroupOpHash(hint);
-            hint.op = NYX_GOP_SYNC;
-            groupCatchUp.push_back(NyxGroupCatchUp{local, peer, hint});
-        }
         return true;
-    }
-    if (peer != local && (rec.epoch != st.epoch || rec.prev != st.head))
-        groupCatchUp.push_back(NyxGroupCatchUp{local, peer, rec});
-    return rec.op == NYX_GOP_SYNC || rec.epoch > st.epoch
-           || NyxGroupMsgAllowed(st, AddrStr((const uint8_t*)peer.data()), GetTime(), rec.epoch, rec.prev);
+    return rec.op == NYX_GOP_SYNC || NyxGroupRosterPending(st, AddrStr((const uint8_t*)peer.data()), rec)
+           || NyxGroupMsgAllowed(st, AddrStr((const uint8_t*)peer.data()), now, rec.epoch, rec.prev);
 }
 
 static bool ParseGid(const std::string& sGid, std::string& gid, std::string& sError)
@@ -2415,14 +2421,21 @@ static bool LoadGroupState(const std::string& local, const std::string& gid, Nyx
         return false;
     }
     st = it->second;
+    bool pending = false;
+    const int64_t now = GetTime();
     for (const auto& row : rows)
+    {
+        NyxGroupRec hint;
+        if (!row.fOut && NyxGroupCatchUpHint(st, AddrStr(row.sender), row.rec, row.t, now, hint))
+            QueueGroupCatchUp(local, std::string((const char*)row.sender, 20), hint, row.t);
         if (NyxGroupRosterPending(st, AddrStr(row.sender), row.rec))
-        {
-            if (!row.fOut)
-                GroupReceive(local, std::string((const char*)row.sender, 20), row.rec);
-            sError = "Group roster catch-up required; retry after the missing changes arrive.";
-            return false;
-        }
+            pending = true;
+    }
+    if (pending)
+    {
+        sError = "Group roster catch-up required; retry after the missing changes arrive.";
+        return false;
+    }
     if (st.fFrozen)
     {
         sError = "Group history conflict: the owner signed two different changes. The group is frozen.";
@@ -2662,7 +2675,10 @@ static void GroupCatchUp()
                 || !it->second.IsMember(peer))
                 continue;
             const NyxGroupState& st = it->second;
-            const auto replies = NyxGroupCatchUpRecords(st, request.rec.epoch, request.rec.prev, NYX_PART_BODY_MAX - 600);
+            NyxGroupRec hint;
+            if (!NyxGroupCatchUpHint(st, peer, request.rec, request.received, GetTime(), hint))
+                continue;
+            const auto replies = NyxGroupCatchUpRecords(st, hint.epoch, hint.prev, NYX_PART_BODY_MAX - 600);
             NyxLocalSide me;
             NyxKeyring kr;
             CKey key;
