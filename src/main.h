@@ -165,8 +165,14 @@ static const unsigned int MAX_REPLACEMENT_CANDIDATES = 100;
 /** Rolling minimum fee rate half-life, in seconds */
 static const int64_t MEMPOOL_ROLLING_FEE_HALFLIFE = 60 * 60 * 12;
 static const unsigned int MAX_INV_SZ = 50000;
+// Peers at MIN_PEER_PROTO_VERSION reject larger headers messages.
+static const unsigned int MAX_HEADERS_RESULTS = 2000;
 static const unsigned int INV_RATE_LIMIT_WINDOW = 60;    // Time window in seconds
 static const unsigned int INV_RATE_LIMIT_ITEMS = 2000;   // Max inv items per window (generous for sync)
+// Include DAG parents and leave room for other inventory in the rate window.
+static const unsigned int MAX_GETBLOCKS_RESULTS = 1000;
+static_assert(MAX_GETBLOCKS_RESULTS < INV_RATE_LIMIT_ITEMS, "getblocks leaves no inventory headroom");
+static_assert(MAX_GETBLOCKS_RESULTS <= MAX_INV_SZ, "getblocks exceeds inv limit");
 static const int64_t MIN_TX_FEE = 1000;
 static const int64_t MIN_NAME_FEE = 90000000; // 0.9 INN Name OP Miner Fee
 static const int64_t NAME_FEE = 10000000; // 0.1 INN Name

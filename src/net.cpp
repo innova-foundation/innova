@@ -1096,6 +1096,12 @@ static std::mutex g_mutexMsgHandlerWake;
 static std::condition_variable g_condMsgHandlerWake;
 static bool g_fMsgHandlerWake = false;
 
+bool CNode::SendBufferFull()
+{
+    LOCK(cs_vSend);
+    return nSendSize >= SendBufferSize();
+}
+
 bool SendDrainUnblocksGetData(size_t nBefore, size_t nAfter, size_t nLimit)
 {
     return nBefore >= nLimit && nAfter < nLimit;
@@ -2771,7 +2777,7 @@ void ThreadMessageHandler2(void* parg)
                         pnode->CloseSocketDisconnect("process-message-failed");
 
                     bool fCompleteRecvMsg = !pnode->vRecvMsg.empty() && pnode->vRecvMsg[0].complete();
-                    bool fRunnableGetData = !pnode->vRecvGetData.empty() && pnode->nSendSize < SendBufferSize();
+                    bool fRunnableGetData = !pnode->vRecvGetData.empty() && !pnode->SendBufferFull();
                     if (fCompleteRecvMsg || fRunnableGetData)
                         fSleep = false; // no sleep for the weak
                 }

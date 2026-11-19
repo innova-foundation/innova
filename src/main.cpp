@@ -6730,7 +6730,7 @@ void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce)
 // from disk under cs_main on the message handler thread.
 static const size_t MAX_DAG_SIDE_INV_PER_GETBLOCKS = 2000;
 
-static void QueueDAGSideBlockWithAncestors(CNode* pfrom, const uint256& hash, std::set<uint256>& setQueued, std::set<uint256>& setVisiting, int nDepth)
+static void QueueDAGSideBlockWithAncestors(CNode* pfrom, const uint256& hash, std::set<uint256>& setQueued, std::set<uint256>& setVisiting, int nDepth, size_t nLimit)
 {
     if (!pfrom || nDepth > DAG_MERGE_DEPTH)
         return;
@@ -6739,7 +6739,7 @@ static void QueueDAGSideBlockWithAncestors(CNode* pfrom, const uint256& hash, st
     // merge parent reaching them (exponential).
     if (setQueued.count(hash))
         return;
-    if (setQueued.size() >= MAX_DAG_SIDE_INV_PER_GETBLOCKS)
+    if (setQueued.size() >= nLimit)
         return;
 
     std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
@@ -6762,19 +6762,21 @@ static void QueueDAGSideBlockWithAncestors(CNode* pfrom, const uint256& hash, st
 
     std::map<uint256, CBlockIndex*>::iterator miPrev = mapBlockIndex.find(block.hashPrevBlock);
     if (miPrev != mapBlockIndex.end() && !miPrev->second->IsInMainChain())
-        QueueDAGSideBlockWithAncestors(pfrom, block.hashPrevBlock, setQueued, setVisiting, nDepth + 1);
+        QueueDAGSideBlockWithAncestors(pfrom, block.hashPrevBlock, setQueued, setVisiting, nDepth + 1, nLimit);
 
     std::vector<uint256> vDAGParents = GetDAGParentsFromBlock(block, pindex->nHeight);
     for (unsigned int i = 1; i < vDAGParents.size(); i++)
-        QueueDAGSideBlockWithAncestors(pfrom, vDAGParents[i], setQueued, setVisiting, nDepth + 1);
+        QueueDAGSideBlockWithAncestors(pfrom, vDAGParents[i], setQueued, setVisiting, nDepth + 1, nLimit);
 
-    QueueBlockInventory(pfrom, hash, setQueued);
+    if (setQueued.size() < nLimit)
+        QueueBlockInventory(pfrom, hash, setQueued);
     setVisiting.erase(hash);
 }
 
-static void QueueDAGMergeParentInventories(CNode* pfrom, CBlockIndex* pindex, std::set<uint256>& setQueued)
+static void QueueDAGMergeParentInventories(CNode* pfrom, CBlockIndex* pindex, std::set<uint256>& setQueued, size_t nLimit)
 {
-    if (!pfrom || !pindex || pindex->nHeight < FORK_HEIGHT_DAG)
+    nLimit = std::min(nLimit, MAX_DAG_SIDE_INV_PER_GETBLOCKS);
+    if (!pfrom || !pindex || pindex->nHeight < FORK_HEIGHT_DAG || setQueued.size() >= nLimit)
         return;
 
     CBlock block;
@@ -6784,7 +6786,7 @@ static void QueueDAGMergeParentInventories(CNode* pfrom, CBlockIndex* pindex, st
     std::vector<uint256> vDAGParents = GetDAGParentsFromBlock(block, pindex->nHeight);
     std::set<uint256> setVisiting;
     for (unsigned int i = 1; i < vDAGParents.size(); i++)
-        QueueDAGSideBlockWithAncestors(pfrom, vDAGParents[i], setQueued, setVisiting, 0);
+        QueueDAGSideBlockWithAncestors(pfrom, vDAGParents[i], setQueued, setVisiting, 0, nLimit);
 }
 
 // Finality rewards are minted once per epoch at the settlement height
@@ -18984,175 +18986,175 @@ bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
     return true;
 }
 
+// Called with cs_vRecvMsg, without cs_main or cs_vSend.
 void static ProcessGetData(CNode* pfrom)
 {
     if (fDebugNet)
-      printf("ProcessGetData\n");
+        printf("ProcessGetData\n");
 
+    int nBlockBatchLimit = GetArg("-getdatablockbatch", MAX_BLOCKS_IN_FLIGHT_PER_PEER);
+    nBlockBatchLimit = std::max(1, std::min(nBlockBatchLimit, (int)MAX_BLOCKS_IN_FLIGHT_PER_PEER));
+    int nBlocksServed = 0;
+    vector<CInv> vNotFound;
     std::deque<CInv>::iterator it = pfrom->vRecvGetData.begin();
 
-    vector<CInv> vNotFound;
-
-    LOCK(cs_main);
-
-    int nBlockBatchLimit = 1;
-    if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
-        nBlockBatchLimit = GetArg("-getdatablockbatch", 16);
-    if (nBlockBatchLimit < 1)
-        nBlockBatchLimit = 1;
-    if (nBlockBatchLimit > 128)
-        nBlockBatchLimit = 128;
-    int nBlocksServed = 0;
-
-    while (it != pfrom->vRecvGetData.end()) {
-        // Don't bother if send buffer is too full to respond anyway
-        if (pfrom->nSendSize >= SendBufferSize())
+    while (it != pfrom->vRecvGetData.end())
+    {
+        if (pfrom->SendBufferFull())
             break;
-
         if (fShutdown)
-            return;
+            break;
+        boost::this_thread::interruption_point();
+        const CInv inv = *it++;
 
-        const CInv &inv = *it;
+        if (inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK)
         {
-            boost::this_thread::interruption_point();
-            it++;
-
-            if (inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK)
+            unsigned int nFile = 0, nBlockPos = 0;
+            bool fFound = false, fHistorical = false;
+            uint256 hashTip;
             {
-                bool send = false;
-                // Send block from disk
-                map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(inv.hash);
-                if (mi != mapBlockIndex.end())
+                LOCK(cs_main);
+                map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(inv.hash);
+                if (mi != mapBlockIndex.end() && mi->second)
                 {
-                    send = true;
-                    CBlock block;
-                    block.ReadFromDisk((*mi).second);
+                    // Keep only values: the index may disappear during the read.
+                    nFile = mi->second->nFile;
+                    nBlockPos = mi->second->nBlockPos;
+                    fFound = true;
+                    static const int nOneWeek = 7 * 24 * 60 * 60;
+                    fHistorical = pindexBest &&
+                        pindexBest->GetBlockTime() - mi->second->GetBlockTime() > nOneWeek;
+                }
+                hashTip = hashBestChain;
+            }
 
-                    if (inv.type == MSG_FILTERED_BLOCK)
+            if (fFound && CNode::OutboundTargetReached(true) &&
+                (fHistorical || inv.type == MSG_BLOCK) && !pfrom->fWhitelisted)
+            {
+                printf("net historical block serving limit reached, disconnected peer=%d\n", pfrom->GetId());
+                pfrom->MarkDisconnect("historical-block-serving-limit");
+                break;
+            }
+
+            CBlock block;
+            if (!fFound || !block.ReadFromDisk(nFile, nBlockPos) || block.GetHash() != inv.hash)
+            {
+                vNotFound.push_back(inv);
+            }
+            else
+            {
+                const int nVersion = std::min(pfrom->nVersion, PROTOCOL_VERSION);
+                bool fSent = false;
+                if (inv.type == MSG_FILTERED_BLOCK)
+                {
+                    CMerkleBlock merkleBlock;
+                    bool fHaveFilter = false;
                     {
                         LOCK(pfrom->cs_filter);
                         if (pfrom->pfilter)
                         {
-                            CMerkleBlock merkleBlock(block, *pfrom->pfilter);
-                            pfrom->PushMessage("merkleblock", merkleBlock);
-                            typedef std::pair<unsigned int, uint256> PairType;
-                            for (const PairType& pair : merkleBlock.vMatchedTxn)
-                                if (!pfrom->setInventoryKnown.count(CInv(MSG_TX, pair.second)))
-                                    pfrom->PushMessage("tx", block.vtx[pair.first]);
+                            merkleBlock = CMerkleBlock(block, *pfrom->pfilter);
+                            fHaveFilter = true;
                         }
                     }
-                    else
+                    if (fHaveFilter)
                     {
-                        pfrom->PushMessage("block", block);
-                    }
-
-                    // Trigger them to send a getblocks request for the next batch of inventory
-                    if (inv.hash == pfrom->hashContinue)
-                    {
-                        // Bypass PushInventory, this must send even if redundant,
-                        // and we want it right after the last block so they don't
-                        // wait for other stuff first.
-                        vector<CInv> vInv;
-                        vInv.push_back(CInv(MSG_BLOCK, hashBestChain));
-                        pfrom->PushMessage("inv", vInv);
-                        pfrom->hashContinue = 0;
-                    }
-                }
-                // disconnect node in case we have reached the outbound limit for serving historical blocks
-                static const int nOneWeek = 7 * 24 * 60 * 60; // assume > 1 week = historical
-                if (send && CNode::OutboundTargetReached(true) &&
-                (
-                    ((pindexBest != NULL) &&
-                    (pindexBest->GetBlockTime() - mi->second->GetBlockTime() > nOneWeek)) ||
-                    inv.type == MSG_BLOCK
-                    ) && !pfrom->fWhitelisted)
-                {
-                    printf("net historical block serving limit reached, disconnected peer=%d\n", pfrom->GetId());
-
-                    //disconnect node
-                    pfrom->MarkDisconnect("historical-block-serving-limit");
-                    send = false;
-                }
-            }
-            else if (inv.IsKnownType())
-            {
-                // Send stream from relay memory
-                bool pushed = false;
-                if (inv.type == MSG_TX && (fDebugNet || GetBoolArg("-debugtxrelay", false)))
-                    printf("TXRELAY getdata tx=%s peer=%s\n",
-                           inv.hash.ToString().substr(0,10).c_str(),
-                           pfrom->addr.ToString().c_str());
-                {
-                    LOCK(cs_mapRelay);
-                    map<CInv, CDataStream>::iterator mi = mapRelay.find(inv);
-                    if (mi != mapRelay.end()) {
-                        pfrom->PushMessage(inv.GetCommand(), (*mi).second);
-                        pushed = true;
-                        if (inv.type == MSG_TX && (fDebugNet || GetBoolArg("-debugtxrelay", false)))
-                            printf("TXRELAY serve-relay tx=%s peer=%s\n",
-                                   inv.hash.ToString().substr(0,10).c_str(),
-                                   pfrom->addr.ToString().c_str());
-                    }
-                }
-                if (!pushed && inv.type == MSG_TX) {
-                    {
-                        CTransaction tx;
-                        if (mempool.lookup(inv.hash, tx)) {
-                            CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-                            ss.reserve(1000);
-                            ss << tx;
-                            pfrom->PushMessage("tx", ss);
-                            pushed = true;
-                            if (fDebugNet || GetBoolArg("-debugtxrelay", false))
-                                printf("TXRELAY serve-mempool tx=%s peer=%s\n",
-                                       inv.hash.ToString().substr(0,10).c_str(),
-                                       pfrom->addr.ToString().c_str());
+                        CDataStream ss(SER_NETWORK, nVersion);
+                        ss << merkleBlock;
+                        pfrom->PushMessage("merkleblock", ss);
+                        typedef std::pair<unsigned int, uint256> PairType;
+                        for (const PairType& pair : merkleBlock.vMatchedTxn)
+                        {
+                            bool fKnown;
+                            {
+                                LOCK(pfrom->cs_inventory);
+                                fKnown = pfrom->setInventoryKnown.count(CInv(MSG_TX, pair.second)) != 0;
+                            }
+                            if (!fKnown)
+                            {
+                                CDataStream ssTx(SER_NETWORK, nVersion);
+                                ssTx << block.vtx[pair.first];
+                                pfrom->PushMessage("tx", ssTx);
+                            }
                         }
+                        fSent = true;
                     }
                 }
-                if (!pushed && inv.type == MSG_COLLATERALNODE_WINNER) {
-                    if(mapSeenCollateralnodeVotes.count(inv.hash)){
-                        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-                        int a = 0;
-                        ss.reserve(1000);
-                        ss << mapSeenCollateralnodeVotes[inv.hash] << a;
-                        pfrom->PushMessage("mnw", ss);
-                        pushed = true;
-                    }
+                else
+                {
+                    CDataStream ss(SER_NETWORK, nVersion);
+                    ss << block;
+                    pfrom->PushMessage("block", ss);
+                    fSent = true;
                 }
-                if (!pushed) {
-                    vNotFound.push_back(inv);
-                    if (inv.type == MSG_TX && (fDebugNet || GetBoolArg("-debugtxrelay", false)))
-                        printf("TXRELAY notfound tx=%s peer=%s\n",
-                               inv.hash.ToString().substr(0,10).c_str(),
-                               pfrom->addr.ToString().c_str());
+
+                if (fSent && inv.hash == pfrom->hashContinue)
+                {
+                    // Continue only after the requested block was sent.
+                    vector<CInv> vInv(1, CInv(MSG_BLOCK, hashTip));
+                    pfrom->PushMessage("inv", vInv);
+                    pfrom->hashContinue = 0;
                 }
-            }
-
-            // Track requests for our stuff.
-            g_signals.Inventory(inv.hash);
-
-            if (inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK)
-            {
-                nBlocksServed++;
-                if (nBlocksServed >= nBlockBatchLimit)
-                    break;
             }
         }
+        else if (inv.IsKnownType())
+        {
+            CDataStream ss(SER_NETWORK, std::min(pfrom->nVersion, PROTOCOL_VERSION));
+            bool fFound = false;
+            const bool fLogTx = inv.type == MSG_TX && (fDebugNet || GetBoolArg("-debugtxrelay", false));
+            if (fLogTx)
+                printf("TXRELAY getdata tx=%s peer=%s\n",
+                       inv.hash.ToString().substr(0,10).c_str(), pfrom->addr.ToString().c_str());
+            const char* pszSource = "notfound";
+            const char* pszCommand = inv.GetCommand();
+            {
+                LOCK(cs_mapRelay);
+                map<CInv, CDataStream>::const_iterator mi = mapRelay.find(inv);
+                if (mi != mapRelay.end())
+                {
+                    ss = mi->second;
+                    fFound = true;
+                    pszSource = "serve-relay";
+                }
+            }
+            if (!fFound && inv.type == MSG_TX)
+            {
+                CTransaction tx;
+                if (mempool.lookup(inv.hash, tx))
+                {
+                    ss << tx;
+                    fFound = true;
+                    pszSource = "serve-mempool";
+                }
+            }
+            if (!fFound && inv.type == MSG_COLLATERALNODE_WINNER)
+            {
+                LOCK(cs_main);
+                if (mapSeenCollateralnodeVotes.count(inv.hash))
+                {
+                    ss << mapSeenCollateralnodeVotes[inv.hash] << 0;
+                    pszCommand = "mnw";
+                    fFound = true;
+                }
+            }
+            if (fFound)
+                pfrom->PushMessage(pszCommand, ss);
+            else
+                vNotFound.push_back(inv);
+            if (fLogTx)
+                printf("TXRELAY %s tx=%s peer=%s\n", pszSource,
+                       inv.hash.ToString().substr(0,10).c_str(), pfrom->addr.ToString().c_str());
+        }
+
+        g_signals.Inventory(inv.hash);
+        if ((inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK) &&
+            ++nBlocksServed >= nBlockBatchLimit)
+            break;
     }
 
     pfrom->vRecvGetData.erase(pfrom->vRecvGetData.begin(), it);
-
-    if (!vNotFound.empty()) {
-        // Let the peer know that we didn't find what it asked for, so it doesn't
-        // have to wait around forever. Currently only SPV clients actually care
-        // about this message: it's needed when they are recursively walking the
-        // dependencies of relevant unconfirmed transactions. SPV clients want to
-        // do that because they want to know about (and store and rebroadcast and
-        // risk analyze) the dependencies of transactions relevant to them, without
-        // having to download the entire memory pool.
+    if (!vNotFound.empty())
         pfrom->PushMessage("notfound", vNotFound);
-    }
 }
 
 // The message start string is designed to be unlikely to occur in normal data.
@@ -19864,7 +19866,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         // Send the rest of the chain
         if (pindex)
             pindex = pindex->pnext;
-        int nLimit = 1000;
+        int nLimit = MAX_GETBLOCKS_RESULTS;
         std::set<uint256> setQueuedDAGParents;
         if (fDebugNet) printf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
         for (; pindex; pindex = pindex->pnext)
@@ -19878,7 +19880,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                     pfrom->PushInventory(CInv(MSG_BLOCK, hashBestChain));
                 break;
             }
-            QueueDAGMergeParentInventories(pfrom, pindex, setQueuedDAGParents);
+            const size_t nSideBefore = setQueuedDAGParents.size();
+            QueueDAGMergeParentInventories(pfrom, pindex, setQueuedDAGParents,
+                                          nSideBefore + nLimit - 1);
+            nLimit -= (int)(setQueuedDAGParents.size() - nSideBefore);
             {
                 CInv inv(MSG_BLOCK, pindex->GetBlockHash());
                 LOCK(pfrom->cs_inventory);
@@ -19901,48 +19906,53 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         uint256 hashStop;
         vRecv >> locator >> hashStop;
 
-        LOCK(cs_main);
-
-        CBlockIndex* pindex = NULL;
-        if (locator.IsNull())
-        {
-            // If locator is null, return the hashStop block
-            map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashStop);
-            if (mi == mapBlockIndex.end())
-                return true;
-            pindex = (*mi).second;
-        }
-        else
-        {
-            // Find the last block the caller has in the main chain
-            pindex = locator.GetBlockIndex();
-            if (pindex)
-                pindex = pindex->pnext;
-        }
-
         vector<CBlock> vHeaders;
-        if (!locator.IsNull() && hashStop != 0)
+        vHeaders.reserve(MAX_HEADERS_RESULTS);
         {
-            map<uint256, CBlockIndex*>::iterator miStop = mapBlockIndex.find(hashStop);
-            std::vector<CBlockIndex*> vSide;
-            const std::set<uint256> setHave(locator.GetHave().begin(), locator.GetHave().end());
-            if (miStop != mapBlockIndex.end() &&
-                CollectSideBranchHeaders(setHave, locator.GetBlockIndex(), miStop->second, 2000, vSide))
+            LOCK(cs_main);
+            CBlockIndex* pindex = NULL;
+            if (locator.IsNull())
             {
-                for (CBlockIndex* pside : vSide)
-                    vHeaders.push_back(pside->GetBlockHeader());
-                if (fDebugNet) printf("getheaders: %u side-branch headers toward %s\n", (unsigned int)vHeaders.size(), hashStop.ToString().substr(0,20).c_str());
-                pfrom->PushMessage("headers", vHeaders);
-                return true;
+                // If locator is null, return the hashStop block.
+                map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashStop);
+                if (mi == mapBlockIndex.end())
+                    return true;
+                pindex = mi->second;
             }
-        }
-        int nLimit = 2000;
-        if (fDebugNet) printf("getheaders %d to %s\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str());
-        for (; pindex; pindex = pindex->pnext)
-        {
-            vHeaders.push_back(pindex->GetBlockHeader());
-            if (--nLimit <= 0 || pindex->GetBlockHash() == hashStop)
-                break;
+            else
+            {
+                pindex = locator.GetBlockIndex();
+                if (pindex)
+                    pindex = pindex->pnext;
+            }
+
+            bool fSideBranch = false;
+            if (!locator.IsNull() && hashStop != 0)
+            {
+                map<uint256, CBlockIndex*>::iterator miStop = mapBlockIndex.find(hashStop);
+                std::vector<CBlockIndex*> vSide;
+                const std::set<uint256> setHave(locator.GetHave().begin(), locator.GetHave().end());
+                if (miStop != mapBlockIndex.end() &&
+                    CollectSideBranchHeaders(setHave, locator.GetBlockIndex(), miStop->second,
+                                             MAX_HEADERS_RESULTS, vSide))
+                {
+                    for (CBlockIndex* pside : vSide)
+                        vHeaders.push_back(pside->GetBlockHeader());
+                    if (fDebugNet) printf("getheaders: %u side-branch headers toward %s\n", (unsigned int)vHeaders.size(), hashStop.ToString().substr(0,20).c_str());
+                    fSideBranch = true;
+                }
+            }
+            if (!fSideBranch)
+            {
+                int nLimit = MAX_HEADERS_RESULTS;
+                if (fDebugNet) printf("getheaders %d to %s\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str());
+                for (; pindex; pindex = pindex->pnext)
+                {
+                    vHeaders.push_back(pindex->GetBlockHeader());
+                    if (--nLimit <= 0 || pindex->GetBlockHash() == hashStop)
+                        break;
+                }
+            }
         }
         pfrom->PushMessage("headers", vHeaders);
     }
@@ -19956,10 +19966,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         if (vHeaders.empty())
             return true;
 
-        if (vHeaders.size() > 2000)
+        if (vHeaders.size() > MAX_HEADERS_RESULTS)
         {
             pfrom->Misbehaving(20, "headers message too large");
-            return error("headers message size > 2000");
+            return error("headers message size > %u", MAX_HEADERS_RESULTS);
         }
 
         std::vector<uint256> vHeaderHash;
@@ -20179,7 +20189,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
         // Continue header sync only in SPV mode; a stuck full node would be handed the same
         // headers on every reply.
-        if (fSPVMode && pindexLast && vHeaders.size() >= 2000)
+        if (fSPVMode && pindexLast && vHeaders.size() >= MAX_HEADERS_RESULTS)
         {
             pfrom->PushMessage("getheaders", CBlockLocator(pindexBest), uint256(0));
             pfrom->PushGetBlocks(pindexBest, uint256(0));
@@ -20718,13 +20728,13 @@ bool ProcessMessages(CNode* pfrom)
     //
     bool fOk = true;
 
-    if (!pfrom->vRecvGetData.empty() && pfrom->nSendSize < SendBufferSize())
+    if (!pfrom->vRecvGetData.empty() && !pfrom->SendBufferFull())
         ProcessGetData(pfrom);
 
     // Preserve response ordering while getdata can make progress. If the send
     // queue is full, continue processing inbound messages so backpressure does
     // not deadlock block/header relay behind pending getdata.
-    if (!pfrom->vRecvGetData.empty() && pfrom->nSendSize < SendBufferSize())
+    if (!pfrom->vRecvGetData.empty() && !pfrom->SendBufferFull())
     {
         // Returning here skips the inbound queue; if vRecvGetData never drains, this peer's
         // version is never handled and its receive queue grows without bound.
@@ -21198,7 +21208,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 if (fForceInventory || fKnownInserted)
                 {
                     vInv.push_back(inv);
-                    if (vInv.size() >= 1000)
+                    if (vInv.size() >= MAX_GETBLOCKS_RESULTS)
                     {
                         pto->PushMessage("inv", vInv);
                         vInv.clear();

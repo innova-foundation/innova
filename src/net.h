@@ -38,7 +38,8 @@ static const int TIMEOUT_INTERVAL = 20 * 60;
 static const size_t MAX_BLOCKS_IN_FLIGHT_PER_PEER = 128;
 
 inline unsigned int ReceiveFloodSize() { return 1000*GetArg("-maxreceivebuffer", 50*1000); }
-inline unsigned int SendBufferSize() { return 1000*GetArg("-maxsendbuffer", 10*1000); }
+static const unsigned int DEFAULT_MAX_SEND_BUFFER = 64 * 1000; // kB per peer
+inline unsigned int SendBufferSize() { return 1000*GetArg("-maxsendbuffer", DEFAULT_MAX_SEND_BUFFER); }
 bool SendDrainUnblocksGetData(size_t nBefore, size_t nAfter, size_t nLimit);
 inline unsigned int ReceiveFloodHardSize()
 {
@@ -885,6 +886,7 @@ public:
         LEAVE_CRITICAL_SECTION(cs_vSend);
     }
 
+    bool SendBufferFull();
     void PushVersion();
 
 
