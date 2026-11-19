@@ -62,20 +62,15 @@ static const int CN_PAYEE_MEMPOOL_MAX_REPLAY = 100;
 bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
                       int nMaxReplay = -1);
 bool UndoCNPayeeState(CTxDB& txdb, const CBlockIndex* index);
-// Startup registration: absent without a configured fork, best effort in the lead-in
-// window, required from activation.
-// About seven days at the post-DAG one-second spacing.
-static const int CN_REGISTRATION_LEAD_BLOCKS = 7 * 24 * 60 * 60;
-enum CNRegistrationPolicy { CN_REGISTRATION_UNUSED, CN_REGISTRATION_OPTIONAL, CN_REGISTRATION_REQUIRED };
-inline CNRegistrationPolicy GetCNRegistrationPolicy(int nNextHeight)
+// Register as soon as this network has a configured fork.
+enum CNRegistrationPolicy { CN_REGISTRATION_UNUSED, CN_REGISTRATION_REQUIRED };
+inline CNRegistrationPolicy GetCNRegistrationPolicy()
 {
     if (FORK_HEIGHT_CN_PAYEE == PRIVACY_VNEXT_HEIGHT_UNSET) return CN_REGISTRATION_UNUSED;
-    if (IsCNPayeeActiveAtHeight(nNextHeight)) return CN_REGISTRATION_REQUIRED;
-    if (nNextHeight >= FORK_HEIGHT_CN_PAYEE - CN_REGISTRATION_LEAD_BLOCKS) return CN_REGISTRATION_OPTIONAL;
-    return CN_REGISTRATION_UNUSED;
+    return CN_REGISTRATION_REQUIRED;
 }
 
-// Re-attempts queued CN registrations once the lead-in starts; drops confirmed ones.
+// Re-attempts configured and queued CN registrations until confirmed.
 void RetryCNRegistrations();
 
 bool CheckCNPayeePayment(int nHeight, const CTransaction& reward, const CScript& payee,

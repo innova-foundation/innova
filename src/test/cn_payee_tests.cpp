@@ -1,9 +1,16 @@
 #include <boost/test/unit_test.hpp>
+#include <boost/thread.hpp>
+#include <boost/thread/barrier.hpp>
 
 #include "../cn_payee.h"
+#include "../collateralnodeconfig.h"
+#include "../dandelion.h"
 #include "../subsidy.h"
 #include "../txdb.h"
 #include "../hash.h"
+#include "../hooks.h"
+#include "../init.h"
+#include "../wallet.h"
 
 #include <memory>
 #include <limits>
@@ -89,6 +96,76 @@ struct Chain
         return blocks.back().get();
     }
 };
+
+struct RegistrationRelayGuard
+{
+    CWallet wallet;
+    CWallet* savedWallet = pwalletMain;
+    CCNPayeeState savedState;
+    TxDBReadStatus savedStatus;
+    bool savedDandelion = dandelionState.IsEnabled();
+    CTransaction funding, registration;
+
+    RegistrationRelayGuard()
+    {
+        CTxDB db;
+        savedStatus = db.ReadCNPayeeState(savedState);
+        BOOST_REQUIRE(savedStatus != TXDB_READ_ERROR);
+        if (!hooks) hooks = InitHook();
+        pwalletMain = &wallet;
+        dandelionState.SetEnabled(true);
+    }
+    ~RegistrationRelayGuard()
+    {
+        mempool.remove(registration);
+        mempool.remove(funding);
+        dandelionState.RemoveTransaction(registration.GetHash());
+        dandelionState.SetEnabled(savedDandelion);
+        pwalletMain = savedWallet;
+        CTxDB db;
+        if (savedStatus == TXDB_READ_FOUND) db.WriteCNPayeeState(savedState);
+        else db.EraseCNPayeeState();
+    }
+};
+}
+
+BOOST_AUTO_TEST_CASE(pending_registration_retry_uses_dandelion)
+{
+    Heights heights;
+    RegistrationRelayGuard guard;
+    LOCK2(cs_main, guard.wallet.cs_wallet);
+    Node node(19);
+    BOOST_REQUIRE(guard.wallet.AddKeyPubKey(node.collateralKey, node.collateralKey.GetPubKey()));
+
+    CCNPayeeState state;
+    state.hashTip = pindexBest->GetBlockHash();
+    ApplyCNPayeeTx(state, node.collateral, 0);
+    CTxDB db;
+    BOOST_REQUIRE(db.WriteCNPayeeState(state));
+
+    guard.funding.vin.push_back(CTxIn(COutPoint(node.collateral.GetHash(), 1)));
+    guard.funding.vout.push_back(CTxOut(2 * COIN, node.Script()));
+    guard.registration.vin.push_back(CTxIn(COutPoint(guard.funding.GetHash(), 0)));
+    guard.registration.vout.push_back(CTxOut(0, CNRegistrationScript(node.Record(guard.registration, 1))));
+    guard.registration.vout.push_back(CTxOut(COIN, node.Script()));
+    BOOST_REQUIRE(SignSignature(guard.wallet, guard.funding, guard.registration, 0));
+    BOOST_REQUIRE(CheckCNRegistrationTx(state, guard.registration));
+    const uint256 hash = guard.registration.GetHash();
+    guard.wallet.mapWallet[hash] = CWalletTx(&guard.wallet, guard.registration);
+    {
+        LOCK(mempool.cs);
+        mempool.addUnchecked(guard.funding.GetHash(), guard.funding);
+    }
+    BOOST_REQUIRE(!mempool.exists(hash));
+    CDandelionTxState relayState;
+    BOOST_REQUIRE(!dandelionState.GetTxState(hash, relayState));
+
+    RetryCNRegistrations();
+
+    BOOST_CHECK(mempool.exists(hash));
+    // Normal relay records the transaction even when no stem peer is available.
+    BOOST_CHECK(dandelionState.GetTxState(hash, relayState));
+    BOOST_CHECK_EQUAL(guard.wallet.mapWallet.size(), 1U);
 }
 
 BOOST_AUTO_TEST_CASE(network_activation_and_legacy_boundary)
@@ -475,21 +552,83 @@ BOOST_AUTO_TEST_CASE(registration_state_and_undo_survive_reopening)
     else BOOST_REQUIRE(reopened.EraseCNPayeeState());
 }
 
-BOOST_AUTO_TEST_CASE(startup_registration_is_gated_by_activation)
+BOOST_AUTO_TEST_CASE(configuration_snapshot_survives_edits)
+{
+    CCollateralnodeConfig config;
+    config.add("first", "127.0.0.1:14539", "key", "hash", "0");
+    const auto& snapshot = config.getEntries();
+    config.add("second", "127.0.0.2:14539", "other-key", "other-hash", "1");
+    BOOST_REQUIRE_EQUAL(snapshot.size(), 1U);
+    BOOST_CHECK_EQUAL(snapshot[0].getAlias(), "first");
+    config.clear();
+    BOOST_CHECK(config.getEntries().empty());
+    BOOST_REQUIRE_EQUAL(snapshot.size(), 1U);
+    BOOST_CHECK_EQUAL(snapshot[0].getPrivKey(), "key");
+    BOOST_CHECK_EQUAL(snapshot[0].getTxHash(), "hash");
+    BOOST_CHECK_EQUAL(snapshot[0].getOutputIndex(), "0");
+}
+
+BOOST_AUTO_TEST_CASE(configuration_snapshots_during_concurrent_edits)
+{
+    CCollateralnodeConfig config;
+    boost::barrier start(2);
+    bool valid = true;
+    boost::thread reader([&]() {
+        start.wait();
+        for (unsigned int i = 0; i < 1000; ++i)
+        {
+            const auto& snapshot = config.getEntries();
+            if (snapshot.size() > 1) valid = false;
+            for (const auto& entry : snapshot)
+                if (entry.getAlias() != "node" || entry.getPrivKey() != "key" ||
+                    entry.getTxHash() != "hash" || entry.getOutputIndex() != "0") valid = false;
+        }
+    });
+    start.wait();
+    for (unsigned int i = 0; i < 1000; ++i)
+    {
+        config.clear();
+        config.add("node", "127.0.0.1:14539", "key", "hash", "0");
+    }
+    reader.join();
+    BOOST_CHECK(valid);
+}
+
+BOOST_AUTO_TEST_CASE(startup_registration_requires_only_a_configured_fork)
 {
     Heights heights;
     fRegTest = false;
     fTestNet = false;
-    BOOST_CHECK(GetCNRegistrationPolicy(1) == CN_REGISTRATION_UNUSED);
-    BOOST_CHECK(GetCNRegistrationPolicy(9190000 - CN_REGISTRATION_LEAD_BLOCKS - 1) == CN_REGISTRATION_UNUSED);
-    BOOST_CHECK(GetCNRegistrationPolicy(9189999) == CN_REGISTRATION_OPTIONAL);
-    BOOST_CHECK(GetCNRegistrationPolicy(9190000) == CN_REGISTRATION_REQUIRED);
+    BOOST_CHECK(GetCNRegistrationPolicy() == CN_REGISTRATION_REQUIRED);
     fTestNet = true;
-    BOOST_CHECK(GetCNRegistrationPolicy(1) == CN_REGISTRATION_UNUSED);
-    BOOST_CHECK(GetCNRegistrationPolicy(9000000) == CN_REGISTRATION_UNUSED);
+    BOOST_CHECK(GetCNRegistrationPolicy() == CN_REGISTRATION_UNUSED);
     fRegTest = true;
-    BOOST_CHECK(GetCNRegistrationPolicy(199) == CN_REGISTRATION_OPTIONAL);
-    BOOST_CHECK(GetCNRegistrationPolicy(200) == CN_REGISTRATION_REQUIRED);
+    BOOST_CHECK(GetCNRegistrationPolicy() == CN_REGISTRATION_REQUIRED);
+    nRegtestCNPayeeHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
+    BOOST_CHECK(GetCNRegistrationPolicy() == CN_REGISTRATION_UNUSED);
+}
+
+BOOST_AUTO_TEST_CASE(pre_fork_records_age_without_enforcing_old_payments)
+{
+    Heights heights;
+    Node node(18);
+    CCNPayeeState state;
+    ApplyCNPayeeTx(state, node.collateral, 50);
+    CTransaction invalid = node.Registration();
+    CCNRegistration record = node.Record();
+    record.signature.back() ^= 1;
+    invalid.vout[0].scriptPubKey = CNRegistrationScript(record);
+    ApplyCNPayeeTx(state, invalid, 60);
+    BOOST_CHECK_EQUAL(state.coins[node.Point()].registrationHeight, -1);
+    ApplyCNPayeeTx(state, node.Registration(), 70);
+    CScript payee;
+    BOOST_REQUIRE(SelectCNPayee(state, 199, payee));
+    BOOST_CHECK(payee == node.Script());
+    CTransaction reward;
+    BOOST_CHECK(CheckCNPayeePayment(199, reward, payee, COIN, {}));
+    BOOST_CHECK(!CheckCNPayeePayment(200, reward, payee, COIN, {}));
+    reward.vout.push_back(CTxOut(COIN, payee));
+    BOOST_CHECK(CheckCNPayeePayment(200, reward, payee, COIN, {}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

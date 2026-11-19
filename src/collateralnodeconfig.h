@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "sync.h"
+
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
 
@@ -87,11 +89,13 @@ public:
 	void add(std::string alias, std::string ip, std::string privKey, std::string txHash, std::string outputIndex);
     void purge(CCollateralnodeEntry cme);
 
-	std::vector<CCollateralnodeEntry>& getEntries() {
+	std::vector<CCollateralnodeEntry> getEntries() const {
+		LOCK(cs_entries);
 		return entries;
 	}
 
 private:
+	mutable CCriticalSection cs_entries;
 	std::vector<CCollateralnodeEntry> entries;
 
 

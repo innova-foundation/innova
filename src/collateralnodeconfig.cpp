@@ -8,12 +8,19 @@
 
 CCollateralnodeConfig collateralnodeConfig;
 
+void CCollateralnodeConfig::clear() {
+    LOCK(cs_entries);
+    entries.clear();
+}
+
 void CCollateralnodeConfig::add(std::string alias, std::string ip, std::string privKey, std::string txHash, std::string outputIndex) {
+    LOCK(cs_entries);
     CCollateralnodeEntry cme(alias, ip, privKey, txHash, outputIndex);
     entries.push_back(cme);
 }
 
 void CCollateralnodeConfig::purge(CCollateralnodeEntry cme) {
+    LOCK(cs_entries);
     std::string line;
     std::string errMsg;
     boost::filesystem::path confPath(GetCollateralnodeConfigFile());
@@ -45,6 +52,7 @@ void CCollateralnodeConfig::purge(CCollateralnodeEntry cme) {
 }
 
 bool CCollateralnodeConfig::read(std::string& strErr) {
+    LOCK(cs_entries);
     boost::filesystem::ifstream streamConfig(GetCollateralnodeConfigFile());
     if (!streamConfig.good()) {
         return true; // No collateralnode.conf file is OK

@@ -16,8 +16,10 @@
 #include "base58.h"
 #include "txdb.h"
 #include "wallet.h"
+#include "cn_payee.h"
 
 #include <fstream>
+#include <limits>
 using namespace json_spirit;
 using namespace std;
 
@@ -194,6 +196,65 @@ Object PrivacyVNextChainLayer(const uint256& keyImage)
     return obj;
 }
 
+Object CNRegistrationStatus(const CCNPayeeState& state, const COutPoint& point,
+                            const CPubKey& expectedPubkey)
+{
+    const auto coin = state.coins.find(point);
+    const bool unspent = coin != state.coins.end();
+    const bool registered = unspent && coin->second.registrationHeight >= 0;
+    const bool keyMatches = registered &&
+        (!expectedPubkey.IsValid() || coin->second.pubkey == expectedPubkey);
+    const bool configured = GetCNRegistrationPolicy() != CN_REGISTRATION_UNUSED;
+    const int registrationHeight = registered ? coin->second.registrationHeight : -1;
+    const int collateralHeight = unspent ? coin->second.height : -1;
+    const int64_t eligibleFrom = registered && configured
+        ? std::max<int64_t>(FORK_HEIGHT_CN_PAYEE,
+            (int64_t)std::max(collateralHeight, registrationHeight) + CN_PAYEE_MIN_DEPTH + 1) : -1;
+    std::string reason;
+    if (!configured) reason = "CN payee fork is not configured on this network";
+    else if (!unspent) reason = "Collateral is not an unspent confirmed 25000 INN key output";
+    else if (!registered) reason = "No confirmed valid registration";
+    else if (!keyMatches) reason = "Confirmed registration uses a different CN public key";
+    else if (!IsCNPayeeActiveAtHeight(nBestHeight + 1)) reason = "CN payee fork has not activated";
+    else if ((int64_t)nBestHeight + 1 < eligibleFrom) reason = "Collateral or registration needs more confirmations";
+
+    std::string pendingTxid;
+    uint64_t sequence = registered ? coin->second.sequence : 0;
+    {
+        LOCK(mempool.cs);
+        for (const auto& entry : mempool.mapTx)
+        {
+            if (!CheckCNRegistrationTx(state, entry.second)) continue;
+            for (const CTxOut& out : entry.second.vout)
+            {
+                CCNRegistration registration;
+                if (out.nValue == 0 && DecodeCNRegistration(out.scriptPubKey, registration) == CN_REG_VALID &&
+                    registration.collateral == point && registration.sequence > sequence)
+                {
+                    sequence = registration.sequence;
+                    pendingTxid = entry.first.ToString();
+                }
+            }
+        }
+    }
+    Object obj;
+    obj.push_back(Pair("txid", point.hash.ToString()));
+    obj.push_back(Pair("vout", (int64_t)point.n));
+    obj.push_back(Pair("collateral_unspent", unspent));
+    obj.push_back(Pair("registered", registered));
+    obj.push_back(Pair("confirmations", registered ? nBestHeight - registrationHeight + 1 : 0));
+    obj.push_back(Pair("collateral_confirmations", unspent ? nBestHeight - collateralHeight + 1 : 0));
+    obj.push_back(Pair("registration_height", registrationHeight));
+    obj.push_back(Pair("eligible_from_height", eligibleFrom));
+    obj.push_back(Pair("eligible", reason.empty()));
+    obj.push_back(Pair("not_eligible_reason", reason));
+    obj.push_back(Pair("pubkey_matches", keyMatches));
+    obj.push_back(Pair("pubkey", registered ? HexStr(coin->second.pubkey) : ""));
+    obj.push_back(Pair("pending", !pendingTxid.empty()));
+    obj.push_back(Pair("pending_txid", pendingTxid));
+    return obj;
+}
+
 } // namespace
 
 Value collateralnode(const Array& params, bool fHelp)
@@ -205,7 +266,7 @@ Value collateralnode(const Array& params, bool fHelp)
     if (fHelp  ||
         (strCommand != "start" && strCommand != "start-alias" && strCommand != "start-many" && strCommand != "stop" && strCommand != "stop-alias" && strCommand != "stop-many" && strCommand != "list" && strCommand != "list-conf" && strCommand != "count"  && strCommand != "enforce"
             && strCommand != "debug" && strCommand != "current" && strCommand != "winners" && strCommand != "genkey" && strCommand != "connect" && strCommand != "outputs" && strCommand != "status"
-            && strCommand != "collateral-notes" && strCommand != "registerprivate" && strCommand != "announceprivate" && strCommand != "releaseprivate" && strCommand != "statusprivate"))
+            && strCommand != "registration-status" && strCommand != "collateral-notes" && strCommand != "registerprivate" && strCommand != "announceprivate" && strCommand != "releaseprivate" && strCommand != "statusprivate"))
 		throw runtime_error(
 			"collateralnode \"command\"... ( \"passphrase\" )\n"
 			"Set of commands to execute collateralnode related actions\n"
@@ -220,6 +281,7 @@ Value collateralnode(const Array& params, bool fHelp)
 			"  enforce      - Enforce collateralnode payments\n"
 			"  outputs      - Print collateralnode compatible outputs\n"
             "  status       - Current collateralnode status\n"
+            "  registration-status [alias | txid vout] - On-chain registration and next-block eligibility; no arguments lists configured/local outpoints\n"
 			"  start        - Start collateralnode configured in innova.conf\n"
 			"  start-alias  - Start single collateralnode by assigned alias configured in collateralnode.conf\n"
 			"  start-many   - Start all collateralnodes configured in collateralnode.conf\n"
@@ -237,6 +299,53 @@ Value collateralnode(const Array& params, bool fHelp)
 			//"  vote-many    - Vote on a Innova initiative\n"
 			//"  vote         - Vote on a Innova initiative\n"
             );
+    if (strCommand == "registration-status")
+    {
+        if (params.size() > 3)
+            throw runtime_error("collateralnode registration-status [alias | txid vout]");
+        if (!pwalletMain) throw runtime_error("Wallet not initialized");
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        CTxDB db("r");
+        CCNPayeeState state;
+        if (!LoadCNPayeeState(db, pindexBest, state))
+            throw runtime_error("CN registration state unavailable");
+        if (params.size() == 3)
+        {
+            const uint256 txid = ParseHashV(params[1], "txid");
+            int64_t output;
+            try
+            {
+                output = params[2].type() == str_type
+                    ? boost::lexical_cast<int64_t>(params[2].get_str()) : params[2].get_int64();
+            }
+            catch (const std::exception&) { throw runtime_error("vout must be a nonnegative integer"); }
+            if (output < 0 || output >= std::numeric_limits<unsigned int>::max())
+                throw runtime_error("vout is out of range");
+            return CNRegistrationStatus(state, COutPoint(txid, (unsigned int)output), CPubKey());
+        }
+        Array results;
+        std::set<COutPoint> listed;
+        for (const auto& entry : collateralnodeConfig.getEntries())
+        {
+            if (params.size() == 2 && params[1].get_str() != entry.getAlias()) continue;
+            COutPoint point(uint256(entry.getTxHash()), boost::lexical_cast<unsigned int>(entry.getOutputIndex()));
+            CKey key;
+            CPubKey pubkey;
+            std::string error;
+            if (!colLateralSigner.SetKey(entry.getPrivKey(), error, key, pubkey))
+                throw runtime_error("Invalid CN key for alias " + entry.getAlias() + ": " + error);
+            Object obj = CNRegistrationStatus(state, point, pubkey);
+            obj.push_back(Pair("alias", entry.getAlias()));
+            if (params.size() == 2) return obj;
+            if (listed.insert(point).second) results.push_back(obj);
+        }
+        if (params.size() == 2) throw runtime_error("CN alias not found in collateralnode.conf");
+        if (!activeCollateralnode.vin.prevout.IsNull() && !listed.count(activeCollateralnode.vin.prevout))
+            results.push_back(CNRegistrationStatus(state, activeCollateralnode.vin.prevout,
+                                                   activeCollateralnode.pubKeyCollateralnode));
+        return results;
+    }
+
     if (strCommand == "stop")
     {
         if(!fCollateralNode) return "You must set collateralnode=1 in the configuration";
@@ -456,6 +565,7 @@ Value collateralnode(const Array& params, bool fHelp)
 
     if (strCommand == "start")
     {
+        if (!pwalletMain) throw runtime_error("Wallet not initialized");
         if(!fCollateralNode) return "You must set collateralnode=1 in your innova.conf";
 
         if(pwalletMain->IsLocked()) {
@@ -472,13 +582,23 @@ Value collateralnode(const Array& params, bool fHelp)
             if(!pwalletMain->Unlock(strWalletPass)){
                 return "Incorrect passphrase";
             }
+            fWalletUnlockStakingOnly = false;
         }
 
+        if (fWalletUnlockStakingOnly)
+            throw runtime_error("CN start requires a fully unlocked wallet; use walletpassphrase with stakingonly=false");
         if(activeCollateralnode.status != COLLATERALNODE_REMOTELY_ENABLED && activeCollateralnode.status != COLLATERALNODE_IS_CAPABLE){
             activeCollateralnode.ResetStatus();
             std::string errorMessage;
             activeCollateralnode.ManageStatus();
             pwalletMain->Lock();
+        }
+        else
+        {
+            std::string errorMessage;
+            const bool registered = activeCollateralnode.RegisterPayee(errorMessage);
+            pwalletMain->Lock();
+            if (!registered) return "CN registration failed: " + errorMessage;
         }
 
         if(activeCollateralnode.status == COLLATERALNODE_REMOTELY_ENABLED) return "collateralnode started remotely";
@@ -493,6 +613,7 @@ Value collateralnode(const Array& params, bool fHelp)
 
     if (strCommand == "start-alias")
     {
+        if (!pwalletMain) throw runtime_error("Wallet not initialized");
 	    if (params.size() < 2){
 			throw runtime_error(
 			"command needs at least 2 parameters\n");
@@ -514,6 +635,7 @@ Value collateralnode(const Array& params, bool fHelp)
 			if(!pwalletMain->Unlock(strWalletPass)){
 				return "incorrect passphrase";
 			}
+            fWalletUnlockStakingOnly = false;
         }
 
     	bool found = false;
@@ -547,6 +669,7 @@ Value collateralnode(const Array& params, bool fHelp)
 
     if (strCommand == "start-many")
     {
+        if (!pwalletMain) throw runtime_error("Wallet not initialized");
     	if(pwalletMain->IsLocked()) {
 			SecureString strWalletPass;
 			strWalletPass.reserve(100);
@@ -561,6 +684,7 @@ Value collateralnode(const Array& params, bool fHelp)
 			if(!pwalletMain->Unlock(strWalletPass)){
 				return "incorrect passphrase";
 			}
+            fWalletUnlockStakingOnly = false;
 		}
 
 		std::vector<CCollateralnodeConfig::CCollateralnodeEntry> mnEntries;
@@ -580,7 +704,7 @@ Value collateralnode(const Array& params, bool fHelp)
 
 			Object statusObj;
 			statusObj.push_back(Pair("alias", mne.getAlias()));
-			statusObj.push_back(Pair("result", result ? "succesful" : "failed"));
+			statusObj.push_back(Pair("result", result ? "successful" : "failed"));
 
 			if(result) {
 				successful++;

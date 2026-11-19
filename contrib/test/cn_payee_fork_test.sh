@@ -86,6 +86,7 @@ upnp=0
 listenonion=0
 staking=0
 stakingmode=0
+dandelion=1
 nofinalityvoting=1
 regtestboundaryb=311
 regtestiv5rehearsal=1
@@ -99,17 +100,155 @@ mine_to 0 310
 test "$(rpc 0 getforkinfo | field mergeset_active)" = False
 mine_to 0 311
 test "$(rpc 0 getforkinfo | field mergeset_active)" = True
-mine_to 0 "$((FORK-1))"
-test "$(rpc 0 getforkinfo | field cn_payee_active)" = False
+mine_to 0 "$((FORK-250))"
+assert_amount 0 0
 start 1
 sync_pair 1 0
-# No collateral exists at activation; the template keeps its share for the producer.
-assert_amount 0 0
+PRE_ADDRESS="$(rpc 1 getnewaddress | tr -d '\"[:space:]')"
+PRE_TXID="$(rpc 0 sendtoaddress "$PRE_ADDRESS" 25000 | tr -d '\"[:space:]')"
+BAD_FUND_ADDRESS="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
+BAD_FUND_TXID="$(rpc 0 sendtoaddress "$BAD_FUND_ADDRESS" 1 | tr -d '\"[:space:]')"
+mine_to 0 "$((FORK-230))"
+sync_pair 1 0
+PRE_VOUT="$(rpc 0 getrawtransaction "$PRE_TXID" 1 | python3 -c 'import json,sys; print(next(o["n"] for o in json.load(sys.stdin)["vout"] if o["value"] == 25000))')"
+PRE_KEY="$(rpc 1 collateralnode genkey | tr -d '\"[:space:]')"
+stop 1
+printf 'early 127.0.0.1:14539 %s %s %s\n' "$PRE_KEY" "$PRE_TXID" "$PRE_VOUT" > "$TEST_DIR/node1/collateralnode.conf"
+start 1
+sync_pair 1 0
+STATUS="$(rpc 1 collateralnode registration-status early)"
+test "$(printf '%s' "$STATUS" | field registered)" = False
+test "$(printf '%s' "$STATUS" | field confirmations)" = 0
+test "$(printf '%s' "$STATUS" | field eligible_from_height)" = -1
+test -n "$(printf '%s' "$STATUS" | field not_eligible_reason)"
+# This wallet owns only the collateral: registration must not use it for fees.
+FAILED="$(rpc 1 collateralnode start-alias early)"
+test "$(printf '%s' "$FAILED" | field result)" = failed
+printf '%s' "$FAILED" | field errorMessage | grep -q 'non-collateral wallet funds'
+rpc 1 gettxout "$PRE_TXID" "$PRE_VOUT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["value"] == 25000'
+rpc 1 encryptwallet cn-registration-test >/dev/null
+stop 1
+start 1
+sync_pair 1 0
+if rpc 1 collateralnode start-alias early > "$TEST_DIR/locked-result" 2>&1; then
+    echo "locked wallet start was accepted" >&2; exit 1
+fi
+grep -q 'wallet is locked' "$TEST_DIR/locked-result"
+test "$(rpc 1 collateralnode registration-status early | field registered)" = False
+rpc 1 walletpassphrase cn-registration-test 600 true >/dev/null
+FAILED="$(rpc 1 collateralnode start-alias early)"
+test "$(printf '%s' "$FAILED" | field result)" = failed
+printf '%s' "$FAILED" | field errorMessage | grep -q 'fully unlocked'
+# Fund fees separately, then use the existing start command's passphrase option.
+rpc 0 sendtoaddress "$PRE_ADDRESS" 1 >/dev/null
+mine_to 0 "$((FORK-229))"
+sync_pair 1 0
+test "$(rpc 1 collateralnode start-alias early cn-registration-test | field result)" = successful
+STATUS="$(rpc 1 collateralnode registration-status early)"
+test "$(printf '%s' "$STATUS" | field registered)" = False
+test "$(printf '%s' "$STATUS" | field pending)" = True
+PRE_REGTX="$(printf '%s' "$STATUS" | field pending_txid)"
+test -n "$PRE_REGTX"
+rpc 1 getrawtransaction "$PRE_REGTX" 1 | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+assert all(i["txid"] != sys.argv[1] or i["vout"] != int(sys.argv[2]) for i in r["vin"])
+' "$PRE_TXID" "$PRE_VOUT"
+# Repeated starts must not relay a registration already in the mempool.
+rpc 1 getrawmempool | python3 -c 'import json,sys; assert sys.argv[1] in json.load(sys.stdin)' "$PRE_REGTX"
+RELAY_LOG="$TEST_DIR/node1/regtest/debug.log"
+RELAY_PATTERN="Relaying wtx ${PRE_REGTX:0:10}"
+RELAY_COUNT="$(grep -c "$RELAY_PATTERN" "$RELAY_LOG")"
+test "$RELAY_COUNT" -gt 0
+test "$(rpc 1 collateralnode start-alias early cn-registration-test | field result)" = successful
+test "$(rpc 1 collateralnode registration-status early | field pending_txid)" = "$PRE_REGTX"
+rpc 1 collateralnode start-many cn-registration-test | field overall | grep -q 'failed to start 0'
+test "$(rpc 1 collateralnode registration-status early | field pending_txid)" = "$PRE_REGTX"
+test "$(grep -c "$RELAY_PATTERN" "$RELAY_LOG")" = "$RELAY_COUNT"
+# Restart with an unconfirmed registration and repeat start without another fee.
+stop 1
+start 1
+sync_pair 1 0
+test "$(rpc 1 collateralnode start-alias early cn-registration-test | field result)" = successful
+test "$(rpc 1 collateralnode registration-status early | field pending_txid)" = "$PRE_REGTX"
+for ((k=0; k<120; k++)); do
+    rpc 0 getrawtransaction "$PRE_REGTX" >/dev/null 2>&1 && break
+    sleep 1
+done
+mine_to 0 "$((FORK-228))"
+sync_pair 1 0
+STATUS="$(rpc 1 collateralnode registration-status early)"
+test "$(printf '%s' "$STATUS" | field registered)" = True
+test "$(printf '%s' "$STATUS" | field confirmations)" = 1
+test "$(printf '%s' "$STATUS" | field registration_height)" = "$((FORK-228))"
+test "$(printf '%s' "$STATUS" | field eligible_from_height)" = "$FORK"
+test "$(printf '%s' "$STATUS" | field eligible)" = False
+test "$(printf '%s' "$STATUS" | field not_eligible_reason)" = 'CN payee fork has not activated'
+POOL_BEFORE="$(rpc 1 getrawmempool)"
+test "$(rpc 1 collateralnode start-alias early cn-registration-test | field result)" = successful
+rpc 1 collateralnode start-many cn-registration-test | field overall | grep -q 'failed to start 0'
+test "$(rpc 1 getrawmempool)" = "$POOL_BEFORE"
+test "$(rpc 1 collateralnode registration-status early | field registration_height)" = "$((FORK-228))"
+rpc 1 gettxout "$PRE_TXID" "$PRE_VOUT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["value"] == 25000'
+# Old consensus accepts a well-formed data output with an invalid registration.
+# Give a copied record new fee inputs and a higher sequence without authorizing it.
+BAD_FUND_VOUT="$(rpc 0 getrawtransaction "$BAD_FUND_TXID" 1 | python3 -c 'import json,sys; print(next(o["n"] for o in json.load(sys.stdin)["vout"] if o["value"] == 1))')"
+PRE_RAW="$(rpc 1 getrawtransaction "$PRE_REGTX" | tr -d '\"[:space:]')"
+BAD_RAW="$(rpc 1 getrawtransaction "$PRE_REGTX" 1 | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+raw=bytes.fromhex(sys.argv[1])
+assert len(r["vin"])==1
+i=r["vin"][0]
+old=bytes.fromhex(i["txid"])[::-1]+int(i["vout"]).to_bytes(4,"little")
+new=bytes.fromhex(sys.argv[2])[::-1]+int(sys.argv[3]).to_bytes(4,"little")
+assert raw.count(old)==1
+raw=raw.replace(old,new)
+script=bytes.fromhex(next(o["scriptPubKey"]["hex"] for o in r["vout"] if "49434e52" in o["scriptPubKey"]["hex"]))
+assert raw.count(script)==1 and script[-66]==65
+offset=len(script)-74
+bad=script[:offset]+(2).to_bytes(8,"little")+script[offset+8:]
+print(raw.replace(script,bad).hex())
+' "$PRE_RAW" "$BAD_FUND_TXID" "$BAD_FUND_VOUT")"
+BAD_SIGNED="$(rpc 0 signrawtransaction "$BAD_RAW")"
+test "$(printf '%s' "$BAD_SIGNED" | field complete)" = True
+BAD_TXID="$(rpc 0 sendrawtransaction "$(printf '%s' "$BAD_SIGNED" | field hex)" | tr -d '\"[:space:]')"
+mine_to 0 "$((FORK-227))"
+sync_pair 1 0
+test "$(rpc 0 getrawtransaction "$BAD_TXID" 1 | field confirmations)" = 1
+test "$(rpc 1 collateralnode registration-status early | field registration_height)" = "$((FORK-228))"
+echo "PASS: pre-fork automatic registration, separate fees, wallet errors and repeat starts"
+
+mine_to 0 "$((FORK-1))"
+test "$(rpc 0 getforkinfo | field cn_payee_active)" = False
+sync_pair 1 0
+stop 1
+start 1 -regtestcnpayeedropundo=1 -regtestcnpayeedropstate=1
+sync_pair 1 0
+rpc 1 collateralnode registration-status | python3 -c '
+import json,sys
+rows=json.load(sys.stdin)
+assert len(rows)==1 and rows[0]["registered"] and rows[0]["eligible"]
+assert rows[0]["eligible_from_height"]==int(sys.argv[1])
+assert rows[0]["confirmations"]==228 and rows[0]["not_eligible_reason"]==""
+' "$FORK"
+test "$(rpc 0 collateralnode registration-status "$PRE_TXID" "$PRE_VOUT" | field eligible)" = True
+test "$(template 0 | field payee)" = "$PRE_ADDRESS"
+test "$(template 1 | field payee)" = "$PRE_ADDRESS"
 mine_to 0 "$FORK"
 sync_pair 1 0
 test "$(rpc 0 getforkinfo | field cn_payee_active)" = True
 test "$(rpc 0 getforkinfo | field cn_payee_fork_height)" = "$FORK"
-echo "PASS: legacy fallback and fork activation"
+test "$(template 0 | field payee)" = "$PRE_ADDRESS"
+echo "PASS: pre-fork replay and eligibility at activation agree on independent nodes"
+
+# Retire the early fixture; the remaining cases exercise post-fork registration.
+PRE_DEST="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
+RAW="$(rpc 1 createrawtransaction "[{\"txid\":\"$PRE_TXID\",\"vout\":$PRE_VOUT}]" "{\"$PRE_DEST\":24999}" | tr -d '\"[:space:]')"
+rpc 1 walletpassphrase cn-registration-test 600 false >/dev/null
+SIGNED="$(rpc 1 signrawtransaction "$RAW" | field hex)"
+rpc 1 sendrawtransaction "$SIGNED" >/dev/null
+rpc 1 walletlock >/dev/null
 
 ADDRESS="$(rpc 0 getnewaddress | tr -d '"[:space:]')"
 TXID="$(rpc 0 sendtoaddress "$ADDRESS" 25000 | tr -d '"[:space:]')"
@@ -118,6 +257,7 @@ sync_pair 1 0
 assert_amount 0 0
 mine_to 0 "$((FORK+102))"
 sync_pair 1 0
+test "$(rpc 1 collateralnode registration-status early | field collateral_unspent)" = False
 assert_amount 0 0
 assert_amount 1 0
 echo "PASS: mature unregistered 25000 INN output is not eligible"

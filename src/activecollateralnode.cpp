@@ -34,9 +34,11 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
 
     uint64_t sequence = coin->second.sequence;
     CPubKey pendingPubkey;
-    for (const auto& entry : pwalletMain->mapWallet)
+    CWalletTx* pendingTx = NULL;
+    for (auto& entry : pwalletMain->mapWallet)
     {
-        if (!mempool.exists(entry.first) || !CheckCNRegistrationTx(state, entry.second)) continue;
+        if (entry.second.isAbandoned() || entry.second.GetDepthInMainChain() > 0 ||
+            !CheckCNRegistrationTx(state, entry.second)) continue;
         for (const CTxOut& out : entry.second.vout)
         {
             CCNRegistration pending;
@@ -45,13 +47,25 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
             {
                 sequence = pending.sequence;
                 pendingPubkey = pending.pubkey;
+                pendingTx = &entry.second;
             }
         }
     }
-    if (pendingPubkey == pubkey) return true;
+    if (pendingTx && pendingPubkey == pubkey)
+    {
+        if (!mempool.exists(pendingTx->GetHash()))
+        {
+            if (!pendingTx->AcceptWalletTransaction(db))
+            { reason = "Pending CN registration could not be rebroadcast; check its fee inputs or abandon it before retrying"; return false; }
+            pendingTx->RelayWalletTransaction(db);
+        }
+        return true;
+    }
     // Only a new registration needs the full unlock.
     if (pwalletMain->IsLocked() || fWalletUnlockStakingOnly)
-    { reason = "Unlock the wallet for CN registration"; return false; }
+    { reason = "CN registration requires a fully unlocked wallet; use walletpassphrase with stakingonly=false"; return false; }
+    if (!key.IsValid())
+    { reason = "CN collateral private key is missing from this wallet"; return false; }
     if (sequence == std::numeric_limits<uint64_t>::max())
     { reason = "CN registration sequence exhausted"; return false; }
 
@@ -73,7 +87,7 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
         break;
     }
     if (!control.HasSelected())
-    { reason = "CN registration needs normal confirmed wallet funds for its fee"; return false; }
+    { reason = "CN registration needs confirmed, unlocked non-collateral wallet funds for its fee; send a separate fee amount to this wallet"; return false; }
     CCNRegistration registration;
     registration.collateral = collateral;
     registration.pubkey = pubkey;
@@ -91,7 +105,7 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
     const bool created = pwalletMain->CreateTransaction(outputs, transaction, reserve, fee, change, &control, NULL, &reason);
     if (!created || !CheckCNRegistrationTx(state, transaction))
     {
-        if (created) reason = "CN registration funding changed";
+        reason = created ? "CN registration funding changed" : "CN registration fee transaction failed: " + reason;
         for (COutPoint point : transaction.vReservedCoins) pwalletMain->UnlockCoin(point);
         return false;
     }
@@ -100,8 +114,7 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
     return true;
 }
 
-// Collaterals started before registration was required, or whose attempt failed,
-// are retried until confirmed. Keys are looked up in the wallet at retry time.
+// Keys are looked up in the wallet at retry time.
 struct CCNRegistrationRetry { CKeyID keyCollateral; CPubKey pubKeyCollateralnode; };
 static CCriticalSection cs_cnRegistrationRetry;
 static std::map<COutPoint, CCNRegistrationRetry> mapCNRegistrationRetry;
@@ -117,16 +130,72 @@ static void QueueCNRegistration(const COutPoint& collateral, const CPubKey& pubK
 
 void RetryCNRegistrations()
 {
-    if (!pwalletMain || GetCNRegistrationPolicy(nBestHeight + 1) == CN_REGISTRATION_UNUSED) return;
+    if (!pwalletMain || GetCNRegistrationPolicy() == CN_REGISTRATION_UNUSED) return;
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    if (IsInitialBlockDownload()) return;
     std::map<COutPoint, CCNRegistrationRetry> pending;
     {
         LOCK(cs_cnRegistrationRetry);
         pending = mapCNRegistrationRetry;
     }
+    const auto configEntries = collateralnodeConfig.getEntries();
+    bool haveWork = !pending.empty() || !configEntries.empty();
+    if (!haveWork)
+    {
+        for (const auto& entry : pwalletMain->mapWallet)
+        {
+            if (entry.second.isAbandoned() || entry.second.GetDepthInMainChain() > 0) continue;
+            for (const CTxOut& out : entry.second.vout)
+            {
+                CCNRegistration registration;
+                if (out.nValue == 0 && DecodeCNRegistration(out.scriptPubKey, registration) == CN_REG_VALID)
+                { haveWork = true; break; }
+            }
+            if (haveWork) break;
+        }
+    }
+    if (!haveWork) return;
+    CTxDB db("r");
+    CCNPayeeState state;
+    if (!LoadCNPayeeState(db, pindexBest, state)) return;
+    // Recover pending work after a wallet restart, even while encrypted.
+    for (const auto& entry : pwalletMain->mapWallet)
+    {
+        if (entry.second.isAbandoned() || entry.second.GetDepthInMainChain() > 0 ||
+            !CheckCNRegistrationTx(state, entry.second)) continue;
+        for (const CTxOut& out : entry.second.vout)
+        {
+            CCNRegistration registration;
+            if (out.nValue != 0 || DecodeCNRegistration(out.scriptPubKey, registration) != CN_REG_VALID) continue;
+            const auto coin = state.coins.find(registration.collateral);
+            CTxDestination dest;
+            if (coin == state.coins.end() || !ExtractDestination(coin->second.script, dest)) continue;
+            const CKeyID* owner = boost::get<CKeyID>(&dest);
+            if (!owner || pending.count(registration.collateral)) continue;
+            pending[registration.collateral] = {*owner, registration.pubkey};
+        }
+    }
+    // Configuration also retains failed attempts and registrations lost in a reorg.
+    for (const auto& entry : configEntries)
+    {
+        COutPoint point;
+        point.hash.SetHex(entry.getTxHash());
+        try { point.n = boost::lexical_cast<unsigned int>(entry.getOutputIndex()); }
+        catch (const boost::bad_lexical_cast&) { continue; }
+        const auto coin = state.coins.find(point);
+        CTxDestination dest;
+        if (coin == state.coins.end() || !ExtractDestination(coin->second.script, dest)) continue;
+        const CKeyID* owner = boost::get<CKeyID>(&dest);
+        CKey nodeKey;
+        CPubKey nodePubkey;
+        std::string reason;
+        if (owner && colLateralSigner.SetKey(entry.getPrivKey(), reason, nodeKey, nodePubkey))
+            pending[point] = {*owner, nodePubkey};
+    }
     for (const auto& entry : pending)
     {
         CKey key;
-        if (!pwalletMain->GetKey(entry.second.keyCollateral, key)) continue;
+        pwalletMain->GetKey(entry.second.keyCollateral, key);
         std::string reason;
         bool fConfirmed = false;
         if (!BroadcastCNRegistration(entry.first, key, entry.second.pubKeyCollateralnode, reason, &fConfirmed))
@@ -137,6 +206,29 @@ void RetryCNRegistrations()
             mapCNRegistrationRetry.erase(entry.first);
         }
     }
+}
+
+bool CActiveCollateralnode::RegisterPayee(std::string& errorMessage)
+{
+    if (GetCNRegistrationPolicy() == CN_REGISTRATION_UNUSED) return true;
+    if (!pwalletMain) { errorMessage = "Wallet not initialized"; return false; }
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    const auto collateral = pwalletMain->mapWallet.find(vin.prevout.hash);
+    // A remote hot node cannot sign for collateral held in the cold wallet.
+    if (collateral == pwalletMain->mapWallet.end()) return true;
+    if (vin.prevout.n >= collateral->second.vout.size())
+    { errorMessage = "CN collateral output is missing"; return false; }
+    CTxDestination dest;
+    if (!ExtractDestination(collateral->second.vout[vin.prevout.n].scriptPubKey, dest))
+    { errorMessage = "CN collateral address is invalid"; return false; }
+    const CKeyID* owner = boost::get<CKeyID>(&dest);
+    CPubKey collateralPubkey;
+    CKey key;
+    if (!owner || !pwalletMain->GetPubKey(*owner, collateralPubkey))
+    { errorMessage = "CN collateral public key is missing from this wallet"; return false; }
+    pwalletMain->GetKey(*owner, key);
+    QueueCNRegistration(vin.prevout, collateralPubkey, pubKeyCollateralnode);
+    return BroadcastCNRegistration(vin.prevout, key, pubKeyCollateralnode, errorMessage);
 }
 
 //
@@ -208,8 +300,8 @@ void CActiveCollateralnode::ManageStatus()
             printf("CActiveCollateralnode::ManageStatus() - not capable: %s\n", notCapableReason.c_str());
             return;
         }
-        if(pwalletMain->IsLocked()){
-            notCapableReason = "Wallet is locked.";
+        if(pwalletMain->IsLocked() || fWalletUnlockStakingOnly){
+            notCapableReason = "Wallet must be fully unlocked; use walletpassphrase with stakingonly=false.";
             status = COLLATERALNODE_NOT_CAPABLE;
             printf("CActiveCollateralnode::ManageStatus() - not capable: %s\n", notCapableReason.c_str());
             return;
@@ -232,7 +324,7 @@ void CActiveCollateralnode::ManageStatus()
         CPubKey pubKeyCollateralAddress;
         CKey keyCollateralAddress;
 
-        if(GetCollateralNodeVin(vin, pubKeyCollateralAddress, keyCollateralAddress)) {
+        if(GetCollateralNodeVin(vin, pubKeyCollateralAddress, keyCollateralAddress, "", "", errorMessage)) {
 
             //if(GetInputAge(vin, pindexBest) < (nBestHeight > BLOCK_START_COLLATERALNODE_DELAYPAY ? COLLATERALNODE_MIN_CONFIRMATIONS_NOPAY : COLLATERALNODE_MIN_CONFIRMATIONS)){
             //    printf("CActiveCollateralnode::ManageStatus() - Input must have least %d confirmations - %d confirmations\n", (nBestHeight > BLOCK_START_COLLATERALNODE_DELAYPAY ? COLLATERALNODE_MIN_CONFIRMATIONS_NOPAY : COLLATERALNODE_MIN_CONFIRMATIONS), GetInputAge(vin, pindexBest));
@@ -264,9 +356,13 @@ void CActiveCollateralnode::ManageStatus()
 
             return;
         } else {
+            notCapableReason = errorMessage;
             printf("CActiveCollateralnode::ManageStatus() - Could not find suitable coins!\n");
         }
     }
+
+    if (status == COLLATERALNODE_IS_CAPABLE && !RegisterPayee(errorMessage))
+        printf("CActiveCollateralnode::ManageStatus() - CN registration: %s\n", errorMessage.c_str());
 
     //send to all peers
     if(!Dseep(errorMessage)) {
@@ -434,6 +530,10 @@ bool CActiveCollateralnode::Dseep(CTxIn vin, CService service, CKey keyCollatera
 }
 
 bool CActiveCollateralnode::RegisterByPubKey(std::string strService, std::string strKeyCollateralnode, std::string collateralAddress, std::string& errorMessage) {
+    if (!pwalletMain) { errorMessage = "Wallet not initialized"; return false; }
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    if (pwalletMain->IsLocked() || fWalletUnlockStakingOnly)
+    { errorMessage = "CN start requires a fully unlocked wallet; use walletpassphrase with stakingonly=false"; return false; }
     CTxIn vin;
     CPubKey pubKeyCollateralAddress;
     CKey keyCollateralAddress;
@@ -496,33 +596,31 @@ bool CActiveCollateralnode::Register(CTxIn vin, CService service, CKey keyCollat
         return false;
     }
 
+    bool alreadyAnnounced = false;
     {
         LOCK(cs_collateralnodes);
         for (const CCollateralNode& mn : vecCollateralnodes)
             if (mn.pubkey == pubKeyCollateralAddress)
             {
-                retErrorMessage = "Failed, CN already in list, use a different pubkey";
-                return false;
+                if (mn.vin.prevout != vin.prevout || mn.pubkey2 != pubKeyCollateralnode)
+                {
+                    retErrorMessage = "CN collateral key is already used by another announcement";
+                    return false;
+                }
+                alreadyAnnounced = true;
             }
     }
     if (attestationKeyImage == 0)
     {
-        const CNRegistrationPolicy policy = GetCNRegistrationPolicy(nBestHeight + 1);
-        std::string registrationError;
-        if (FORK_HEIGHT_CN_PAYEE != PRIVACY_VNEXT_HEIGHT_UNSET)
-            QueueCNRegistration(vin.prevout, pubKeyCollateralAddress, pubKeyCollateralnode);
-        if (policy != CN_REGISTRATION_UNUSED &&
-            !BroadcastCNRegistration(vin.prevout, keyCollateralAddress, pubKeyCollateralnode,
-                                     registrationError))
+        if (GetCNRegistrationPolicy() != CN_REGISTRATION_UNUSED)
         {
-            if (policy == CN_REGISTRATION_REQUIRED)
-            {
-                retErrorMessage = registrationError;
+            QueueCNRegistration(vin.prevout, pubKeyCollateralAddress, pubKeyCollateralnode);
+            if (!BroadcastCNRegistration(vin.prevout, keyCollateralAddress, pubKeyCollateralnode,
+                                         retErrorMessage))
                 return false;
-            }
-            printf("CActiveCollateralnode::Register() - CN registration deferred: %s\n", registrationError.c_str());
         }
     }
+    if (alreadyAnnounced) return true;
 
     bool found = false;
     LOCK(cs_collateralnodes);
@@ -555,65 +653,8 @@ bool CActiveCollateralnode::GetCollateralNodeVin(CTxIn& vin, CPubKey& pubkey, CK
 }
 
 bool CActiveCollateralnode::GetCollateralNodeVin(CTxIn& vin, CPubKey& pubkey, CKey& secretKey, std::string strTxHash, std::string strOutputIndex) {
-    CScript pubScript;
-    // Find possible candidates
-    vector<COutput> possibleCoins = SelectCoinsCollateralnode();
-    COutput *selectedOutput;
-
-    // Find the vin
-    if(!strTxHash.empty()) {
-        // Let's find it
-        uint256 txHash(strTxHash);
-        int outputIndex = boost::lexical_cast<int>(strOutputIndex);
-        bool found = false;
-        BOOST_FOREACH(COutput& out, possibleCoins) {
-            if(out.tx->GetHash() == txHash && out.i == outputIndex)
-            {
-                selectedOutput = &out;
-                found = true;
-                break;
-            }
-        }
-        if(!found) {
-            printf("CActiveCollateralnode::GetCollateralNodeVin - Could not locate valid vin\n");
-            return false;
-        }
-        if (selectedOutput->nDepth < COLLATERALNODE_MIN_CONFIRMATIONS_NOPAY) {
-            CScript mn;
-            mn = GetScriptForDestination(pubkey.GetID());
-            CTxDestination address1;
-            ExtractDestination(mn, address1);
-            CBitcoinAddress address2(address1);
-            int remain = COLLATERALNODE_MIN_CONFIRMATIONS_NOPAY - selectedOutput->nDepth;
-            printf("CActiveCollateralnode::GetCollateralNodeVin - Transaction for MN %s is too young (%d more confirms required)", address2.ToString().c_str(), remain);
-            return false;
-        }
-        //Check the list
-        bool dup = false;
-        LOCK(cs_collateralnodes);
-        BOOST_FOREACH(CCollateralNode& mn, vecCollateralnodes)
-        {
-            if(mn.pubkey == pubkey) {
-                dup = true;
-            }
-        }
-        if (dup) {
-            printf("CActiveCollateralnode::Register() FAILED! CN ALREADY IN LIST.\n");
-            return false;
-        }
-    } else {
-        // No output specified,  Select the first one
-        if(possibleCoins.size() > 0) {
-            // May cause problems with multiple transactions.
-            selectedOutput = &possibleCoins[0];
-        } else {
-            printf("CActiveCollateralnode::GetCollateralNodeVin - Could not locate specified vin from possible list\n");
-            return false;
-        }
-    }
-
-    // At this point we have a selected output, retrieve the associated info
-    return GetVinFromOutput(*selectedOutput, vin, pubkey, secretKey);
+    std::string errorMessage;
+    return GetCollateralNodeVin(vin, pubkey, secretKey, strTxHash, strOutputIndex, errorMessage);
 }
 
 bool CActiveCollateralnode::GetCollateralNodeVin(CTxIn& vin, CPubKey& pubkey, CKey& secretKey, std::string strTxHash, std::string strOutputIndex, std::string& errorMessage) {
@@ -623,13 +664,14 @@ bool CActiveCollateralnode::GetCollateralNodeVin(CTxIn& vin, CPubKey& pubkey, CK
         errorMessage = "Error: Wallet not initialized!";
         return false;
     }
-    if (pwalletMain->IsLocked())
+    if (pwalletMain->IsLocked() || fWalletUnlockStakingOnly)
     {
-        errorMessage = "Error: Your wallet is locked! Please unlock your wallet!";
+        errorMessage = "CN start requires a fully unlocked wallet; use walletpassphrase with stakingonly=false";
         return false;
     }
 
-    // Find possible candidates
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    // Include collateral locked by configuration or an earlier start.
     vector<COutput> possibleCoins = SelectCoinsCollateralnode(false);
     COutput *selectedOutput;
 
@@ -675,7 +717,7 @@ bool CActiveCollateralnode::GetCollateralNodeVin(CTxIn& vin, CPubKey& pubkey, CK
     // At this point we have a selected output, retrieve the associated info
     if (!GetVinFromOutput(*selectedOutput, vin, pubkey, secretKey))
     {
-        errorMessage = "could not allocate vin";
+        errorMessage = "CN collateral private key is missing or unavailable; fully unlock the wallet";
         return false;
     }
     return true;
@@ -799,7 +841,7 @@ vector<COutput> CActiveCollateralnode::SelectCoinsCollateralnodeForPubKey(std::s
     vector<COutput> filteredCoins;
 
     // Retrieve all possible outputs
-    pwalletMain->AvailableCoins(vCoins);
+    pwalletMain->AvailableCoinsMN(vCoins, true, false);
 
     // Filter
     BOOST_FOREACH(const COutput& out, vCoins)

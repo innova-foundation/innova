@@ -41,6 +41,7 @@ public:
     }
 
     void ManageStatus(); // manage status of main collateralnode
+    bool RegisterPayee(std::string& errorMessage);
 
     bool Dseep(std::string& errorMessage); // ping for main collateralnode
     bool Dseep(CTxIn vin, CService service, CKey key, CPubKey pubKey, std::string &retErrorMessage, bool stop); // ping for any collateralnode
