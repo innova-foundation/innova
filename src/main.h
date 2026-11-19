@@ -693,8 +693,9 @@ inline int GetForkHeightMergeset()
 #define FORK_HEIGHT_MERGESET (GetForkHeightMergeset())
 
 extern int nRegtestCNPayeeHeight;
-// Deterministic payee activation on mainnet.
-static const int MAINNET_CN_PAYEE_HEIGHT = 9070000;
+// The 5.2.0.5 fork: every consensus change in this release activates here on mainnet.
+static const int MAINNET_FORK_5205_HEIGHT = 9070000;
+static const int MAINNET_CN_PAYEE_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 static const int CN_PAYEE_MIN_DEPTH = 100;
 
 inline int GetForkHeightCNPayee()
