@@ -859,7 +859,7 @@ BOOST_AUTO_TEST_CASE(peer_note_vote_bound_evicts_one_entry_not_all)
         if (i % 64 == 0)
             refusals.Record(capped, nEpoch);
     }
-    BOOST_CHECK_EQUAL(refusals.Size(), CPeerNoteVoteRefusals::MAX_PEERS);
+    BOOST_CHECK_EQUAL(refusals.Size(), (size_t)CPeerNoteVoteRefusals::MAX_PEERS);
     BOOST_CHECK(refusals.AtCap(capped, nEpoch));
 
     CBoundedPeerCounter<int> counter(3);
