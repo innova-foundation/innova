@@ -830,6 +830,37 @@ BOOST_AUTO_TEST_CASE(peer_note_vote_bound_counts_refusals_only)
     BOOST_CHECK(!refusals.AtCap(hub, nEpoch + 1));
 }
 
+BOOST_AUTO_TEST_CASE(peer_note_vote_bound_evicts_one_entry_not_all)
+{
+    CPeerNoteVoteRefusals refusals;
+    const int nEpoch = 139317;
+    CAddress capped(CService("10.0.0.1", 14530));
+    for (int i = 0; i < FINALITY_PRIVATE_PEER_EPOCH_VOTES; ++i)
+        refusals.Record(capped, nEpoch);
+    BOOST_REQUIRE(refusals.AtCap(capped, nEpoch));
+    // New peers past the bound evict the least recently recorded entries; the capped
+    // peer stays capped while it keeps being recorded.
+    for (unsigned int i = 0; i < CPeerNoteVoteRefusals::MAX_PEERS + 100; ++i)
+    {
+        CAddress addr(CService(strprintf("11.%u.%u.%u", (i >> 16) & 255, (i >> 8) & 255, i & 255),
+                               14530));
+        refusals.Record(addr, nEpoch);
+        if (i % 64 == 0)
+            refusals.Record(capped, nEpoch);
+    }
+    BOOST_CHECK_EQUAL(refusals.Size(), CPeerNoteVoteRefusals::MAX_PEERS);
+    BOOST_CHECK(refusals.AtCap(capped, nEpoch));
+
+    CBoundedPeerCounter<int> counter(3);
+    counter.Increment(1); counter.Increment(2); counter.Increment(3);
+    counter.Increment(1);
+    counter.Increment(4);
+    BOOST_CHECK_EQUAL(counter.Size(), 3U);
+    BOOST_CHECK_EQUAL(counter.Get(2), 0);
+    BOOST_CHECK_EQUAL(counter.Get(1), 2);
+    BOOST_CHECK_EQUAL(counter.Get(4), 1);
+}
+
 BOOST_AUTO_TEST_CASE(one_off_provision_shield_grants_no_consent)
 {
     CVoteProvisionState state;

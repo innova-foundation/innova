@@ -13,6 +13,7 @@
 #include "bignum.h"
 #include "sync.h"
 #include "net.h"
+#include "peercounter.h"
 #include "script.h"
 #include "mstimestamp.h"
 #include "scrypt.h"
@@ -1904,10 +1905,12 @@ class CPeerNoteVoteRefusals
 {
     CCriticalSection cs;
     int nEpoch;
-    std::map<CAddress, int> mapCount;
+    CBoundedPeerCounter<CAddress> mapCount;
     void Roll(int nTipEpoch);
 public:
-    CPeerNoteVoteRefusals() : nEpoch(-1) {}
+    static const size_t MAX_PEERS = 4096;
+    CPeerNoteVoteRefusals() : nEpoch(-1), mapCount(MAX_PEERS) {}
+    size_t Size() { LOCK(cs); return mapCount.Size(); }
     bool AtCap(const CAddress& addr, int nTipEpoch);
     void Record(const CAddress& addr, int nTipEpoch);
 };

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "finality.h"
+#include "peercounter.h"
 #include "main.h"
 #include "init.h"
 #include "wallet.h"
@@ -8867,7 +8868,7 @@ void CFinalityTracker::PruneOldEpochs(int nCurrentEpoch)
 // still follows the same chain.
 static CCriticalSection cs_retiredVoteDrops;
 static int g_nRetiredVoteDropEpoch = -1;
-static std::map<CAddress, int> g_mapRetiredVoteDrops;
+static CBoundedPeerCounter<CAddress> g_mapRetiredVoteDrops(4096);
 
 static int CurrentTipEpochForRelay()
 {
@@ -8882,18 +8883,15 @@ static bool PeerRetiredVoteDropsExhausted(const CNode* pfrom)
     if (nEpoch != g_nRetiredVoteDropEpoch)
     {
         g_nRetiredVoteDropEpoch = nEpoch;
-        g_mapRetiredVoteDrops.clear();
+        g_mapRetiredVoteDrops.Clear();
     }
-    std::map<CAddress, int>::const_iterator it = g_mapRetiredVoteDrops.find(pfrom->addr);
-    return it != g_mapRetiredVoteDrops.end() && it->second >= FINALITY_PRIVATE_FVOTE_DROP_LIMIT;
+    return g_mapRetiredVoteDrops.Get(pfrom->addr) >= FINALITY_PRIVATE_FVOTE_DROP_LIMIT;
 }
 
 static void RecordPeerRetiredVoteDrop(const CNode* pfrom)
 {
     LOCK(cs_retiredVoteDrops);
-    if (g_mapRetiredVoteDrops.size() > 4096)
-        g_mapRetiredVoteDrops.clear();
-    g_mapRetiredVoteDrops[pfrom->addr]++;
+    g_mapRetiredVoteDrops.Increment(pfrom->addr);
 }
 
 bool ProcessMessageFinality(CNode* pfrom, const std::string& strCommand, CDataStream& vRecv)

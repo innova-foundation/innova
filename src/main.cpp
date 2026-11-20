@@ -3197,10 +3197,10 @@ NoteVoteGateResult CheckNoteVotePreProofGate(CTxDB& txdb, const CTransaction& tx
 
 void CPeerNoteVoteRefusals::Roll(int nTipEpoch)
 {
-    if (nTipEpoch != nEpoch || mapCount.size() > 4096)
+    if (nTipEpoch != nEpoch)
     {
         nEpoch = nTipEpoch;
-        mapCount.clear();
+        mapCount.Clear();
     }
 }
 
@@ -3208,15 +3208,14 @@ bool CPeerNoteVoteRefusals::AtCap(const CAddress& addr, int nTipEpoch)
 {
     LOCK(cs);
     Roll(nTipEpoch);
-    std::map<CAddress, int>::const_iterator it = mapCount.find(addr);
-    return it != mapCount.end() && it->second >= FINALITY_PRIVATE_PEER_EPOCH_VOTES;
+    return mapCount.Get(addr) >= FINALITY_PRIVATE_PEER_EPOCH_VOTES;
 }
 
 void CPeerNoteVoteRefusals::Record(const CAddress& addr, int nTipEpoch)
 {
     LOCK(cs);
     Roll(nTipEpoch);
-    ++mapCount[addr];
+    mapCount.Increment(addr);
 }
 
 bool CheckPrivacyVNextNoteVoteCaps(unsigned int nBlockVotes,
