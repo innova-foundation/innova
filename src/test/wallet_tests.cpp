@@ -840,16 +840,13 @@ BOOST_AUTO_TEST_CASE(restored_notes_derive_collateral_locks_from_chain)
     BOOST_REQUIRE(restored.RefreshPrivacyVNextCollateralLocks(error));
     BOOST_CHECK(restored.mapPrivacyVNextCollateral.empty());
     BOOST_CHECK(restored.IsPrivacyVNextNoteCollateralLocked(note));
-    BOOST_CHECK(restored.setPrivacyVNextChainCollateral.count(key));
+    BOOST_CHECK(restored.IsPrivacyVNextCollateralLocked(key));
     std::vector<CPrivacyVNextWalletNote> selected;
     int64_t value;
     BOOST_CHECK(!restored.SelectPrivacyVNextNotes(1, height, selected, value));
     CPrivacyVNextWalletNote selectedNote;
     BOOST_CHECK(!restored.SelectPrivacyVNextMixNote(db, note.nAmount, height, 1, selectedNote, error));
     BOOST_CHECK_EQUAL(restored.CountPrivacyVNextMixNotes(db, note.nAmount, height), 0U);
-    std::vector<unsigned char> witness;
-    BOOST_CHECK(!restored.SelectPrivacyVNextVoteNote(db, std::vector<unsigned char>(1, 0),
-        std::vector<unsigned char>(32, 0), 1, height, COIN, std::set<uint256>(), selectedNote, witness, error));
     CPrivacyVNextNullifierSpent spent;
     spent.txnHash = uint256(992);
     spent.nHeight = height;

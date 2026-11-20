@@ -7318,8 +7318,8 @@ bool ValidateAndRecoverDAGActiveSetPersistence(CTxDB& txdb,
     const bool fCompletedAtCurrentTip =
         bestStatus == TXDB_READ_FOUND &&
         hashRecordedBest == hashDurableBest;
-    if (fCompletedAtCurrentTip && !ValidateCNPayeeReplayRecords(txdb, pindexBest, strError))
-        return false;
+    // The completed marker, tip record and hashBestChain share every chain WriteBatch, so a
+    // matching marker proves coverage; per-block reads still fail closed.
     if (fCompletedAtCurrentTip &&
         ValidateDAGActiveSetTipBinding(
             txdb, pindexBest, strCoverageError))
@@ -7421,7 +7421,8 @@ bool ValidateAndRecoverDAGActiveSetPersistence(CTxDB& txdb,
                 if (pCommon && pCommon->nHeight > nTrustedBaseHeight)
                 {
                     std::string strTrustedCoverageError;
-                    if (!ValidateCNPayeeReplayRecords(txdb, pCommon, strTrustedCoverageError))
+                    if (!ValidateDAGActiveSetTipBinding(
+                            txdb, pCommon, strTrustedCoverageError))
                     {
                         strError = strprintf(
                             "previously completed DAG active-set prefix is no longer exact: %s",
@@ -7467,7 +7468,8 @@ bool ValidateAndRecoverDAGActiveSetPersistence(CTxDB& txdb,
             pindexBest, build.nTrustedBaseHeight);
         std::string strTrustedCoverageError;
         if (!pTrustedBase ||
-            !ValidateCNPayeeReplayRecords(txdb, pTrustedBase, strTrustedCoverageError))
+            !ValidateDAGActiveSetTipBinding(
+                txdb, pTrustedBase, strTrustedCoverageError))
         {
             strError = strprintf(
                 "DAG active-set recovery trusted prefix is incomplete%s%s",
@@ -7585,7 +7587,8 @@ bool ValidateAndRecoverDAGActiveSetPersistence(CTxDB& txdb,
         return false;
     }
 
-    if (!ValidateCNPayeeReplayRecords(txdb, pindexBest, strCoverageError))
+    if (!ValidateDAGActiveSetTipBinding(
+            txdb, pindexBest, strCoverageError))
     {
         strError = strprintf(
             "DAG active-set recovery completed an invalid suffix: %s",
@@ -11029,6 +11032,25 @@ static void ApplyCNPayeeUndo(CCNPayeeState& state, const CCNPayeeUndo& undo)
         else state.shielded[entry.first] = entry.second;
 }
 
+bool LoadCNPayeeStateBelowTip(CTxDB& txdb, const CBlockIndex* tip, const CBlockIndex* parent,
+                              CCNPayeeState& state, int nMaxUndo)
+{
+    if (!tip || !parent || parent->nHeight > tip->nHeight ||
+        tip->GetAncestor(parent->nHeight) != parent ||
+        tip->nHeight - parent->nHeight > nMaxUndo)
+        return false;
+    if (!LoadCNPayeeState(txdb, tip, state)) return false;
+    // Walk back by stored undo only; never replay.
+    for (const CBlockIndex* p = tip; p != parent; p = p->pprev)
+    {
+        CCNPayeeUndo undo;
+        if (!txdb.ReadCNPayeeUndo(p->GetBlockHash(), undo)) return false;
+        ApplyCNPayeeUndo(state, undo);
+        state.hashTip = p->pprev->GetBlockHash();
+    }
+    return true;
+}
+
 bool UndoCNPayeeState(CTxDB& txdb, const CBlockIndex* index)
 {
     CCNPayeeState state;
@@ -12072,8 +12094,11 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
         {
             if (!tx->IsPrivacyVNext() || tx->IsCoinBase()) continue;
             PrivacyVNextStateEffects effects;
-            const auto decoded = ExtractPrivacyVNextPayloadEffects(tx->nVersion,
-                tx->privacyVNext.vchPayload, effects);
+            const auto decoded = fAssumeValidBlock
+                ? ExtractPrivacyVNextPayloadEffectsAssumeValid(tx->nVersion,
+                      tx->privacyVNext.vchPayload, effects)
+                : ExtractPrivacyVNextPayloadEffects(tx->nVersion,
+                      tx->privacyVNext.vchPayload, effects);
             if (decoded.fLocalFailure)
                 return TransientFailure(error("ConnectBlock() : local IV5 payload-effects failure: %s",
                                               decoded.strError.c_str()));

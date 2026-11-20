@@ -88,6 +88,9 @@ bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256&
 static const int CN_PAYEE_MEMPOOL_MAX_REPLAY = 100;
 bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
                       int nMaxReplay = -1);
+// State at an ancestor of tip within nMaxUndo blocks, from tip's state and stored undo.
+bool LoadCNPayeeStateBelowTip(CTxDB& txdb, const CBlockIndex* tip, const CBlockIndex* parent,
+                              CCNPayeeState& state, int nMaxUndo);
 bool UndoCNPayeeState(CTxDB& txdb, const CBlockIndex* index);
 bool ValidateCNPayeeReplayRecords(CTxDB& txdb, const CBlockIndex* parent, std::string& error);
 // Register as soon as this network has a configured fork.

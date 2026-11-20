@@ -11934,13 +11934,12 @@ bool CWallet::IsPrivacyVNextNoteCollateralLocked(const CPrivacyVNextWalletNote& 
 
 bool CWallet::IsFreshCNPayeeKey(const CKeyID& key) const
 {
-    LOCK(cs_wallet);
+    LOCK2(cs_wallet, cs_shielded);
     if (setCNPayeeKeys.count(key) || mapAddressBook.count(key)) return false;
     const CScript script = GetScriptForDestination(key);
     for (const auto& entry : mapWallet)
         for (const auto& out : entry.second.vout)
             if (out.scriptPubKey == script) return false;
-    LOCK(cs_shielded);
     for (const auto& entry : mapPrivacyVNextCollateral)
         if (entry.second.nKind == IV5_COLLATERAL_SHIELDED_CN && entry.second.payoutKeyId == key)
             return false;
@@ -11983,7 +11982,7 @@ bool CWallet::RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut)
     for (const auto& note : vPrivacyVNextNotes)
     {
         uint256 key;
-        if (!PrivacyVNextNoteKeyImage(note, key)) continue;
+        if (note.fSpent || !PrivacyVNextNoteKeyImage(note, key)) continue;
         CPrivacyVNextCollateralAttestation attested;
         CPrivacyVNextNullifierSpent spent;
         const TxDBReadStatus watch = txdb.ReadPrivacyVNextCollateralStatus(key, attested);
@@ -15107,7 +15106,7 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
     }
 
     if (vNewNotes.empty() && vSpentIndices.empty())
-        return RefreshPrivacyVNextCollateralLocks(strErrorOut);
+        return true;
 
     if (fFileBacked)
     {
@@ -15151,7 +15150,7 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
         vPrivacyVNextNotes[vSpentIndices[i]].fSpent = true;
     for (size_t i = 0; i < vNewNotes.size(); ++i)
         vPrivacyVNextNotes.push_back(vNewNotes[i]);
-    return RefreshPrivacyVNextCollateralLocks(strErrorOut);
+    return true;
 }
 
 // Drop notes whose transaction is confirmed only on a branch this wallet no longer

@@ -861,7 +861,7 @@ Value collateralnode(const Array& params, bool fHelp)
                     CTxDB db("r");
                     CCNPayeeState state;
                     const CBlockIndex* parent = pindexBest->GetAncestor(nHeight - 1);
-                    if (!LoadCNPayeeState(db, parent, state))
+                    if (!LoadCNPayeeStateBelowTip(db, pindexBest, parent, state, 32))
                         throw runtime_error("CN payee state unavailable");
                     obj.push_back(Pair(boost::lexical_cast<std::string>(nHeight), CNWinner(state, parent)));
                 }
@@ -956,7 +956,8 @@ Value collateralnode(const Array& params, bool fHelp)
         LOCK(cs_main);
         CTxDB db("r");
         CCNPayeeState state;
-        if (!LoadCNPayeeState(db, pindexBest, state)) throw runtime_error("CN payee state unavailable");
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1) && !LoadCNPayeeState(db, pindexBest, state))
+            throw runtime_error("CN payee state unavailable");
         return ShieldedCNStatus(state, params.size() == 2 ? params[1].get_str() : "");
     }
 
@@ -1394,7 +1395,8 @@ Value collateralnode(const Array& params, bool fHelp)
         LOCK2(cs_main, pwalletMain->cs_wallet);
         CTxDB payeeDB("r");
         CCNPayeeState payeeState;
-        if (!LoadCNPayeeState(payeeDB, pindexBest, payeeState))
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1) &&
+            !LoadCNPayeeState(payeeDB, pindexBest, payeeState))
             throw runtime_error("CN payee state unavailable");
         Array arr;
         for (size_t i = 0; i < vRecords.size(); ++i)

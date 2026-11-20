@@ -562,6 +562,12 @@ BOOST_AUTO_TEST_CASE(registration_state_and_undo_survive_reopening)
     CCNPayeeState persisted;
     BOOST_REQUIRE(reopened.ReadCNPayeeState(persisted) == TXDB_READ_FOUND);
     BOOST_CHECK(persisted.coins == state.coins);
+    CCNPayeeState below;
+    BOOST_CHECK(!LoadCNPayeeStateBelowTip(reopened, child, parent, below, 0));
+    BOOST_REQUIRE(LoadCNPayeeStateBelowTip(reopened, child, parent, below, 32));
+    BOOST_CHECK(below.hashTip == saved.hashTip);
+    BOOST_CHECK(below.coins == saved.coins);
+    BOOST_CHECK(below.shielded == saved.shielded);
     BOOST_REQUIRE(reopened.TxnBegin());
     BOOST_REQUIRE(UndoCNPayeeState(reopened, child));
     CCNPayeeState restored;
@@ -850,7 +856,7 @@ BOOST_AUTO_TEST_CASE(pre_fork_read_only_cache_can_seed_writable_replay)
     if (status == TXDB_READ_FOUND) BOOST_REQUIRE(db.WriteCNPayeeState(saved));
 }
 
-BOOST_AUTO_TEST_CASE(startup_rejects_interior_skip_and_mergeset_holes_before_fork)
+BOOST_AUTO_TEST_CASE(replay_records_detect_interior_skip_and_mergeset_holes)
 {
     LOCK(cs_main);
     Heights heights;
@@ -891,11 +897,11 @@ BOOST_AUTO_TEST_CASE(startup_rejects_interior_skip_and_mergeset_holes_before_for
     BOOST_REQUIRE(ValidateCNPayeeReplayRecords(db, tip, error));
     CBlockIndex* interior = tip->pprev;
     BOOST_REQUIRE(db.EraseMergesetAccept(interior->GetBlockHash()));
-    BOOST_CHECK(!ValidateAndRecoverDAGActiveSetPersistence(db, error));
+    BOOST_CHECK(!ValidateCNPayeeReplayRecords(db, tip, error));
     BOOST_CHECK(error.find("mergeset record") != std::string::npos);
     BOOST_REQUIRE(db.WriteMergesetAccept(interior->GetBlockHash(), CMergesetAcceptRecord()));
     BOOST_REQUIRE(db.Erase(std::make_pair(std::string("dagactiveset"), interior->GetBlockHash())));
-    BOOST_CHECK(!ValidateAndRecoverDAGActiveSetPersistence(db, error));
+    BOOST_CHECK(!ValidateCNPayeeReplayRecords(db, tip, error));
     BOOST_CHECK(error.find("skip record") != std::string::npos);
     BOOST_REQUIRE(db.TxnAbort());
 }

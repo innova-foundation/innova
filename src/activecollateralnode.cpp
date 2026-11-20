@@ -238,7 +238,8 @@ void CActiveCollateralnode::ManageStatus()
 {
     std::string errorMessage;
 
-    if (pwalletMain && IsCNPayeeActiveAtHeight(nBestHeight + 1))
+    // A configured visible collateralnode is managed below; shielded status is reported otherwise.
+    if (!fCollateralNode && pwalletMain && IsCNPayeeActiveAtHeight(nBestHeight + 1))
     {
         LOCK2(cs_main, pwalletMain->cs_wallet);
         CTxDB db("r");
