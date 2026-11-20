@@ -1658,6 +1658,16 @@ bool CTxDB::EraseDAGLinks(const uint256& hash)
     return Erase(make_pair(string("daglinks"), hash));
 }
 
+bool CTxDB::WriteDAGAnchorRecord(const uint256& hash, const CDAGAnchorRecord& rec)
+{
+    return Write(make_pair(string("dagar"), hash), rec);
+}
+
+bool CTxDB::EraseDAGAnchorRecord(const uint256& hash)
+{
+    return Erase(make_pair(string("dagar"), hash));
+}
+
 // Epoch state persistence
 bool CTxDB::WriteEpochState(int nEpoch, const CEpochState& state)
 {
@@ -2016,6 +2026,16 @@ bool CTxDB::WriteDAGPruneBoundary(int nHeight)
 bool CTxDB::ReadDAGPruneBoundary(int& nHeight)
 {
     return Read(string("dagprunebelow"), nHeight);
+}
+
+bool CTxDB::WriteDAGAnchorRecordsBuilt(int nVersion)
+{
+    return Write(string("dagarbuilt"), nVersion);
+}
+
+bool CTxDB::ReadDAGAnchorRecordsBuilt(int& nVersion)
+{
+    return Read(string("dagarbuilt"), nVersion);
 }
 
 bool CTxDB::WriteBlockFailReason(const uint256& hash, const CBlockFailReason& reason)
@@ -3063,6 +3083,72 @@ bool CTxDB::IterateDAGLinks(std::map<uint256, CBlockDAGData>& mapOut)
     return true;
 }
 
+bool CTxDB::IterateDAGAnchorRecords(std::map<uint256, CDAGAnchorRecord>& mapOut)
+{
+    mapOut.clear();
+    leveldb::DB* db = GetInstance();
+    if (!db)
+        return false;
+
+    CDataStream ssPrefix(SER_DISK, CLIENT_VERSION);
+    ssPrefix << string("dagar");
+    std::string strPrefix = ssPrefix.str();
+
+    leveldb::Iterator* it = db->NewIterator(leveldb::ReadOptions());
+    for (it->Seek(strPrefix); it->Valid(); it->Next())
+    {
+        std::string strKey = it->key().ToString();
+        if (strKey.compare(0, strPrefix.size(), strPrefix) != 0)
+            break;
+        try {
+            CDataStream ssKey(strKey.data(), strKey.data() + strKey.size(), SER_DISK, CLIENT_VERSION);
+            std::pair<std::string, uint256> keyPair;
+            ssKey >> keyPair;
+            if (keyPair.first != "dagar" || keyPair.second == 0 || ssKey.size() != 0)
+                throw std::ios_base::failure("non-canonical anchor-record key");
+            CDataStream ssValue(it->value().data(), it->value().data() + it->value().size(), SER_DISK, CLIENT_VERSION);
+            CDAGAnchorRecord rec;
+            ssValue >> rec.nVersion;
+            ssValue >> rec.hashSelectedParent;
+            ssValue >> rec.nScore;
+            ssValue >> rec.nK;
+            ssValue >> rec.nSampleK;
+            const uint64_t nCount = ReadCompactSize(ssValue);
+            if (nCount > (uint64_t)ssValue.size() / 33)
+                throw std::ios_base::failure("oversized anchor mergeset");
+            rec.vMergeSet.reserve((size_t)nCount);
+            for (uint64_t i = 0; i < nCount; ++i)
+            {
+                std::pair<uint256, bool> entry;
+                ssValue >> entry.first >> entry.second;
+                rec.vMergeSet.push_back(entry);
+            }
+            if (ssValue.size() != 0 || rec.nVersion < DAG_ANCHOR_RECORD_LEGACY ||
+                rec.nVersion > DAG_ANCHOR_RECORD_WORK || rec.nScore == 0)
+                throw std::ios_base::failure("invalid anchor record");
+            mapOut[keyPair.second] = rec;
+        }
+        catch (const std::exception& e)
+        {
+            printf("IterateDAGAnchorRecords: FATAL anchor record failed to deserialize: %s -- "
+                   "-reindex/resync required\n", e.what());
+            delete it;
+            mapOut.clear();
+            return false;
+        }
+    }
+    leveldb::Status status = it->status();
+    delete it;
+    if (!status.ok())
+    {
+        printf("IterateDAGAnchorRecords: FATAL LevelDB iterator failure: %s\n",
+               status.ToString().c_str());
+        mapOut.clear();
+        return false;
+    }
+    return true;
+}
+
 class CBatchScanner : public leveldb::WriteBatch::Handler {
 public:
     std::string needle;
@@ -3811,7 +3897,7 @@ bool CTxDB::LoadBlockIndex()
     {
         CBlockIndex* pindex = item.second;
         pindex->BuildSkip();
-        pindex->nChainTrust = (pindex->pprev ? pindex->pprev->nChainTrust : 0) + pindex->GetBlockTrust();
+        pindex->nChainTrust = GetIndexOnlyChainTrust(pindex);
         // NovaCoin: calculate stake modifier checksum
         pindex->nStakeModifierChecksum = GetStakeModifierChecksum(pindex);
         if (!CheckStakeModifierCheckpoints(pindex->nHeight, pindex->nStakeModifierChecksum))
@@ -3822,6 +3908,17 @@ bool CTxDB::LoadBlockIndex()
     if (!g_dagManager.LoadDAGLinks(*this))
         return error("CTxDB::LoadBlockIndex() : FATAL -- DAG-link load failed (corrupt or "
                      "incomplete DAG persistence). Recover with -reindex/resync.");
+    if (!g_dagManager.LoadAnchorRecords(*this))
+        return error("CTxDB::LoadBlockIndex() : FATAL -- DAG anchor-record load failed. "
+                     "Recover with -reindex/resync.");
+    // Post-fork vertices carry the persisted blue score, matching the arrival value.
+    for (const PAIRTYPE(int, CBlockIndex*)& item : vSortedByHeight)
+    {
+        CBlockIndex* pindex = item.second;
+        if (!IsDAGWorkActiveAtHeight(pindex->nHeight))
+            continue;
+        pindex->nChainTrust = GetLoadedChainTrust(pindex);
+    }
     // Fail closed: a corrupt or holed epoch-state set would diverge the finalized-height
     // anchor from the network.
     if (!g_dagManager.LoadEpochStates(*this))
@@ -3848,6 +3945,9 @@ bool CTxDB::LoadBlockIndex()
     pindexBest = mapBlockIndex[hashBestChain];
     nBestHeight = pindexBest->nHeight;
     nBestChainTrust = pindexBest->nChainTrust;
+    if (IsDAGWorkActiveAtHeight(nBestHeight) ? nBestChainTrust < DAG_WORK_BASE
+                                             : nBestChainTrust >= DAG_WORK_BASE)
+        return error("CTxDB::LoadBlockIndex() : best trust is on the wrong side of the work base");
 
     // hashNext is stored as zero, so pnext links are rebuilt at every start; without them
     // IsInMainChain() fails and getblocks serves peers from block 1.

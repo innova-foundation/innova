@@ -115,6 +115,24 @@ and the DAGKNIGHT-inferred `k`.
   DAGKNIGHT_K_CEILING]` = [3, 32] and smoothed by an EMA. Pairwise order between
   two blocks is decided by supporting mass (`SupportingMass()` /
   `CompareBlockOrder()`), with a confidence floor `DAGKNIGHT_MIN_CONFIDENCE`.
+- **Mergeset fork (8,547,840).** `k` is fixed at 18: the rule in force is GHOSTDAG,
+  k = 18, over a 64-height window. The adaptive estimate above applied only between
+  the DAGKNIGHT and mergeset heights; the DAGKNIGHT protocol as published (minimal-k
+  search, k-cluster vote) is not implemented.
+- **Work fork (`FORK_HEIGHT_DAG_WORK`, 9,190,000).** Block trust is
+  `2^256 / (target + 1)`. A block's trust is `DAG_WORK_BASE` (2^200) plus its blue
+  work: the selected parent's blue work (0 below the fork), the work of blue merged
+  blocks, and its own. Equal trust breaks on the lower hash. The selected parent is
+  the post-fork parent with the greatest (blue work, lower hash); a parent set
+  entirely below the fork keeps its primary. Pre-fork side blocks are not carried in
+  a post-fork blue window.
+- **Anchor records.** Each anchor's colouring (selected parent, score, `k`, the
+  ordered mergeset with colours) is computed once on arrival and stored under `dagar`
+  in the same batch as its DAG links. Later reads, restarts and rebuilds load state
+  from records (at most about 130 down the selected-parent chain); nothing is
+  recoloured from a prune frontier. Pruning keeps links and records
+  `64 + 2 x 64` heights below the state floor; a retained vertex at or above the floor
+  without a record fails closed.
 
 The canonical best tip is `SelectBestDAGTip()` (highest blue-set score), and
 `GetDAGLinearOrder(hashTip)` yields the deterministic linear ordering from a tip

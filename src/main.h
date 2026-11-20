@@ -719,6 +719,25 @@ inline bool IsCNPayeeActiveAtHeight(int nHeight)
            nHeight >= FORK_HEIGHT_CN_PAYEE;
 }
 
+// Work-weighted fork choice: blue work replaces entropy trust from the 5205 fork.
+extern int nRegtestDAGWorkHeight;
+inline int GetForkHeightDAGWork()
+{
+    extern bool fRegTest;
+    extern bool fTestNet;
+    if (fRegTest) return nRegtestDAGWorkHeight;
+    return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT;
+}
+#define FORK_HEIGHT_DAG_WORK (GetForkHeightDAGWork())
+
+inline bool IsDAGWorkActiveAtHeight(int nHeight)
+{
+    return FORK_HEIGHT_DAG_WORK != PRIVACY_VNEXT_HEIGHT_UNSET && nHeight >= FORK_HEIGHT_DAG_WORK;
+}
+// Post-fork trust is DAG_WORK_BASE + blue work, above every legacy cumulative trust.
+inline uint256 GetDAGWorkBase() { uint256 n = 1; n <<= 200; return n; }
+#define DAG_WORK_BASE (GetDAGWorkBase())
+
 inline bool IsMergesetConfigured()
 {
     return FORK_HEIGHT_MERGESET != PRIVACY_VNEXT_HEIGHT_UNSET;
@@ -1325,6 +1344,21 @@ int GetMaxReorgDepth();
 bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
 bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
 bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
+bool BetterTip(const CBlockIndex* a, const CBlockIndex* b);
+bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
+static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;
+bool BeatsBestTip(const CBlockIndex* pindex);
+uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
+uint256 GetLoadedChainTrust(CBlockIndex* pindex);
+class CTransaction;
+void SelectMergedReofferTxs(const std::vector<CTransaction>& vtx,
+                            const std::set<uint256>& setSkipped,
+                            const std::function<bool(const uint256&)>& fIndexed,
+                            size_t nMaxTxs, size_t& nBytes, std::vector<CTransaction>& vOut);
+void NoteMergedMixRendezvousTxs(const std::vector<CTransaction>& vAccepted, unsigned int nTime,
+                                bool fConnect);
+uint64_t TestMergedTxExaminedBytes(const CTransaction& tx, int nHeight,
+                                   const std::set<uint256>& setSeen, bool& fAccepted);
 
 /** Why an index was flagged BLOCK_FAILED_VALID, persisted beside the flag and erased with
  *  it. The failing block can differ from the flagged one: a reorg that fails at an ancestor
@@ -3305,6 +3339,7 @@ public:
     }
 
     uint256 GetBlockTrust() const;
+    uint256 GetDAGBlockWork() const;
 
     bool IsInMainChain() const
     {

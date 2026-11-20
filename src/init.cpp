@@ -874,6 +874,9 @@ std::string HelpMessage()
         "  -regtestiv5notevote=<n>  " + _("Regtest only: IV5 note-weighted finality voting activation height") + "\n" +
         "  -regtestmergeset=<n>     " + _("Regtest only: mergeset acceptance activation height (an epoch's first height)") + "\n" +
         "  -regtestcnpayee=<n>     " + _("Regtest only: deterministic CN payee activation height (default: 711)") + "\n" +
+        "  -regtestdagwork=<n>     " + _("Regtest only: work-weighted fork choice activation height (default: unset)") + "\n" +
+        "  -regtestdagprunedepth=<n> " + _("Regtest only: DAG prune depth (default: 100000)") + "\n" +
+        "  -regtestkillatdagrecord=<n> " + _("Regtest only: exit inside the Nth DAG link/record batch (crash injection)") + "\n" +
         "  -regtestcnpayeedropundo=<n> " + _("Regtest only: drop the newest <n> CN payee undo records at startup (state too with -regtestcnpayeedropstate)") + "\n" +
         "  -regtestmigration=<n>    " + _("Regtest only: fee-exempt migration activation height") + "\n" +
         "  -mergesetpayee=<address> " + _("Address a merged copy of this node's blocks is paid to (default: the block's payout)") + "\n" +
@@ -1626,6 +1629,28 @@ bool AppInit2()
         if (nF < FORK_HEIGHT_DAG || nF > (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
             return InitError(_("-regtestcnpayee is out of range"));
         nRegtestCNPayeeHeight = (int)nF;
+    }
+
+    if (mapArgs.count("-regtestdagwork"))
+    {
+        if (!fRegTest)
+            return InitError(_("-regtestdagwork requires -regtest"));
+        const int64_t nF = GetArg("-regtestdagwork", (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET);
+        if (!IsMergesetConfigured() || nF < (int64_t)FORK_HEIGHT_MERGESET ||
+            nF > (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
+            return InitError(_("-regtestdagwork must be at or above the mergeset height"));
+        nRegtestDAGWorkHeight = (int)nF;
+        printf("Work-weighted fork choice height: %d (regtest only)\n", nRegtestDAGWorkHeight);
+    }
+
+    if (mapArgs.count("-regtestdagprunedepth") || mapArgs.count("-regtestkillatdagrecord"))
+    {
+        if (!fRegTest)
+            return InitError(_("-regtestdagprunedepth and -regtestkillatdagrecord require -regtest"));
+        const int64_t nDepth = GetArg("-regtestdagprunedepth", 0);
+        if (nDepth < 0 || (nDepth > 0 && nDepth < 2 * DAG_ANCHOR_RECORD_MARGIN) || nDepth > DAG_PRUNE_DEPTH)
+            return InitError(_("-regtestdagprunedepth is out of range"));
+        nRegtestDAGPruneDepth = (int)nDepth;
     }
 
     if (mapArgs.count("-regtestmigration"))
@@ -3173,6 +3198,13 @@ bool AppInit2()
 
     // DAG manager initialized via global constructor
     // Links loaded during LoadBlockIndex() in txdb-leveldb.cpp
+    if (!pindexBest || pindexBest->nHeight < FORK_HEIGHT_DAG)
+    {
+        // Nothing to build yet; mark the record set complete so no seed is ever allowed.
+        CTxDB txdbRecords;
+        if (!g_dagManager.MigrateAnchorRecords(txdbRecords))
+            return InitError(_("DAG anchor records could not be written. Restart with -reindex or resync."));
+    }
     if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
     {
         // Check for clean height; use incremental rebuild if available
@@ -3194,12 +3226,20 @@ bool AppInit2()
         if (nDAGCleanHeight > 0)
         {
             printf("IDAG: Found DAG clean height %d, using incremental rebuild\n", nDAGCleanHeight);
-            g_dagManager.RebuildDAGOrderIncremental(nDAGCleanHeight);
+            if (!g_dagManager.RebuildDAGOrderIncremental(nDAGCleanHeight))
+                return InitError(_("DAG state could not be rebuilt. Restart with -reindex or resync."));
         }
         else if (!g_dagManager.GetDAGTips().empty())
         {
             printf("IDAG: No clean height found, full DAG rebuild\n");
-            g_dagManager.RebuildDAGOrder();
+            if (!g_dagManager.RebuildDAGOrder())
+                return InitError(_("DAG state could not be rebuilt. Restart with -reindex or resync."));
+        }
+        // Anchor records: built once from this colouring, then never recomputed.
+        {
+            CTxDB txdbRecords;
+            if (!g_dagManager.MigrateAnchorRecords(txdbRecords))
+                return InitError(_("DAG anchor records could not be written. Restart with -reindex or resync."));
         }
         // The lowered floor recoloured every vertex above it, not only the rebuilt ones;
         // the next start trusts records at or below its own clean height as persisted, so

@@ -34,6 +34,8 @@ static const unsigned int DAG_PARENT_PAYLOAD_HEADER = 5;
 static const int GHOSTDAG_K = 18;               // anticone tolerance for blue coloring (pre-DAGKNIGHT)
 static const int DAG_MERGE_DEPTH = 64;          // merge parents within this depth of primary (~64s at 1s blocks)
 static const int EPOCH_ORDER_MARGIN = 32 * DAG_MERGE_DEPTH;
+// Regtest/test override of DAG_PRUNE_DEPTH (0 = default).
+extern int nRegtestDAGPruneDepth;
 static const int DAG_PRUNE_DEPTH = 100000;      // prune DAG data older than this (~28h at 1s blocks)
 
 // Max blocks in past(B) minus past(primary parent). Must satisfy 1 +
@@ -383,6 +385,43 @@ struct CBlockDAGData
     )
 };
 
+// Colouring result of one anchor, computed once on arrival and never recomputed.
+// Persisted under "dagar" in the same batch as the anchor's DAG links.
+static const unsigned char DAG_ANCHOR_RECORD_LEGACY = 1;
+static const unsigned char DAG_ANCHOR_RECORD_WORK = 2;
+// Retained below the state floor so any state at or above it loads from records.
+static const int DAG_ANCHOR_RECORD_MARGIN = DAGKNIGHT_MAX_ANTICONE_WINDOW + 2 * DAG_MERGE_DEPTH;
+
+struct CDAGAnchorRecord
+{
+    unsigned char nVersion;
+    uint256 hashSelectedParent;
+    uint256 nScore;
+    unsigned char nK;
+    unsigned char nSampleK;
+    std::vector<std::pair<uint256, bool> > vMergeSet; // acceptance order, anchor excluded
+
+    CDAGAnchorRecord() : nVersion(0), nScore(0), nK(0), nSampleK(0) {}
+
+    bool operator==(const CDAGAnchorRecord& o) const
+    {
+        return nVersion == o.nVersion && hashSelectedParent == o.hashSelectedParent &&
+               nScore == o.nScore && nK == o.nK && nSampleK == o.nSampleK &&
+               vMergeSet == o.vMergeSet;
+    }
+    bool operator!=(const CDAGAnchorRecord& o) const { return !(*this == o); }
+
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(this->nVersion);
+        READWRITE(hashSelectedParent);
+        READWRITE(nScore);
+        READWRITE(nK);
+        READWRITE(nSampleK);
+        READWRITE(vMergeSet);
+    )
+};
+
 
 // ---------------------------------------------------------------------------
 // DAG Manager — holds all DAG state, drives GHOSTDAG/DAGKNIGHT coloring + ordering
@@ -393,7 +432,7 @@ class CDAGManager
 public:
     mutable CCriticalSection cs_dag;
 
-    CDAGManager() : nPrunedBelowHeight(-1), nOrderCleanHeight(-1) {}
+    CDAGManager() : nPrunedBelowHeight(-1), nOrderCleanHeight(-1), fAllowFrontierSeed(false) {}
 
     /** Initialize DAG data for a newly accepted block.
      *  Must be called under cs_main. Sets parents, registers children, updates tips. */
@@ -437,6 +476,8 @@ public:
                                 int nAnchorHeight, std::string& strError) const;
 
     /** Blocks hashBlock merges, in acceptance order, with blue flags. */
+    bool GetCachedDAGMergeSet(const uint256& hashBlock,
+                              std::vector<std::pair<uint256, bool> >& vMergeSet) const;
     bool GetDAGMergeSet(const uint256& hashBlock,
                         std::vector<std::pair<uint256, bool> >& vMergeSet,
                         std::string& strError) const;
@@ -465,10 +506,10 @@ public:
     bool LoadEpochStates(CTxDB& txdb);
 
     /** Rebuild DAG ordering (GHOSTDAG/DAGKNIGHT) from loaded data. */
-    void RebuildDAGOrder();
+    bool RebuildDAGOrder();
 
     /** Rebuild DAG ordering incrementally (only blocks above nCleanHeight). */
-    void RebuildDAGOrderIncremental(int nCleanHeight);
+    bool RebuildDAGOrderIncremental(int nCleanHeight);
 
     /** Prune DAG data below nHeight - DAG_PRUNE_DEPTH, preserving epoch boundaries. */
     bool PruneDAGData(CTxDB& txdb, int nHeight);
@@ -633,6 +674,28 @@ public:
      *  (uncommitted or transient failure); a retained index keeps its vertex. */
     void RemoveBlockDAGData(const uint256& hashBlock);
 
+    /** Anchor records. Load reads every persisted record; Migrate builds the missing
+     *  ones once from the current colouring and persists them in one batch. */
+    bool LoadAnchorRecords(CTxDB& txdb);
+    bool MigrateAnchorRecords(CTxDB& txdb);
+    bool GetAnchorRecord(const uint256& hash, CDAGAnchorRecord& recOut) const;
+    size_t GetAnchorRecordCount() const;
+    /** Pre-fork vertices above nHeight lose their records so a late parent recolours them
+     *  as before; post-fork records are immutable. Returns the affected vertices. */
+    std::vector<uint256> DropPreForkRecordsAbove(int nHeight);
+
+    /** Test hooks: drop the anchor/past caches; compare the cached state of an anchor
+     *  with the one rebuilt from records; remove a record from memory; seed records
+     *  from the current colouring; let/stop the frontier seed. */
+    void TestClearAnchorCaches() const;
+    bool TestLoadedStateMatchesCached(const uint256& hash, std::string& strWhy) const;
+    void TestEraseAnchorRecord(const uint256& hash);
+    void TestSetRecordSelectedParent(const uint256& hash, const uint256& hashParent);
+    void TestSetAllowFrontierSeed(bool fAllow) { fAllowFrontierSeed = fAllow; }
+    bool TestEnsureAnchorState(const uint256& hash) const;
+    bool TestGetAnchorScore(const uint256& hash, uint256& nScore) const;
+    uint256 TestSelectedParent(const std::vector<uint256>& vParents) const;
+
     /** Test hooks: bounded ancestor queries with the reachability fast path on or off,
      *  and the raw index answer. */
     bool TestIsDAGAncestor(const uint256& hashAncestor, const uint256& hashDescendant,
@@ -673,6 +736,11 @@ private:
     // bytes from persisted parent links and block indexes.
     mutable std::map<uint256, CDAGKnightAnchorState> mapDAGKnightAnchorCache;
 
+    // Immutable per-anchor colouring results; the cache above is rebuilt from these.
+    mutable std::map<uint256, CDAGAnchorRecord> mapAnchorRecords;
+    // Frontier seeding is only for the one-time record build and anchors below the floor.
+    bool fAllowFrontierSeed;
+
     // Bounded past sets behind IsDAGAncestorWithinMergeDepth. Same derivation domain as
     // the anchor states -- a block's past -- so the two are invalidated together.
     mutable std::map<uint256, std::set<uint256> > mapDAGKnightPastCache;
@@ -702,6 +770,7 @@ private:
     /** DAGKNIGHT: Infer local k from DAG neighborhood. */
     int InferLocalK(const uint256& hashBlock) const;
 
+    uint256 GetDAGWorkSelectedParent(const std::vector<uint256>& vParents) const;
     uint256 GetDAGKnightSelectedParent(
         const std::vector<uint256>& vParents) const;
     bool IsDAGAncestor(const uint256& hashAncestor,
@@ -732,6 +801,11 @@ private:
     void CacheDAGKnightAnchorState(
         const uint256& hashAnchor,
         const CDAGKnightAnchorState& state) const;
+    bool LoadAnchorState(const uint256& hashAnchor, CDAGKnightAnchorState& stateOut,
+                         std::string& strError) const;
+    void RecordFromState(const uint256& hashAnchor, const CDAGKnightAnchorState& state,
+                         int nHeight, CDAGAnchorRecord& recOut) const;
+    int GetAnchorStateFloor() const;
 
     /** Internal: get anticone of block X relative to a blue set */
     int AnticoneSize(const uint256& hashBlock, const std::set<uint256>& blueSet) const;

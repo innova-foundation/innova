@@ -316,6 +316,8 @@ BOOST_AUTO_TEST_CASE(an_incomplete_sibling_set_is_a_transient_refusal)
 
     CBlockDAGData parentData;
     BOOST_REQUIRE(g_dagManager.GetDAGData(pParent->GetBlockHash(), parentData));
+    CDAGAnchorRecord parentRecord;
+    BOOST_REQUIRE(g_dagManager.GetAnchorRecord(pParent->GetBlockHash(), parentRecord));
     g_dagManager.RemoveBlockDAGData(pParent->GetBlockHash());
     fIncomplete = false;
     GetDAGSkippedTxsForBlock(block, pTip, &fIncomplete);
@@ -334,6 +336,11 @@ BOOST_AUTO_TEST_CASE(an_incomplete_sibling_set_is_a_transient_refusal)
                         "refused for another reason: " << GetLastErrorString());
 
     BOOST_REQUIRE(g_dagManager.InitBlockDAGData(pParent, parentData.vDAGParents));
+    // Removal drops the anchor record; re-adding recolours it as AddToBlockIndex does.
+    BOOST_REQUIRE(g_dagManager.ColorBlockDAGKnight(pParent));
+    CDAGAnchorRecord restored;
+    BOOST_REQUIRE(g_dagManager.GetAnchorRecord(pParent->GetBlockHash(), restored));
+    BOOST_CHECK(restored == parentRecord);
     fIncomplete = true;
     GetDAGSkippedTxsForBlock(block, pTip, &fIncomplete);
     BOOST_CHECK(!fIncomplete);

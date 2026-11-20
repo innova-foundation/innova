@@ -470,14 +470,16 @@ BOOST_AUTO_TEST_CASE(reorg_ordering_is_invalidation_independent)
     CheckShapeIsIndistinguishable(ReorgShape());
 }
 
-// Pins a known property: arrival-order colouring does not revisit a block whose merge
-// parent arrived late, so a rebuild scores it differently. Fails if that changes.
-BOOST_AUTO_TEST_CASE(late_arrival_leaves_colouring_behind_a_full_recompute)
+// A rebuild keeps every anchor record, so it never recolours what arrival coloured,
+// late merge parents included.
+BOOST_AUTO_TEST_CASE(rebuild_keeps_arrival_colouring)
 {
     const RunResult late = Run(LateMergeParentShape(), false);
-    BOOST_CHECK(late.strCached != late.strRebuilt);
+    BOOST_CHECK(late.strCached == late.strRebuilt);
 
     const RunResult reorg = Run(ReorgShape(), false);
+    // The tip lands while its parent is detached and is never coloured; a rebuild colours it.
+    BOOST_CHECK_EQUAL(reorg.strAccepts, "11110R");
     BOOST_CHECK(reorg.strCached != reorg.strRebuilt);
 
     // In-order arrival with no removals agrees.

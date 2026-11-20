@@ -694,6 +694,9 @@ public:
     bool ReadDAGLinks(const uint256& hash, CBlockDAGData& data);
     bool EraseDAGLinks(const uint256& hash);
     bool IterateDAGLinks(std::map<uint256, CBlockDAGData>& mapOut);
+    bool WriteDAGAnchorRecord(const uint256& hash, const CDAGAnchorRecord& rec);
+    bool EraseDAGAnchorRecord(const uint256& hash);
+    bool IterateDAGAnchorRecords(std::map<uint256, CDAGAnchorRecord>& mapOut);
 
     // Epoch state persistence
     bool WriteEpochState(int nEpoch, const CEpochState& state);
@@ -720,6 +723,8 @@ public:
     bool ReadTxAccept(const uint256& hashTx, uint256& hashBlock);
     bool EraseTxAccept(const uint256& hashTx);
     bool ReadDAGPruneBoundary(int& nHeight);
+    bool WriteDAGAnchorRecordsBuilt(int nVersion);
+    bool ReadDAGAnchorRecordsBuilt(int& nVersion);
 
     // Why a block index carries BLOCK_FAILED_VALID; written beside the flag, erased with it.
     bool WriteBlockFailReason(const uint256& hash, const CBlockFailReason& reason);
