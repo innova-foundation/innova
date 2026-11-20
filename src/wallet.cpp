@@ -13,6 +13,7 @@
 #include "bip39.h"
 #include "hdroot.h"
 #include "wallet.h"
+#include "cn_payee.h"
 #include "nyxidentity.h"
 #include "nullsend_v2008.h"
 #include "nullsend_driver.h"
@@ -7016,6 +7017,8 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
 
     if (nLoadWalletRet != DB_LOAD_OK)
         return nLoadWalletRet;
+    std::string collateralError;
+    if (!RefreshPrivacyVNextCollateralLocks(collateralError)) return DB_LOAD_FAIL;
     fFirstRunRet = !vchDefaultKey.IsValid();
 
     if (!StartWalletDBFlushThread(strWalletFile))
@@ -11765,7 +11768,8 @@ bool CWallet::AddPrivacyVNextCollateralRegistration(
         return false;
     }
     LOCK(cs_shielded);
-    if (mapPrivacyVNextCollateral.count(record.keyImage))
+    if (mapPrivacyVNextCollateral.count(record.keyImage) ||
+        setPrivacyVNextInFlight.count(record.keyImage))
     {
         strErrorOut = "this note already holds a collateral registration";
         return false;
@@ -11812,9 +11816,7 @@ bool CWallet::SetPrivacyVNextCollateralAttestationTx(
     return true;
 }
 
-// The deliberate deregistration path. Releasing only re-admits the note to ordinary
-// spending; the chain's watch record survives every release, so the key image stays
-// retired for registration whether it is ever spent or not.
+// Cancel an unpublished record. Live attestations exit only by spending the note.
 bool CWallet::ReleasePrivacyVNextCollateralRegistration(const uint256& keyImage,
                                                         std::string& strErrorOut)
 {
@@ -11823,6 +11825,17 @@ bool CWallet::ReleasePrivacyVNextCollateralRegistration(const uint256& keyImage,
     {
         strErrorOut = "no collateral registration is held for this note";
         return false;
+    }
+    {
+        CTxDB txdb("r");
+        CPrivacyVNextCollateralAttestation attested;
+        bool pending;
+        { LOCK(mempool.cs); pending = mempool.mapPrivacyVNextAttestation.count(keyImage) != 0; }
+        if (pending || txdb.ReadPrivacyVNextCollateralStatus(keyImage, attested) != TXDB_READ_NOT_FOUND)
+        {
+            strErrorOut = "use collateralnode retireshielded for an atomic exit";
+            return false;
+        }
     }
     if (fFileBacked)
     {
@@ -11864,17 +11877,98 @@ void CWallet::ListPrivacyVNextCollateralRegistrations(
 bool CWallet::IsPrivacyVNextCollateralLocked(const uint256& keyImage) const
 {
     LOCK(cs_shielded);
-    return mapPrivacyVNextCollateral.count(keyImage) != 0;
+    const auto record = mapPrivacyVNextCollateral.find(keyImage);
+    CTxDB txdb("r");
+    CPrivacyVNextCollateralAttestation attested;
+    const TxDBReadStatus watch = txdb.ReadPrivacyVNextCollateralStatus(keyImage, attested);
+    if (watch == TXDB_READ_ERROR) return true;
+    if (watch != TXDB_READ_FOUND) return record != mapPrivacyVNextCollateral.end();
+    CPrivacyVNextNullifierSpent spent;
+    return txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent) != TXDB_READ_FOUND;
 }
 
-bool CWallet::IsPrivacyVNextNoteCollateralLocked(
-    const CPrivacyVNextWalletNote& note) const
+bool CWallet::IsPrivacyVNextNoteCollateralLocked(const CPrivacyVNextWalletNote& note) const
 {
     uint256 keyImage;
-    if (!PrivacyVNextNoteKeyImage(note, keyImage))
+    return PrivacyVNextNoteKeyImage(note, keyImage) && IsPrivacyVNextCollateralLocked(keyImage);
+}
+
+bool CWallet::IsFreshCNPayeeKey(const CKeyID& key) const
+{
+    LOCK2(cs_wallet, cs_shielded);
+    if (setCNPayeeKeys.count(key) || mapAddressBook.count(key)) return false;
+    const CScript script = GetScriptForDestination(key);
+    for (const auto& entry : mapWallet)
+        for (const auto& out : entry.second.vout)
+            if (out.scriptPubKey == script) return false;
+    for (const auto& entry : mapPrivacyVNextCollateral)
+        if (entry.second.nKind == IV5_COLLATERAL_SHIELDED_CN && entry.second.payoutKeyId == key)
+            return false;
+    return true;
+}
+
+bool CWallet::ReserveCNPayeeKey(CPubKey& keyOut, std::string& strErrorOut)
+{
+    LOCK(cs_wallet);
+    if (!GetKeyFromPool(keyOut, false))
+    {
+        strErrorOut = "the key pool is empty; run keypoolrefill";
         return false;
+    }
+    const CKeyID key = keyOut.GetID();
+    if (!IsFreshCNPayeeKey(key))
+    {
+        strErrorOut = "CN payout key has history; a fresh key is required";
+        return false;
+    }
+    if (fFileBacked && !CWalletDB(strWalletFile).WriteCNPayeeKey(key))
+    {
+        strErrorOut = "could not persist the CN payout key";
+        return false;
+    }
+    setCNPayeeKeys.insert(key);
+    if (!SetAddressBookName(key, "shielded CN payout") && fFileBacked)
+    {
+        strErrorOut = "could not label the CN payout key";
+        return false;
+    }
+    return true;
+}
+
+bool CWallet::RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut)
+{
     LOCK(cs_shielded);
-    return mapPrivacyVNextCollateral.count(keyImage) != 0;
+    CTxDB txdb("r");
+    std::set<uint256> locked;
+    for (const auto& note : vPrivacyVNextNotes)
+    {
+        uint256 key;
+        if (note.fSpent || !PrivacyVNextNoteKeyImage(note, key)) continue;
+        CPrivacyVNextCollateralAttestation attested;
+        CPrivacyVNextNullifierSpent spent;
+        const TxDBReadStatus watch = txdb.ReadPrivacyVNextCollateralStatus(key, attested);
+        const TxDBReadStatus status = txdb.ReadPrivacyVNextNullifierStatus(key, spent);
+        if (watch == TXDB_READ_ERROR || status == TXDB_READ_ERROR)
+        {
+            strErrorOut = "IV5 collateral indexes unreadable";
+            return false;
+        }
+        if (watch == TXDB_READ_FOUND && status == TXDB_READ_NOT_FOUND) locked.insert(key);
+    }
+    setPrivacyVNextChainCollateral.swap(locked);
+    return true;
+}
+
+// A secret-derived delay survives seed restoration without publishing a schedule.
+int CWallet::PrivacyVNextCNAttestationHeight(const CPrivacyVNextWalletNote& note) const
+{
+    LOCK(cs_wallet);
+    if (vchPrivacyVNextSeed.size() != 32) return std::numeric_limits<int>::max();
+    CHashWriter delay(SER_GETHASH, 0);
+    delay << std::string("ICNS-delay") << vchPrivacyVNextSeed << note.txhash << note.nOutputIndex;
+    const int64_t earliest = (int64_t)note.nHeight + MIN_SHIELDED_SPEND_DEPTH + 100 +
+                             (int)(delay.GetHash().Get64() % 901);
+    return earliest > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : (int)earliest;
 }
 
 static bool LoadPrivacyVNextSpendAnchor(std::vector<unsigned char>& vchStateOut,
@@ -12221,7 +12315,7 @@ bool CWallet::SelectPrivacyVNextNotes(
         std::memcpy(keyImage.begin(), &vPrivacyVNextNotes[i].vchKeyImage[0], 32);
         // Largest-first would otherwise make a collateral note the first pick of every
         // ordinary spend, and that spend deregisters the collateralnode irreversibly.
-        if (mapPrivacyVNextCollateral.count(keyImage))
+        if (IsPrivacyVNextCollateralLocked(keyImage))
         {
             nCollateralLocked++;
             continue;
@@ -12259,8 +12353,7 @@ bool CWallet::SelectPrivacyVNextNotes(
                (unsigned)nPendingSpend);
     if (nCollateralLocked != 0)
         printf("SelectPrivacyVNextNotes: %u note(s) held against a collateral "
-               "registration were skipped; release with "
-               "'collateralnode releaseprivate'\n",
+               "registration were skipped\n",
                (unsigned)nCollateralLocked);
     std::sort(vCandidates.begin(), vCandidates.end(),
               [](const CPrivacyVNextWalletNote* a,
@@ -12346,10 +12439,8 @@ bool CWallet::SelectPrivacyVNextVoteNote(
         if (setSkipKeyImages.count(keyImage) || setPrivacyVNextInFlight.count(keyImage) ||
             IsPrivacyVNextNoteHeld(note))
             continue;
-        // A collateral note is weight this wallet holds but must not move; a vote does
-        // not move it, and the attestation's key image is already public, so voting with
-        // it would tie the collateralnode to a vote. Leave it out.
-        if (mapPrivacyVNextCollateral.count(keyImage))
+        // A vote spends and reissues its note. Voting and CN collateral are exclusive.
+        if (IsPrivacyVNextCollateralLocked(keyImage))
             continue;
         // The chain's spent-key index, not the local flag, decides what is still ours.
         CPrivacyVNextNullifierSpent spent;
@@ -12594,7 +12685,8 @@ static bool PreparePrivacyVNextSpend(
     PrivacyVNextDerivedKeys& changeKeysOut,
     uint8_t& nNetworkOut,
     std::string& strErrorOut,
-    CPrivacyVNextSpendClaim* pClaim)
+    CPrivacyVNextSpendClaim* pClaim,
+    const uint256* pCollateralExit = NULL)
 {
     vNotesOut.clear();
     nSelectedOut = 0;
@@ -12643,41 +12735,83 @@ static bool PreparePrivacyVNextSpend(
                                      strErrorOut))
         return false;
 
-    if (!pwallet->SelectPrivacyVNextNotes(nAmount + nFee, nSpendHeight, vNotesOut,
-                                          nSelectedOut, nAnchorTreeSize, pClaim))
+    if (pCollateralExit)
     {
-        int64_t nIgnored = 0;
-        std::vector<CPrivacyVNextWalletNote> vAll;
-        if (pwallet->SelectPrivacyVNextNotes(nAmount + nFee, nSpendHeight, vAll,
-                                             nIgnored))
-            strErrorOut = strprintf(
-                "%s is spendable only once the finalized IV5 tree reaches the "
-                "notes holding it; the anchor tree holds %" PRIu64 " leaves",
-                FormatMoney(nAmount + nFee).c_str(), nAnchorTreeSize);
-        else
+        LOCK(pwallet->cs_shielded);
+        CTxDB txdb("r");
+        CPrivacyVNextNullifierSpent spent;
+        CPrivacyVNextCollateralAttestation attested;
+        CPrivacyVNextCollateralRegistration record;
+        const bool local = pwallet->GetPrivacyVNextCollateralRegistration(*pCollateralExit, record);
+        const TxDBReadStatus watch = txdb.ReadPrivacyVNextCollateralStatus(*pCollateralExit, attested);
+        if (watch == TXDB_READ_ERROR ||
+            (!local && watch != TXDB_READ_FOUND) ||
+            txdb.ReadPrivacyVNextNullifierStatus(*pCollateralExit, spent) != TXDB_READ_NOT_FOUND)
         {
-            // Distinguish "not yet indexed" from "insufficient": change notes wait for the
-            // next epoch build.
-            const int64_t nSpendable = pwallet->GetPrivacyVNextBalance();
-            const int64_t nPending = pwallet->GetPrivacyVNextUnconfirmedBalance();
-            const int64_t nHeld = pwallet->GetPrivacyVNextCollateralBalance();
-            strErrorOut = strprintf(
-                "insufficient spendable shielded balance: need %s including the %s "
-                "fee, and %s of %s is spendable now",
-                FormatMoney(nAmount + nFee).c_str(), FormatMoney(nFee).c_str(),
-                FormatMoney(nSpendable).c_str(),
-                FormatMoney(nSpendable + nPending + nHeld).c_str());
-            if (nPending > 0)
-                strErrorOut += strprintf(
-                    "; %s is waiting for %d confirmations or for the epoch build "
-                    "that gives it a tree position",
-                    FormatMoney(nPending).c_str(), MIN_SHIELDED_SPEND_DEPTH);
-            if (nHeld > 0)
-                strErrorOut += strprintf(
-                    "; %s is held against a collateral registration",
-                    FormatMoney(nHeld).c_str());
+            strErrorOut = "no unspent shielded CN registration names this key image";
+            return false;
         }
-        return false;
+        for (const auto& note : pwallet->vPrivacyVNextNotes)
+        {
+            uint256 key;
+            if (!PrivacyVNextNoteKeyImage(note, key) || key != *pCollateralExit) continue;
+            if (!PrivacyVNextNoteIsSpendable(note, nSpendHeight) ||
+                note.nLeafIndex >= nAnchorTreeSize || note.nAmount != (uint64_t)(nAmount + nFee))
+                break;
+            {
+                LOCK(mempool.cs);
+                if (mempool.mapPrivacyVNextNullifier.count(key) ||
+                    mempool.mapPrivacyVNextAttestation.count(key)) break;
+            }
+            if (!pClaim || !pClaim->Claim(std::vector<uint256>(1, key))) break;
+            vNotesOut.push_back(note);
+            nSelectedOut = note.nAmount;
+            break;
+        }
+        if (vNotesOut.size() != 1)
+        {
+            strErrorOut = "the named CN note is unavailable under the finalized anchor";
+            return false;
+        }
+    }
+    else
+    {
+        if (!pwallet->SelectPrivacyVNextNotes(nAmount + nFee, nSpendHeight, vNotesOut,
+                                              nSelectedOut, nAnchorTreeSize, pClaim))
+        {
+            int64_t nIgnored = 0;
+            std::vector<CPrivacyVNextWalletNote> vAll;
+            if (pwallet->SelectPrivacyVNextNotes(nAmount + nFee, nSpendHeight, vAll,
+                                                 nIgnored))
+                strErrorOut = strprintf(
+                    "%s is spendable only once the finalized IV5 tree reaches the "
+                    "notes holding it; the anchor tree holds %" PRIu64 " leaves",
+                    FormatMoney(nAmount + nFee).c_str(), nAnchorTreeSize);
+            else
+            {
+                // Distinguish "not yet indexed" from "insufficient": change notes wait for the
+                // next epoch build.
+                const int64_t nSpendable = pwallet->GetPrivacyVNextBalance();
+                const int64_t nPending = pwallet->GetPrivacyVNextUnconfirmedBalance();
+                const int64_t nHeld = pwallet->GetPrivacyVNextCollateralBalance();
+                strErrorOut = strprintf(
+                    "insufficient spendable shielded balance: need %s including the %s "
+                    "fee, and %s of %s is spendable now",
+                    FormatMoney(nAmount + nFee).c_str(), FormatMoney(nFee).c_str(),
+                    FormatMoney(nSpendable).c_str(),
+                    FormatMoney(nSpendable + nPending + nHeld).c_str());
+                if (nPending > 0)
+                    strErrorOut += strprintf(
+                        "; %s is waiting for %d confirmations or for the epoch build "
+                        "that gives it a tree position",
+                        FormatMoney(nPending).c_str(), MIN_SHIELDED_SPEND_DEPTH);
+                if (nHeld > 0)
+                    strErrorOut += strprintf(
+                        "; %s is held against a collateral registration",
+                        FormatMoney(nHeld).c_str());
+            }
+            return false;
+        }
     }
 
     PrivacyVNextDigest seedDigest;
@@ -12777,7 +12911,7 @@ size_t CWallet::CountPrivacyVNextMixNotes(CTxDB& txdb, uint64_t nRequired,
         if (!PrivacyVNextNoteKeyImage(note, keyImage))
             continue;
         if (setPrivacyVNextInFlight.count(keyImage) || !PrivacyVNextMixMayTake(*this, note) ||
-            mapPrivacyVNextCollateral.count(keyImage))
+            IsPrivacyVNextCollateralLocked(keyImage))
             continue;
         CPrivacyVNextNullifierSpent spent;
         if (txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent) == TXDB_READ_FOUND)
@@ -12824,7 +12958,7 @@ void CWallet::ListPrivacyVNextMixNoteFacts(CTxDB& txdb, const std::vector<uint64
             facts.strUnusable = "the note is held by hand and was not prepared for mixing";
         else if (setPrivacyVNextInFlight.count(keyImage))
             facts.strUnusable = "a transaction being built is spending this note";
-        else if (mapPrivacyVNextCollateral.count(keyImage))
+        else if (IsPrivacyVNextCollateralLocked(keyImage))
             facts.strUnusable = "the note is registered collateral";
         else
         {
@@ -12911,7 +13045,7 @@ bool CWallet::SelectPrivacyVNextMixNote(CTxDB& txdb, uint64_t nRequired, int nSp
         if (!PrivacyVNextNoteKeyImage(note, keyImage))
             continue;
         if (setPrivacyVNextInFlight.count(keyImage) || !PrivacyVNextMixMayTake(*this, note) ||
-            mapPrivacyVNextCollateral.count(keyImage))
+            IsPrivacyVNextCollateralLocked(keyImage))
             continue;
         CPrivacyVNextNullifierSpent spent;
         if (txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent) == TXDB_READ_FOUND)
@@ -13181,6 +13315,55 @@ bool CWallet::CreatePrivacyVNextTransfer(
     return true;
 }
 
+bool CWallet::CreatePrivacyVNextCollateralExit(const uint256& keyImage, bool fCommit,
+                                               CWalletTx& wtxNew, int64_t& nFeeOut,
+                                               std::string& strErrorOut)
+{
+    LOCK2(cs_main, cs_wallet);
+    wtxNew.SetNull();
+    nFeeOut = 0;
+    strErrorOut.clear();
+    const int64_t amount = INNOVA_PRIVACY_VNEXT_COLLATERAL_ATTESTATION_AMOUNT - MIN_TX_FEE_SHIELDED;
+    CTransaction tx;
+    tx.nVersion = SHIELDED_TX_VERSION_DSP;
+    PrivacyVNextDigest binding, genesis;
+    PrivacyVNextBindingOf(tx, binding);
+    PrivacyVNextDerivedKeys keys;
+    uint8_t network = 0;
+    std::vector<CPrivacyVNextWalletNote> notes;
+    int64_t selected = 0;
+    CPrivacyVNextSpendClaim claim(this);
+    if (!PreparePrivacyVNextSpend(this, amount, binding, nFeeOut, notes, selected,
+                                  genesis, keys, network, strErrorOut, &claim, &keyImage))
+        return false;
+    std::vector<PrivacyVNextNewOutput> outputs(2);
+    for (auto& out : outputs)
+    {
+        out.recipient.nNetwork = network;
+        out.recipient.nAddressType = 0;
+        out.recipient.spendPublic = keys.spendPublic;
+        out.recipient.viewPublic = keys.viewPublic;
+    }
+    SplitPrivacyVNextValue(amount, outputs[0].nAmount, outputs[1].nAmount);
+    if (!BuildPrivacyVNextSpend(notes, outputs, genesis, keys.outgoingViewSecret, binding,
+                                network, iv5::WALLET_DEFAULT_DISCLOSURE_MASK, nFeeOut, 0,
+                                tx.privacyVNext.vchPayload, strErrorOut)) return false;
+    tx.nTime = GetAdjustedTime();
+    if (!PrivacyVNextBindingHolds(tx, binding, strErrorOut)) return false;
+    *static_cast<CTransaction*>(&wtxNew) = tx;
+    wtxNew.BindWallet(this);
+    wtxNew.fTimeReceivedIsTxTime = true;
+    if (!fCommit) return true;
+    CReserveKey reserve(this);
+    if (!CommitTransaction(wtxNew, reserve))
+    {
+        strErrorOut = "the CN exit could not be committed; collateral remains locked";
+        return false;
+    }
+    // Keep the record through confirmation and reorgs. The committed spend is the exit.
+    return true;
+}
+
 bool CWallet::CreatePrivacyVNextStamp(
     const CScript& scriptStamp,
     uint8_t nDisclosureMask,
@@ -13367,7 +13550,7 @@ bool CWallet::ListPrivacyVNextCollateralCandidates(
 
             uint256 keyImage;
             std::memcpy(keyImage.begin(), &note.vchKeyImage[0], 32);
-            if (mapPrivacyVNextCollateral.count(keyImage))
+            if (IsPrivacyVNextCollateralLocked(keyImage))
                 continue;
 
             // One attestation per key image, ever: the chain's watch record survives
@@ -13437,6 +13620,21 @@ bool CWallet::CreatePrivacyVNextCollateralAttestation(
         strErrorOut = "a collateral attestation names a complete note of exactly "
                       "25000 INN";
         return false;
+    }
+    CKeyID payout;
+    if (DecodeCNShieldedRegistrationContext(hashContext, payout))
+    {
+        LOCK(cs_main);
+        if (!IsCNPayeeActiveAtHeight(nBestHeight + 1))
+        {
+            strErrorOut = "shielded CN registration has not activated";
+            return false;
+        }
+        if (nBestHeight + 1 < PrivacyVNextCNAttestationHeight(note))
+        {
+            strErrorOut = "the shielded CN migration delay has not elapsed";
+            return false;
+        }
     }
     // A registration takes the note it names, held or not, but never one another build
     // is already proving over.

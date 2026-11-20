@@ -1510,13 +1510,22 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             if (!fDuplicate)
                 pwallet->vPrivacyVNextNotes.push_back(note);
         }
-        else if (strType == "iv5coll")
+        else if (strType == "cnpayeekey")
+        {
+            CKeyID key;
+            ssKey >> key;
+            pwallet->setCNPayeeKeys.insert(key);
+        }
+        else if (strType == "iv5coll" || strType == "iv5coll2")
         {
             uint256 keyImage;
             ssKey >> keyImage;
             CPrivacyVNextCollateralRegistration record;
-            ssValue >> record;
-            if (record.keyImage != keyImage || !record.IsValid())
+            if (strType == "iv5coll")
+                ssValue >> static_cast<CPrivacyVNextLegacyCollateralRegistration&>(record);
+            else
+                ssValue >> record;
+            if (!ssValue.empty() || !ssKey.empty() || record.keyImage != keyImage || !record.IsValid())
             {
                 strErr = "Error reading wallet database: malformed IV5 collateral record";
                 return false;
@@ -1845,6 +1854,24 @@ DBErrors CWalletDB::LoadWallet(CWallet* pwallet)
     // upgrading, we don't want to make it worse.
     if (result != DB_LOAD_OK)
         return result;
+
+    // Migrate only after the cursor is closed and every record is sound.
+    std::vector<uint256> legacyCollateral;
+    for (const auto& entry : pwallet->mapPrivacyVNextCollateral)
+        if (Exists(std::make_pair(std::string("iv5coll"), entry.first)))
+            legacyCollateral.push_back(entry.first);
+    if (!legacyCollateral.empty())
+    {
+        if (!TxnBegin()) return DB_LOAD_FAIL;
+        for (const auto& key : legacyCollateral)
+            if (!WritePrivacyVNextCollateral(pwallet->mapPrivacyVNextCollateral.at(key)) ||
+                !Erase(std::make_pair(std::string("iv5coll"), key)))
+            {
+                TxnAbort();
+                return DB_LOAD_FAIL;
+            }
+        if (!TxnCommit()) return DB_LOAD_FAIL;
+    }
 
     printf("nFileVersion = %d\n", wss.nFileVersion);
 

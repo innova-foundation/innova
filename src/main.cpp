@@ -2327,6 +2327,7 @@ bool ConnectPrivacyVNextAttestations(CTxDB& txdb,
                                      int nHeight,
                                      bool fJustCheck,
                                      std::set<uint256>& setBlockAttestations,
+                                     const std::set<uint256>& setBlockNullifiers,
                                      bool& fLocalFailure,
                                      std::string& strError)
 {
@@ -2361,7 +2362,7 @@ bool ConnectPrivacyVNextAttestations(CTxDB& txdb,
                 keyImage.ToString().substr(0,10).c_str());
             return false;
         }
-        if (spentStatus == TXDB_READ_FOUND)
+        if (spentStatus == TXDB_READ_FOUND || setBlockNullifiers.count(keyImage))
         {
             strError = strprintf(
                 "IV5 attestation %s names a note already spent by %s",
@@ -7112,6 +7113,47 @@ bool CommitDAGActiveSetBuildMarker(CTxDB& txdb,
 }
 } // namespace
 
+bool ValidateCNPayeeReplayRecords(CTxDB& txdb, const CBlockIndex* parent, std::string& error)
+{
+    error.clear();
+    for (const CBlockIndex* p = parent;
+         p && (p->nHeight >= FORK_HEIGHT_DAG || IsMergesetActiveAtHeight(p->nHeight));
+         p = p->pprev)
+    {
+        if (fRequestShutdown) { error = "shutdown requested during CN replay record validation"; return false; }
+        if (p->nHeight >= FORK_HEIGHT_DAG)
+        {
+            uint32_t count = 0;
+            std::string detail;
+            if (txdb.ReadDAGSkippedTxMetadataStatus(p->GetBlockHash(), p->hashMerkleRoot,
+                                                   count, detail) != TXDB_READ_FOUND)
+            {
+                error = strprintf("CN replay skip record missing or corrupt at height %d%s%s",
+                                  p->nHeight, detail.empty() ? "" : ": ", detail.c_str());
+                return false;
+            }
+        }
+        if (IsMergesetActiveAtHeight(p->nHeight))
+        {
+            CMergesetAcceptRecord record;
+            std::vector<CTransaction> merged;
+            if (!txdb.ReadMergesetAccept(p->GetBlockHash(), record) ||
+                record.nSchema != CMergesetAcceptRecord().nSchema ||
+                !ReadMergesetAcceptedTxs(record, merged))
+            {
+                error = strprintf("CN replay mergeset record missing or corrupt at height %d", p->nHeight);
+                return false;
+            }
+        }
+        if (p->nHeight > 0 && (!p->pprev || p->pprev->nHeight != p->nHeight - 1))
+        {
+            error = strprintf("CN replay ancestry is incomplete at height %d", p->nHeight);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ValidateAndRecoverDAGActiveSetPersistence(CTxDB& txdb,
                                                std::string& strError)
 {
@@ -10467,9 +10509,84 @@ static void RememberCNPayeeCoin(const CCNPayeeState& state, const COutPoint& out
         ? CCNPayeeCoin() : it->second;
 }
 
-void ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
+uint256 CNShieldedRegistrationContext(const CKeyID& key)
+{
+    uint256 context;
+    unsigned char* bytes = context.begin();
+    std::memcpy(bytes, "ICNS", 4);
+    bytes[4] = 1;
+    bytes[5] = 0;
+    std::copy(key.begin(), key.end(), bytes + 6);
+    return context;
+}
+
+bool DecodeCNShieldedRegistrationContext(const uint256& context, CKeyID& key)
+{
+    const unsigned char* bytes = context.begin();
+    if (std::memcmp(bytes, "ICNS", 4) != 0 || bytes[4] != 1 || bytes[5] != 0)
+        return false;
+    for (size_t i = 26; i < 32; ++i)
+        if (bytes[i] != 0) return false;
+    uint160 id;
+    std::copy(bytes + 6, bytes + 26, id.begin());
+    key = CKeyID(id);
+    return true;
+}
+
+static void RememberCNShieldedPayee(const CCNPayeeState& state, const uint256& key,
+                                    CCNPayeeUndo* undo)
+{
+    if (!undo || undo->previousShielded.count(key)) return;
+    const auto it = state.shielded.find(key);
+    undo->previousShielded[key] = it == state.shielded.end() ? CCNShieldedPayee() : it->second;
+}
+
+void ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
+                                 int nHeight, CCNPayeeUndo* undo)
+{
+    if (!IsCNPayeeActiveAtHeight(nHeight)) return;
+    for (const auto& image : effects.keyImages)
+    {
+        const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+        if (!state.shielded.count(key)) continue;
+        RememberCNShieldedPayee(state, key, undo);
+        state.shielded.erase(key);
+    }
+    const uint256 context(std::vector<unsigned char>(effects.registrationContext.begin(),
+                                                     effects.registrationContext.end()));
+    CKeyID payout;
+    if (DecodeCNShieldedRegistrationContext(context, payout))
+        for (const auto& image : effects.attestationKeyImages)
+        {
+            const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+            RememberCNShieldedPayee(state, key, undo);
+            CCNShieldedPayee entry;
+            entry.height = nHeight;
+            entry.script = GetScriptForDestination(payout);
+            state.shielded[key] = entry;
+        }
+}
+
+bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
                      CCNPayeeUndo* undo)
 {
+    if (tx.IsPrivacyVNext() && !tx.IsCoinBase() &&
+        IsCNPayeeActiveAtHeight(nHeight))
+    {
+        uint8_t operation = 0, mask = 0;
+        // Even an empty map must reject an undecodable replay payload.
+        if (!iv5::ReadDeclaredEnvelope(tx.privacyVNext.vchPayload.data(),
+                                       tx.privacyVNext.vchPayload.size(), operation, mask))
+            return false;
+        if (!state.shielded.empty() || operation == iv5::NOTE_COLLATERAL_REGISTER)
+        {
+            PrivacyVNextStateEffects effects;
+            if (!ExtractPrivacyVNextConnectedPayloadEffects(
+                    tx.nVersion, tx.privacyVNext.vchPayload, effects).IsValid())
+                return false;
+            ApplyCNPayeeShieldedEffects(state, effects, nHeight, undo);
+        }
+    }
     for (const CTxIn& in : tx.vin)
     {
         if (!state.coins.count(in.prevout)) continue;
@@ -10491,7 +10608,7 @@ void ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
         coin.script = GetScriptForDestination(dest);
         state.coins[point] = coin;
     }
-    if (tx.IsShielded() || tx.nVersion == ANON_TXN_VERSION || tx.IsCoinBase() || tx.IsCoinStake()) return;
+    if (tx.IsShielded() || tx.nVersion == ANON_TXN_VERSION || tx.IsCoinBase() || tx.IsCoinStake()) return true;
     // Invalid records do not replace a valid registration.
     for (const CTxOut& out : tx.vout)
     {
@@ -10505,11 +10622,23 @@ void ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
         coin->second.pubkey = registration.pubkey;
         coin->second.sequence = registration.sequence;
     }
+    return true;
 }
 
-bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, CScript& payee)
+uint256 GetCNPayeeSeed(const CBlockIndex* parent)
+{
+    if (!parent) return uint256();
+    const CBlockIndex* ancestor = parent->GetAncestor(std::max(0, parent->nHeight - CN_PAYEE_SEED_LAG));
+    assert(ancestor);
+    return ancestor->GetBlockHash();
+}
+
+bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256& seed,
+                    CScript& payee,
+                    uint256* pShieldedKeyImage)
 {
     payee.clear();
+    if (pShieldedKeyImage) *pShieldedKeyImage = 0;
     uint256 best;
     bool found = false;
     for (const auto& coin : state.coins)
@@ -10518,13 +10647,30 @@ bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, CScript& payee
             coin.second.registrationHeight < 0 ||
             coin.second.registrationHeight > nParentHeight - CN_PAYEE_MIN_DEPTH) continue;
         CHashWriter score(SER_GETHASH, 0);
-        score << state.hashTip << coin.first;
+        score << seed << coin.first;
         const uint256 hash = score.GetHash();
         if (!found || hash < best)
         {
             found = true;
             best = hash;
             payee = coin.second.script;
+            if (pShieldedKeyImage) *pShieldedKeyImage = 0;
+        }
+    }
+    for (const auto& entry : state.shielded)
+    {
+        if (entry.second.height > nParentHeight - CN_PAYEE_MIN_DEPTH) continue;
+        CHashWriter score(SER_GETHASH, 0);
+        score << seed;
+        score.write("ICNS", 4);
+        score << entry.first;
+        const uint256 hash = score.GetHash();
+        if (!found || hash < best)
+        {
+            found = true;
+            best = hash;
+            payee = entry.second.script;
+            if (pShieldedKeyImage) *pShieldedKeyImage = entry.first;
         }
     }
     return found;
@@ -10536,8 +10682,10 @@ bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, CScript& payee
 // disconnected. Undo depends only on a block's ancestry, so it is written on a
 // separate handle and survives an abort of the caller's transaction.
 static bool ReplayCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
-                               bool fBackfill, const CCNPayeeState* base, int nMaxBlocks)
+                               bool fBackfill, const CCNPayeeState* base, int nMaxBlocks, bool& decodeFailure)
 {
+    decodeFailure = false;
+    const int64_t started = GetTimeMillis();
     state = CCNPayeeState();
     if (!parent) return true;
     std::vector<const CBlockIndex*> chain;
@@ -10573,10 +10721,19 @@ static bool ReplayCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeS
             if (!txdb.ReadMergesetAccept(p->GetBlockHash(), rec) ||
                 !ReadMergesetAcceptedTxs(rec, merged))
                 return error("ReplayCNPayeeState() : merged txs at %d unavailable", p->nHeight);
-            for (const CTransaction& tx : merged) ApplyCNPayeeTx(state, tx, p->nHeight, pundo);
+            for (const CTransaction& tx : merged)
+                if (!ApplyCNPayeeTx(state, tx, p->nHeight, pundo))
+                {
+                    decodeFailure = true;
+                    return error("ReplayCNPayeeState() : merged payload at %d undecodable", p->nHeight);
+                }
         }
         for (const CTransaction& tx : block.vtx)
-            if (!skipped.count(tx.GetHash())) ApplyCNPayeeTx(state, tx, p->nHeight, pundo);
+            if (!skipped.count(tx.GetHash()) && !ApplyCNPayeeTx(state, tx, p->nHeight, pundo))
+            {
+                decodeFailure = true;
+                return error("ReplayCNPayeeState() : payload at %d undecodable", p->nHeight);
+            }
         if (!fUndo) continue;
         if (!backfill)
         {
@@ -10593,6 +10750,10 @@ static bool ReplayCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeS
         }
     }
     if (backfill && !backfill->TxnCommit()) return error("ReplayCNPayeeState() : undo commit failed");
+    if (chain.size() >= 1000)
+        printf("CN payee replay: %u blocks, shielded start %d, %" PRId64 "ms\n",
+               (unsigned int)chain.size(), FORK_HEIGHT_CN_PAYEE,
+               GetTimeMillis() - started);
     state.hashTip = parent->GetBlockHash();
     return true;
 }
@@ -10620,21 +10781,23 @@ bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& sta
         state = cnPayeeBootstrap;
         return true;
     }
-    // Extend from the persisted state or the cache when either is an ancestor. A base
-    // that is not backfilled cannot seed a backfilling replay.
+    // Extend an ancestor state. Below activation there is no undo to backfill.
     const CCNPayeeState* base = NULL;
     CCNPayeeState persisted = state;
     if (status == TXDB_READ_FOUND) base = &persisted;
-    else if (!(cnPayeeBootstrap.hashTip == 0) && (fCNPayeeBootstrapBackfilled || !fBackfill))
+    else if (!(cnPayeeBootstrap.hashTip == 0) && (fCacheBackfilled || !fBackfill))
         base = &cnPayeeBootstrap;
-    if (!ReplayCNPayeeState(txdb, parent, state, fBackfill, base, nMaxReplay))
+    bool decodeFailure = false;
+    if (!ReplayCNPayeeState(txdb, parent, state, fBackfill, base, nMaxReplay, decodeFailure))
     {
-        if (base == &persisted && cnPayeeBootstrap.hashTip != persisted.hashTip &&
-            !(cnPayeeBootstrap.hashTip == 0) && (fCNPayeeBootstrapBackfilled || !fBackfill) &&
-            ReplayCNPayeeState(txdb, parent, state, fBackfill, &cnPayeeBootstrap, nMaxReplay))
-            ;
-        else if (nMaxReplay >= 0 ||
-                 !ReplayCNPayeeState(txdb, parent, state, fBackfill, NULL, -1))
+        if (decodeFailure) return false;
+        const bool useCache = base == &persisted && cnPayeeBootstrap.hashTip != persisted.hashTip &&
+            !(cnPayeeBootstrap.hashTip == 0) && (fCacheBackfilled || !fBackfill);
+        const bool cached = useCache && ReplayCNPayeeState(txdb, parent, state, fBackfill,
+                                                          &cnPayeeBootstrap, nMaxReplay, decodeFailure);
+        if (decodeFailure) return false;
+        if (!cached && (nMaxReplay >= 0 ||
+            !ReplayCNPayeeState(txdb, parent, state, fBackfill, NULL, -1, decodeFailure)))
             return false;
     }
     cnPayeeBootstrap = state;
@@ -10647,6 +10810,28 @@ static void ApplyCNPayeeUndo(CCNPayeeState& state, const CCNPayeeUndo& undo)
     for (const auto& coin : undo.previous)
         if (coin.second.height < 0) state.coins.erase(coin.first);
         else state.coins[coin.first] = coin.second;
+    for (const auto& entry : undo.previousShielded)
+        if (entry.second.height < 0) state.shielded.erase(entry.first);
+        else state.shielded[entry.first] = entry.second;
+}
+
+bool LoadCNPayeeStateBelowTip(CTxDB& txdb, const CBlockIndex* tip, const CBlockIndex* parent,
+                              CCNPayeeState& state, int nMaxUndo)
+{
+    if (!tip || !parent || parent->nHeight > tip->nHeight ||
+        tip->GetAncestor(parent->nHeight) != parent ||
+        tip->nHeight - parent->nHeight > nMaxUndo)
+        return false;
+    if (!LoadCNPayeeState(txdb, tip, state)) return false;
+    // Walk back by stored undo only; never replay.
+    for (const CBlockIndex* p = tip; p != parent; p = p->pprev)
+    {
+        CCNPayeeUndo undo;
+        if (!txdb.ReadCNPayeeUndo(p->GetBlockHash(), undo)) return false;
+        ApplyCNPayeeUndo(state, undo);
+        state.hashTip = p->pprev->GetBlockHash();
+    }
+    return true;
 }
 
 bool UndoCNPayeeState(CTxDB& txdb, const CBlockIndex* index)
@@ -10873,7 +11058,7 @@ MergedTxResult CheckMergedPrivacyVNext(CTxDB& txdb, const CTransaction& tx, CBlo
         return MERGED_TX_LOCAL_ERROR;
     }
     if (!ConnectPrivacyVNextAttestations(txdb, tx, effects, pindex->nHeight, true,
-                                         setAttestationsAfter, fLocal, strError))
+                                         setAttestationsAfter, setNullifiersAfter, fLocal, strError))
         return fLocal ? MERGED_TX_LOCAL_ERROR : MERGED_TX_SKIPPED;
     return MERGED_TX_ACCEPTED;
 }
@@ -11684,9 +11869,43 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
     const bool fCNPayee = IsCNPayeeActiveAtHeight(pindex->nHeight);
     if (fCNPayee)
     {
+        std::set<uint256> spent, attested;
+        std::vector<const CTransaction*> transactions;
+        for (const CTransaction& tx : mergeset.vAcceptedTx) transactions.push_back(&tx);
+        for (const CTransaction& tx : activeBlock.vtx) transactions.push_back(&tx);
+        for (const CTransaction* tx : transactions)
+        {
+            if (!tx->IsPrivacyVNext() || tx->IsCoinBase()) continue;
+            PrivacyVNextStateEffects effects;
+            const auto decoded = fAssumeValidBlock
+                ? ExtractPrivacyVNextPayloadEffectsAssumeValid(tx->nVersion,
+                      tx->privacyVNext.vchPayload, effects)
+                : ExtractPrivacyVNextPayloadEffects(tx->nVersion,
+                      tx->privacyVNext.vchPayload, effects);
+            if (decoded.fLocalFailure)
+                return TransientFailure(error("ConnectBlock() : local IV5 payload-effects failure: %s",
+                                              decoded.strError.c_str()));
+            if (!decoded.IsValid())
+                return DoS(100, error("ConnectBlock() : invalid IV5 payload effects: %s",
+                                      decoded.strError.c_str()));
+            for (const auto& image : effects.keyImages)
+            {
+                const uint256 key = DigestToUint256(image);
+                if (attested.count(key))
+                    return DoS(100, error("ConnectBlock() : IV5 attestation and spend in the same block"));
+                spent.insert(key);
+            }
+            for (const auto& image : effects.attestationKeyImages)
+            {
+                const uint256 key = DigestToUint256(image);
+                if (spent.count(key))
+                    return DoS(100, error("ConnectBlock() : IV5 attestation and spend in the same block"));
+                attested.insert(key);
+            }
+        }
         if (!LoadCNPayeeState(txdb, pindex->pprev, payeeState))
-            return TransientFailure(error("ConnectBlock() : public collateral state unavailable"));
-        SelectCNPayee(payeeState, pindex->nHeight - 1, deterministicPayee);
+            return TransientFailure(error("ConnectBlock() : CN payee state unavailable"));
+        SelectCNPayee(payeeState, pindex->nHeight - 1, GetCNPayeeSeed(pindex->pprev), deterministicPayee);
     }
 
     std::vector<CFinalityVote> vFinalityVotes;
@@ -13244,8 +13463,8 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                 std::string strAttestError;
                 if (!ConnectPrivacyVNextAttestations(
                         txdb, tx, effects, pindex->nHeight, fJustCheck,
-                        setBlockPrivacyVNextAttestations, fAttestLocalFailure,
-                        strAttestError))
+                        setBlockPrivacyVNextAttestations, setBlockPrivacyVNextNullifiers,
+                        fAttestLocalFailure, strAttestError))
                 {
                     if (fAttestLocalFailure)
                     {
@@ -13554,13 +13773,15 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
     {
         CCNPayeeUndo undo;
         for (const CTransaction& tx : mergeset.vAcceptedTx)
-            ApplyCNPayeeTx(payeeState, tx, pindex->nHeight, &undo);
+            if (!ApplyCNPayeeTx(payeeState, tx, pindex->nHeight, &undo))
+                return TransientFailure(error("ConnectBlock() : collateral payload undecodable"));
         for (const CTransaction& tx : activeBlock.vtx)
-            ApplyCNPayeeTx(payeeState, tx, pindex->nHeight, &undo);
+            if (!ApplyCNPayeeTx(payeeState, tx, pindex->nHeight, &undo))
+                return TransientFailure(error("ConnectBlock() : collateral payload undecodable"));
         payeeState.hashTip = pindex->GetBlockHash();
         if (!txdb.WriteCNPayeeState(payeeState) ||
             !txdb.WriteCNPayeeUndo(payeeState.hashTip, undo))
-            return TransientFailure(error("ConnectBlock() : public collateral state write failed"));
+            return TransientFailure(error("ConnectBlock() : CN payee state write failed"));
     }
 
     // Write queued txindex changes

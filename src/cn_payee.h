@@ -2,6 +2,7 @@
 #define INNOVA_CN_PAYEE_H
 
 #include "main.h"
+#include "dag.h"
 
 struct CCNRegistration
 {
@@ -39,29 +40,59 @@ struct CCNPayeeCoin
 };
 
 typedef std::map<COutPoint, CCNPayeeCoin> CNPayeeCoins;
+struct CCNShieldedPayee
+{
+    int height = -1;
+    CScript script;
+    IMPLEMENT_SERIALIZE(READWRITE(height); READWRITE(script);)
+    bool operator==(const CCNShieldedPayee& other) const
+    {
+        return height == other.height && script == other.script;
+    }
+};
+typedef std::map<uint256, CCNShieldedPayee> CNShieldedPayees;
+// ICNS v1: magic, version, P2PKH type, key ID, six zero bytes.
+uint256 CNShieldedRegistrationContext(const CKeyID& key);
+bool DecodeCNShieldedRegistrationContext(const uint256& context, CKeyID& key);
+
 struct CCNPayeeState
 {
     uint256 hashTip;
     CNPayeeCoins coins;
-    IMPLEMENT_SERIALIZE(READWRITE(hashTip); READWRITE(coins);)
+    CNShieldedPayees shielded;
+    IMPLEMENT_SERIALIZE(READWRITE(hashTip); READWRITE(coins); READWRITE(shielded);)
 };
 
 // A negative height restores an absent output.
 struct CCNPayeeUndo
 {
     CNPayeeCoins previous;
-    IMPLEMENT_SERIALIZE(READWRITE(previous);)
+    CNShieldedPayees previousShielded;
+    IMPLEMENT_SERIALIZE(READWRITE(previous); READWRITE(previousShielded);)
 };
 
 bool CheckCNRegistrationTx(const CCNPayeeState& state, const CTransaction& tx);
-void ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
+struct PrivacyVNextStateEffects;
+void ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
+                                 int nHeight, CCNPayeeUndo* undo = NULL);
+bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
                     CCNPayeeUndo* undo = NULL);
-bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, CScript& payee);
+static const int CN_PAYEE_SEED_LAG = 80;
+static_assert(CN_PAYEE_SEED_LAG >= DAG_MERGE_DEPTH && CN_PAYEE_SEED_LAG < CN_PAYEE_MIN_DEPTH,
+              "CN payee seed must lag merges and precede eligibility");
+uint256 GetCNPayeeSeed(const CBlockIndex* parent);
+bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256& seed,
+                    CScript& payee,
+                    uint256* pShieldedKeyImage = NULL);
 // nMaxReplay bounds the blocks replayed from the nearest cached state; -1 is unbounded.
 static const int CN_PAYEE_MEMPOOL_MAX_REPLAY = 100;
 bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
                       int nMaxReplay = -1);
+// State at an ancestor of tip within nMaxUndo blocks, from tip's state and stored undo.
+bool LoadCNPayeeStateBelowTip(CTxDB& txdb, const CBlockIndex* tip, const CBlockIndex* parent,
+                              CCNPayeeState& state, int nMaxUndo);
 bool UndoCNPayeeState(CTxDB& txdb, const CBlockIndex* index);
+bool ValidateCNPayeeReplayRecords(CTxDB& txdb, const CBlockIndex* parent, std::string& error);
 // Register as soon as this network has a configured fork.
 enum CNRegistrationPolicy { CN_REGISTRATION_UNUSED, CN_REGISTRATION_REQUIRED };
 inline CNRegistrationPolicy GetCNRegistrationPolicy()

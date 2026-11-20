@@ -503,7 +503,7 @@ public:
                                       std::set<uint256>& setOut,
                                       std::string& strErrorOut);
     // Collateral attestations this wallet owns, keyed by the key image the chain
-    // watches. Presence is the note-exclusion lock; nothing else records it.
+    // watches. Chain attestations also lock notes restored from the seed.
     std::map<uint256, CPrivacyVNextCollateralRegistration> mapPrivacyVNextCollateral;
     bool AddPrivacyVNextCollateralRegistration(
         const CPrivacyVNextCollateralRegistration& record,
@@ -519,6 +519,15 @@ public:
     void ListPrivacyVNextCollateralRegistrations(
         std::vector<CPrivacyVNextCollateralRegistration>& vRecordsOut) const;
     bool IsPrivacyVNextCollateralLocked(const uint256& keyImage) const;
+    bool RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut);
+    std::set<uint256> setPrivacyVNextChainCollateral;
+    bool IsFreshCNPayeeKey(const CKeyID& key) const;
+    bool ReserveCNPayeeKey(CPubKey& keyOut, std::string& strErrorOut);
+    std::set<CKeyID> setCNPayeeKeys;
+    int PrivacyVNextCNAttestationHeight(const CPrivacyVNextWalletNote& note) const;
+    bool CreatePrivacyVNextCollateralExit(const uint256& keyImage, bool fCommit,
+                                         CWalletTx& wtxNew, int64_t& nFeeOut,
+                                         std::string& strErrorOut);
     bool IsPrivacyVNextNoteCollateralLocked(
         const CPrivacyVNextWalletNote& note) const;
     // Notes that could still be attested, best provenance first. Nothing here is

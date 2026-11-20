@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Registered CN payees across activation, restart and chain replay.
+# Visible and shielded CN payees across activation, restart and chain replay.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,11 +9,13 @@ source "$SCRIPT_DIR/lib/testports.sh"
 iv5_ports_init cn_payee_fork_test
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 INNOVAD="${INNOVAD:-$ROOT/src/innovad}"
+TEST_INNOVA="${TEST_INNOVA:-$ROOT/src/test_innova}"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/innova-cn-payee.XXXXXX")"
 P2P_BASE="$(iv5_port 0 28900)"
 RPC_BASE="$(iv5_port 16 28920)"
 IDNS_BASE="$(iv5_port 32 8890)"
-FORK=2000
+FORK=6000
+WALLETPASS=cn-shielded-test
 
 rpc() { local n="$1"; shift; "$INNOVAD" -regtest -datadir="$TEST_DIR/node$n" -rpcport="$((RPC_BASE+n))" "$@"; }
 field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
@@ -65,7 +67,59 @@ sync_pair() {
 template() { rpc "$1" getblocktemplate; }
 assert_amount() { test "$(template "$1" | field payee_amount)" = "$2"; }
 
+state_hash() { rpc "$1" collateralnode statusshielded | field state_hash; }
+assert_states() {
+    sync_pair 1 0
+    sync_pair 2 0
+    test "$(state_hash 0)" = "$(state_hash 1)"
+    test "$(state_hash 0)" = "$(state_hash 2)"
+}
+unlock() { rpc "$1" walletpassphrase "$WALLETPASS" 1000000 >/dev/null; }
+live() {
+    rpc "$1" collateralnode statusshielded "$SHIELDED_K" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)["registrations"]
+print(any(x["live"] for x in r))'
+}
+assert_merged_attestation() {
+    local block="$1" actual
+    actual="$(rpc 0 collateralnode statusshielded "$SHIELDED_K" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)["registrations"]
+assert len(r)==1 and r[0]["key_image"]==sys.argv[1] and r[0]["live"]
+assert r[0]["chain"]["attested"]
+print(r[0]["chain"]["attestation_txid"])
+' "$SHIELDED_K")"
+    rpc 0 getblock "$block" | python3 -c '
+import json,sys
+assert sys.argv[1] in json.load(sys.stdin)["mergesetacceptedtx"]
+' "$actual"
+}
+assert_unattested() {
+    rpc "$1" collateralnode statusshielded "$SHIELDED_K" | python3 -c '
+import json,sys
+for r in json.load(sys.stdin)["registrations"]:
+    assert r["key_image"]==sys.argv[1]
+    assert not r["live"] and not r["chain"]["attested"] and not r["chain"]["spent"]
+' "$SHIELDED_K"
+}
+conflict_fixture() {
+    CN_CONFLICT_BLOCK_INPUT="$1" CN_CONFLICT_SPEND_INPUT="$2" CN_CONFLICT_BLOCK_OUTPUT="$3" \
+        "$TEST_INNOVA" --run_test=cn_payee_tests/cn_conflict_block_fixture --log_level=error
+}
+roundtrip() {
+    local block="$1" before
+    before="$(state_hash 0)"
+    for n in 0 1 2; do rpc "$n" invalidateblock "$block" >/dev/null; done
+    assert_states
+    test "$(live 0)" = "$2"
+    for n in 0 1 2; do rpc "$n" reconsiderblock "$block" >/dev/null; done
+    assert_states
+    test "$(state_hash 0)" = "$before"
+}
+
 test -x "$INNOVAD"
+test -x "$TEST_INNOVA"
 for n in 0 1 2; do
     mkdir -p "$TEST_DIR/node$n"
     cat > "$TEST_DIR/node$n/innova.conf" <<EOF
@@ -97,9 +151,26 @@ done
 
 start 0
 mine_to 0 310
+if rpc 0 collateralnode registershielded > "$TEST_DIR/early-result" 2>&1; then exit 1; fi
+grep -q 'shielded CN registration has not activated' "$TEST_DIR/early-result"
 test "$(rpc 0 getforkinfo | field mergeset_active)" = False
 mine_to 0 311
 test "$(rpc 0 getforkinfo | field mergeset_active)" = True
+rpc 0 encryptwallet "$WALLETPASS" >/dev/null
+stop 0
+start 0
+unlock 0
+rpc 0 z_createiv5seed >/dev/null
+SEED="$(rpc 0 z_exportiv5seed | field seed)"
+ZADDR="$(rpc 0 z_getnewiv5address | field address)"
+mine_to 0 2000
+POOL_ADDR="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
+rpc 0 sendtoaddress "$POOL_ADDR" 60001 >/dev/null
+mine_to 0 2002
+rpc 0 z_shieldall "$POOL_ADDR" >/dev/null
+mine_to 0 3000
+# The shield is inside a deep anchor by now. Hold the carved output at creation.
+rpc 0 z_iv5transfer "$ZADDR" 25000 7 true >/dev/null
 mine_to 0 "$((FORK-250))"
 assert_amount 0 0
 start 1
@@ -219,6 +290,9 @@ test "$(rpc 0 getrawtransaction "$BAD_TXID" 1 | field confirmations)" = 1
 test "$(rpc 1 collateralnode registration-status early | field registration_height)" = "$((FORK-228))"
 echo "PASS: pre-fork automatic registration, separate fees, wallet errors and repeat starts"
 
+mine_to 0 "$((FORK-2))"
+if rpc 0 collateralnode registershielded > "$TEST_DIR/early-result" 2>&1; then exit 1; fi
+grep -q 'shielded CN registration has not activated' "$TEST_DIR/early-result"
 mine_to 0 "$((FORK-1))"
 test "$(rpc 0 getforkinfo | field cn_payee_active)" = False
 sync_pair 1 0
@@ -235,27 +309,194 @@ assert rows[0]["confirmations"]==228 and rows[0]["not_eligible_reason"]==""
 test "$(rpc 0 collateralnode registration-status "$PRE_TXID" "$PRE_VOUT" | field eligible)" = True
 test "$(template 0 | field payee)" = "$PRE_ADDRESS"
 test "$(template 1 | field payee)" = "$PRE_ADDRESS"
-mine_to 0 "$FORK"
+# The first ICNS attestation is built at F-1 and confirms at F.
+stop 1
+CHOSEN="$(rpc 0 collateralnode registershielded | python3 -c 'import json,sys; print(json.load(sys.stdin)["chosen_note"]["note"])')"
+rpc 0 backupwallet "$TEST_DIR/pre-spend-wallet.dat" >/dev/null
+rpc 0 z_holdiv5note "${CHOSEN%:*}" "${CHOSEN##*:}" false >/dev/null
+OWN_SPEND="$(rpc 0 z_iv5transfer "$ZADDR" 50000 | field txid)"
+rpc 0 getrawtransaction "$OWN_SPEND" | tr -d '\"[:space:]' > "$TEST_DIR/own-spend.hex"
+stop 0
+cp "$TEST_DIR/pre-spend-wallet.dat" "$TEST_DIR/node0/regtest/wallet.dat"
+rm -f "$TEST_DIR/node0/regtest/database/"*
+start 0
+unlock 0
+start 1
 sync_pair 1 0
+for n in 0 1; do rpc "$n" setban 127.0.0.1 add 3600 >/dev/null; done
+REGISTRATION="$(rpc 0 collateralnode registershielded confirm)"
+SHIELDED_K="$(printf '%s' "$REGISTRATION" | field key_image)"
+SHIELDED_PAYEE="$(printf '%s' "$REGISTRATION" | field payout)"
+mine_to 0 "$FORK"
+SIDE_ATTEST="$(best 0)"
 test "$(rpc 0 getforkinfo | field cn_payee_active)" = True
 test "$(rpc 0 getforkinfo | field cn_payee_fork_height)" = "$FORK"
+test "$(live 0)" = True
 test "$(template 0 | field payee)" = "$PRE_ADDRESS"
-echo "PASS: pre-fork replay and eligibility at activation agree on independent nodes"
+rpc 0 collateralnode statusshielded "$SHIELDED_K" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)["registrations"]
+assert len(r)==1 and r[0]["chain"]["attestation_height"]==int(sys.argv[1])
+assert r[0]["eligible_from"]==int(sys.argv[1])+101
+' "$FORK"
+echo "PASS: visible eligibility and shielded registration cross F together"
 
-# Retire the early fixture; the remaining cases exercise post-fork registration.
+# Both same-block orders must reach a deterministic ConnectBlock refusal.
+rpc 0 getblock "$SIDE_ATTEST" false | tr -d '\"[:space:]' > "$TEST_DIR/own-attest.hex"
+rpc 0 invalidateblock "$SIDE_ATTEST" >/dev/null
+conflict_fixture "$TEST_DIR/own-attest.hex" "$TEST_DIR/own-spend.hex" "$TEST_DIR/same-block.hex"
+rpc 0 submitblock "$(cat "$TEST_DIR/same-block.hex")" >/dev/null
+test "$(height 0)" = "$((FORK-1))"
+grep -q 'ConnectBlock() : IV5 attestation and spend in the same block' "$TEST_DIR/node0/regtest/debug.log"
+CN_CONFLICT_SPEND_FIRST=1 conflict_fixture "$TEST_DIR/own-attest.hex" "$TEST_DIR/own-spend.hex" "$TEST_DIR/spend-first.hex"
+rpc 0 submitblock "$(cat "$TEST_DIR/spend-first.hex")" >/dev/null
+test "$(height 0)" = "$((FORK-1))"
+grep -q 'ConnectBlock() : IV5 attestation and spend in the same block' "$TEST_DIR/node0/regtest/debug.log"
+assert_unattested 0
+rpc 0 reconsiderblock "$SIDE_ATTEST" >/dev/null
+test "$(live 0)" = True
+
+# A longer competing branch disconnects the own spend and its own attestation.
+rpc 0 sendrawtransaction "$(cat "$TEST_DIR/own-spend.hex")" >/dev/null
+mine_to 0 "$((FORK+1))"
+test "$(live 0)" = False
+mine_to 1 "$((FORK+4))"
+for n in 0 1; do rpc "$n" setban 127.0.0.1 remove >/dev/null; done
+sync_pair 0 1
+assert_unattested 0
+assert_unattested 1
+test "$(state_hash 0)" = "$(state_hash 1)"
+echo "PASS: competing-branch reorg undoes own attestation and own spend"
+stop 1
+
+# Merged attestation applies before the conflicting own spend.
+mine_to 0 "$((FORK+5))"
+MERGER="$(best 0)"
+assert_merged_attestation "$MERGER"
+rpc 0 getblock "$MERGER" false | tr -d '\"[:space:]' > "$TEST_DIR/merger.hex"
+rpc 0 invalidateblock "$MERGER" >/dev/null
+conflict_fixture "$TEST_DIR/merger.hex" "$TEST_DIR/own-spend.hex" "$TEST_DIR/conflict.hex"
+rpc 0 submitblock "$(cat "$TEST_DIR/conflict.hex")" >/dev/null
+ATTEST_BLOCK="$(best 0)"
+test "$(height 0)" = "$((FORK+5))"
+assert_merged_attestation "$ATTEST_BLOCK"
+rpc 0 getblock "$ATTEST_BLOCK" | python3 -c '
+import json,sys
+b=json.load(sys.stdin)
+assert sys.argv[1] in b["dagskippedtx"]
+' "$OWN_SPEND"
+start 1
+sync_pair 1 0
+echo "PASS: ConnectBlock applies merged ICNS before skipping the own spend"
+
+# Retire the visible fixture before the shielded one becomes eligible.
 PRE_DEST="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
 RAW="$(rpc 1 createrawtransaction "[{\"txid\":\"$PRE_TXID\",\"vout\":$PRE_VOUT}]" "{\"$PRE_DEST\":24999}" | tr -d '\"[:space:]')"
 rpc 1 walletpassphrase cn-registration-test 600 false >/dev/null
 SIGNED="$(rpc 1 signrawtransaction "$RAW" | field hex)"
 rpc 1 sendrawtransaction "$SIGNED" >/dev/null
 rpc 1 walletlock >/dev/null
-
-ADDRESS="$(rpc 0 getnewaddress | tr -d '"[:space:]')"
-TXID="$(rpc 0 sendtoaddress "$ADDRESS" 25000 | tr -d '"[:space:]')"
-mine_to 0 "$((FORK+1))"
+mine_to 0 "$((FORK+104))"
 sync_pair 1 0
 assert_amount 0 0
-mine_to 0 "$((FORK+102))"
+mine_to 0 "$((FORK+105))"
+sync_pair 1 0
+test "$(template 0 | field payee)" = "$SHIELDED_PAYEE"
+test "$(rpc 0 collateralnode current | field shielded)" = True
+mine_to 0 "$((FORK+106))"
+PAID_BLOCK="$(best 0)"
+COINBASE="$(rpc 0 getblock "$PAID_BLOCK" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tx"][0])')"
+rpc 0 getrawtransaction "$COINBASE" 1 | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+assert any(sys.argv[1] in o["scriptPubKey"].get("addresses", []) and o["value"] > 0 for o in r["vout"])
+' "$SHIELDED_PAYEE"
+start 2
+assert_states
+roundtrip "$ATTEST_BLOCK" False
+roundtrip "$(hash_at 0 "$FORK")" False
+echo "PASS: shielded maturity, payment and reorg state agree across nodes"
+
+# Restore the seed without a local collateral record.
+rpc 2 encryptwallet "$WALLETPASS" >/dev/null
+stop 2
+start 2
+unlock 2
+rpc 2 z_importiv5seed "$SEED" 1 true >/dev/null
+rpc 2 collateralnode statusshielded "$SHIELDED_K" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)["registrations"]
+assert len(r)==1 and r[0]["owned"] and r[0]["locked"]'
+# The other note remains below 50000; spending that amount would require K.
+if rpc 2 z_iv5transfer "$ZADDR" 50000 > "$TEST_DIR/restored-transfer" 2>&1; then exit 1; fi
+grep -q 'insufficient spendable shielded balance' "$TEST_DIR/restored-transfer"
+
+# Carry an exit on a side branch, then accept that spend through a mergeset.
+H="$(height 0)"
+for n in 0 1 2; do rpc "$n" setban 127.0.0.1 add 3600 >/dev/null; done
+rpc 0 backupwallet "$TEST_DIR/pre-exit-wallet.dat" >/dev/null
+EXIT="$(rpc 0 collateralnode retireshielded "$SHIELDED_K")"
+test "$(printf '%s' "$EXIT" | field inputs)" = 1
+EXIT_TX="$(printf '%s' "$EXIT" | field txid)"
+rpc 0 getrawtransaction "$EXIT_TX" | tr -d '\"[:space:]' > "$TEST_DIR/exit.hex"
+rpc 0 getrawtransaction "$EXIT_TX" 1 | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["vin"] and not r["vout"]'
+rpc 1 sendrawtransaction "$(cat "$TEST_DIR/exit.hex")" >/dev/null
+mine_to 1 "$((H+1))"
+SIDE_SPEND="$(best 1)"
+# Remove node0's pending copy while retaining its pre-spend chain.
+stop 0
+cp "$TEST_DIR/pre-exit-wallet.dat" "$TEST_DIR/node0/regtest/wallet.dat"
+rm -f "$TEST_DIR/node0/regtest/database/"*
+start 0
+unlock 0
+mine_to 0 "$((H+3))"
+for n in 0 1; do rpc "$n" setban 127.0.0.1 remove >/dev/null; done
+sync_pair 1 0
+stop 1
+mine_to 0 "$((H+4))"
+MERGED_SPEND="$(best 0)"
+rpc 0 getblock "$MERGED_SPEND" | python3 -c 'import json,sys; assert sys.argv[1] in json.load(sys.stdin)["mergesetacceptedtx"]' "$EXIT_TX"
+test "$(live 0)" = False
+SPENT_STATE="$(state_hash 0)"
+
+# The competitor starts below the attestation and outgrows both transitions.
+rpc 2 invalidateblock "$ATTEST_BLOCK" >/dev/null
+rpc 2 invalidateblock "$SIDE_ATTEST" >/dev/null
+assert_unattested 2
+stop 2
+start 2 -blockmaxsize=1000
+unlock 2
+mine_to 2 "$((H+12))"
+COMPETING_FIRST="$(hash_at 2 "$((FORK+5))")"
+for n in 0 2; do rpc "$n" setban 127.0.0.1 remove >/dev/null; done
+sync_pair 0 2
+assert_unattested 0
+assert_unattested 2
+start 1
+sync_pair 1 0
+test "$(state_hash 0)" = "$(state_hash 1)"
+test "$(state_hash 0)" = "$(state_hash 2)"
+echo "PASS: competing-branch reorg undoes attestation and merged spend together"
+
+# Reconnect the original branch and exercise the spend's exact undo again.
+for n in 0 1 2; do
+    rpc "$n" reconsiderblock "$SIDE_ATTEST" >/dev/null
+    rpc "$n" reconsiderblock "$ATTEST_BLOCK" >/dev/null
+    rpc "$n" invalidateblock "$COMPETING_FIRST" >/dev/null
+done
+assert_states
+test "$(state_hash 0)" = "$SPENT_STATE"
+roundtrip "$MERGED_SPEND" True
+assert_amount 0 0
+echo "PASS: atomic retirement and merged spend reconnect restore the same state"
+
+VISIBLE_BASE="$(height 0)"
+ADDRESS="$(rpc 0 getnewaddress | tr -d '"[:space:]')"
+TXID="$(rpc 0 sendtoaddress "$ADDRESS" 25000 | tr -d '"[:space:]')"
+mine_to 0 "$((VISIBLE_BASE+1))"
+sync_pair 1 0
+assert_amount 0 0
+mine_to 0 "$((VISIBLE_BASE+102))"
 sync_pair 1 0
 test "$(rpc 1 collateralnode registration-status early | field collateral_unspent)" = False
 assert_amount 0 0
@@ -267,6 +508,7 @@ CNKEY="$(rpc 0 collateralnode genkey | tr -d '"[:space:]')"
 stop 0
 printf 'registered 127.0.0.1:14539 %s %s %s\n' "$CNKEY" "$TXID" "$VOUT" > "$TEST_DIR/node0/collateralnode.conf"
 start 0
+unlock 0
 sync_pair 0 1
 test "$(rpc 0 collateralnode start-alias registered | field result)" = successful
 REGTX=""
@@ -296,13 +538,13 @@ if rpc 0 sendrawtransaction "$FORGED" > "$TEST_DIR/forged-result" 2>&1; then
 fi
 grep -q 'CTxMemPool::accept() : invalid CN registration' "$TEST_DIR/node0/regtest/debug.log"
 # The valid registration still confirms and must age independently of its collateral.
-mine_to 0 "$((FORK+103))"
+mine_to 0 "$((VISIBLE_BASE+103))"
 sync_pair 1 0
 assert_amount 0 0
-mine_to 0 "$((FORK+202))"
+mine_to 0 "$((VISIBLE_BASE+202))"
 sync_pair 1 0
 assert_amount 0 0
-mine_to 0 "$((FORK+203))"
+mine_to 0 "$((VISIBLE_BASE+203))"
 sync_pair 1 0
 PAYEE0="$(template 0 | field payee_script)"
 PAYEE1="$(template 1 | field payee_script)"
@@ -314,6 +556,7 @@ start 1
 sync_pair 1 0
 test "$(template 1 | field payee)" = "$ADDRESS"
 echo "PASS: registered payee survives restart"
+stop 2
 start 2
 sync_pair 2 0
 test "$(template 2 | field payee)" = "$ADDRESS"

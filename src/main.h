@@ -1726,13 +1726,14 @@ bool CheckPrivacyVNextNoMemberRegistration(const PrivacyVNextStateEffects& effec
 
 /** Apply one payload's collateral attestations to the watch set; the only writer of
  *  that index. An attestation's key image must never reach the spent-key index.
- *  `setBlockAttestations` catches repeats within the block. */
+ *  The block sets catch repeats and prior spends even without database writes. */
 bool ConnectPrivacyVNextAttestations(CTxDB& txdb,
                                      const CTransaction& tx,
                                      const PrivacyVNextStateEffects& effects,
                                      int nHeight,
                                      bool fJustCheck,
                                      std::set<uint256>& setBlockAttestations,
+                                     const std::set<uint256>& setBlockNullifiers,
                                      bool& fLocalFailure,
                                      std::string& strError);
 

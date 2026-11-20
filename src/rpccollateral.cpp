@@ -255,6 +255,72 @@ Object CNRegistrationStatus(const CCNPayeeState& state, const COutPoint& point,
     return obj;
 }
 
+Object CNWinner(const CCNPayeeState& state, const CBlockIndex* parent)
+{
+    CScript script;
+    Object obj;
+    const int parentHeight = parent ? parent->nHeight : -1;
+    obj.push_back(Pair("height", parentHeight + 1));
+    uint256 shieldedKey;
+    const bool found = SelectCNPayee(state, parentHeight, GetCNPayeeSeed(parent), script, &shieldedKey);
+    CTxDestination dest;
+    obj.push_back(Pair("payee", found && ExtractDestination(script, dest) ?
+                               CBitcoinAddress(dest).ToString() : ""));
+    obj.push_back(Pair("shielded", shieldedKey != 0));
+    if (shieldedKey != 0) obj.push_back(Pair("key_image", shieldedKey.ToString()));
+    return obj;
+}
+
+Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
+{
+    Object obj;
+    CHashWriter hash(SER_GETHASH, 0);
+    hash << state;
+    obj.push_back(Pair("state_version", 3));
+    obj.push_back(Pair("state_hash", hash.GetHash().ToString()));
+    obj.push_back(Pair("tip", state.hashTip.ToString()));
+    obj.push_back(Pair("winner", CNWinner(state, pindexBest)));
+    Array entries;
+    std::set<uint256> keys;
+    for (const auto& entry : state.shielded) keys.insert(entry.first);
+    std::vector<CPrivacyVNextCollateralRegistration> records;
+    if (pwalletMain)
+    {
+        pwalletMain->ListPrivacyVNextCollateralRegistrations(records);
+        for (const auto& record : records)
+            if (record.nKind == IV5_COLLATERAL_SHIELDED_CN) keys.insert(record.keyImage);
+    }
+    for (const auto& key : keys)
+    {
+        if (!filter.empty() && key.ToString() != filter) continue;
+        Object one;
+        one.push_back(Pair("key_image", key.ToString()));
+        one.push_back(Pair("chain", PrivacyVNextChainLayer(key)));
+        const auto entry = state.shielded.find(key);
+        one.push_back(Pair("live", entry != state.shielded.end()));
+        if (entry != state.shielded.end())
+        {
+            CTxDestination dest;
+            ExtractDestination(entry->second.script, dest);
+            one.push_back(Pair("payout", CBitcoinAddress(dest).ToString()));
+            one.push_back(Pair("eligible_from", entry->second.height + CN_PAYEE_MIN_DEPTH + 1));
+        }
+        bool owned = false;
+        if (pwalletMain)
+        {
+            LOCK(pwalletMain->cs_shielded);
+            for (const auto& note : pwalletMain->vPrivacyVNextNotes)
+                if (note.vchKeyImage.size() == 32 &&
+                    std::equal(note.vchKeyImage.begin(), note.vchKeyImage.end(), key.begin())) owned = true;
+        }
+        one.push_back(Pair("owned", owned));
+        one.push_back(Pair("locked", owned && pwalletMain->IsPrivacyVNextCollateralLocked(key)));
+        entries.push_back(one);
+    }
+    obj.push_back(Pair("registrations", entries));
+    return obj;
+}
+
 } // namespace
 
 Value collateralnode(const Array& params, bool fHelp)
@@ -266,7 +332,7 @@ Value collateralnode(const Array& params, bool fHelp)
     if (fHelp  ||
         (strCommand != "start" && strCommand != "start-alias" && strCommand != "start-many" && strCommand != "stop" && strCommand != "stop-alias" && strCommand != "stop-many" && strCommand != "list" && strCommand != "list-conf" && strCommand != "count"  && strCommand != "enforce"
             && strCommand != "debug" && strCommand != "current" && strCommand != "winners" && strCommand != "genkey" && strCommand != "connect" && strCommand != "outputs" && strCommand != "status"
-            && strCommand != "registration-status" && strCommand != "collateral-notes" && strCommand != "registerprivate" && strCommand != "announceprivate" && strCommand != "releaseprivate" && strCommand != "statusprivate"))
+            && strCommand != "registration-status" && strCommand != "collateral-notes" && strCommand != "registerprivate" && strCommand != "announceprivate" && strCommand != "releaseprivate" && strCommand != "statusprivate" && strCommand != "registershielded" && strCommand != "statusshielded" && strCommand != "retireshielded"))
 		throw runtime_error(
 			"collateralnode \"command\"... ( \"passphrase\" )\n"
 			"Set of commands to execute collateralnode related actions\n"
@@ -296,6 +362,9 @@ Value collateralnode(const Array& params, bool fHelp)
 			"  announceprivate   - Announce a confirmed private registration to peers\n"
 			"  releaseprivate    - Release a held collateral note back to ordinary spending\n"
 			"  statusprivate     - Chain, local-list and payment view of a private registration\n"
+            "  registershielded  - Register an ICNS note with a fresh transparent payout key\n"
+            "  statusshielded    - Shielded registrations, next winner and v3 state hash\n"
+            "  retireshielded    - Spend one named CN note atomically back to this wallet\n"
 			//"  vote-many    - Vote on a Innova initiative\n"
 			//"  vote         - Vote on a Innova initiative\n"
             );
@@ -753,6 +822,15 @@ Value collateralnode(const Array& params, bool fHelp)
 
     if (strCommand == "current")
     {
+        LOCK(cs_main);
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1))
+        {
+            CTxDB db("r");
+            CCNPayeeState state;
+            if (!LoadCNPayeeState(db, pindexBest, state))
+                throw runtime_error("CN payee state unavailable");
+            return CNWinner(state, pindexBest);
+        }
         int winner = GetCurrentCollateralNode(1);
         if(winner >= 0) {
             return vecCollateralnodes[winner].addr.ToString().c_str();
@@ -770,10 +848,25 @@ Value collateralnode(const Array& params, bool fHelp)
 
     if (strCommand == "winners")
     {
+        LOCK(cs_main);
+        if (!pindexBest) return Object();
         Object obj;
 
         for(int nHeight = pindexBest->nHeight-10; nHeight < pindexBest->nHeight+20; nHeight++)
         {
+            if (IsCNPayeeActiveAtHeight(nHeight))
+            {
+                if (nHeight <= nBestHeight + 1 && nHeight > 0)
+                {
+                    CTxDB db("r");
+                    CCNPayeeState state;
+                    const CBlockIndex* parent = pindexBest->GetAncestor(nHeight - 1);
+                    if (!LoadCNPayeeStateBelowTip(db, pindexBest, parent, state, 32))
+                        throw runtime_error("CN payee state unavailable");
+                    obj.push_back(Pair(boost::lexical_cast<std::string>(nHeight), CNWinner(state, parent)));
+                }
+                continue;
+            }
             CScript payee;
             if(collateralnodePayments.GetBlockPayee(nHeight, payee)){
                 CTxDestination address1;
@@ -854,6 +947,114 @@ Value collateralnode(const Array& params, bool fHelp)
                            "the wallet cannot see who else knows a note; if one came "
                            "from an exchange or a payer, name a different one "
                            "explicitly"));
+        return obj;
+    }
+
+    if (strCommand == "statusshielded")
+    {
+        if (params.size() > 2) throw runtime_error("collateralnode statusshielded [keyimage]");
+        LOCK(cs_main);
+        CTxDB db("r");
+        CCNPayeeState state;
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1) && !LoadCNPayeeState(db, pindexBest, state))
+            throw runtime_error("CN payee state unavailable");
+        return ShieldedCNStatus(state, params.size() == 2 ? params[1].get_str() : "");
+    }
+
+    if (strCommand == "registershielded")
+    {
+        if (params.size() > 3)
+            throw runtime_error("collateralnode registershielded [txhash:index] [confirm]");
+        if (!pwalletMain) throw runtime_error("no wallet is loaded");
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        RequirePrivacyVNextReady();
+        if (!IsCNPayeeActiveAtHeight(nBestHeight + 1))
+            throw runtime_error("shielded CN registration has not activated");
+        if (!pwalletMain->IsPrivacyVNextSeedUnlocked()) throw runtime_error("unlock the IV5 seed first");
+        std::string chosen, error;
+        bool commit = false;
+        for (size_t i = 1; i < params.size(); ++i)
+            if (params[i].get_str() == "confirm") commit = true;
+            else chosen = params[i].get_str();
+        std::vector<CPrivacyVNextCollateralCandidate> candidates;
+        if (!pwalletMain->ListPrivacyVNextCollateralCandidates(candidates, error))
+            throw runtime_error(error + "\n" + kNoCandidateRemedy);
+        const CPrivacyVNextCollateralCandidate* candidate = NULL;
+        for (const auto& c : candidates)
+        {
+            const std::string name = c.note.txhash.ToString() + ":" + boost::lexical_cast<std::string>(c.note.nOutputIndex);
+            if ((!chosen.empty() && name == chosen) ||
+                (chosen.empty() && c.nProvenance != IV5_NOTE_SHIELD_FUNDED &&
+                 nBestHeight + 1 >= pwalletMain->PrivacyVNextCNAttestationHeight(c.note)))
+            {
+                candidate = &c;
+                break;
+            }
+        }
+        if (!candidate && chosen.empty())
+            for (const auto& c : candidates)
+                if (c.nProvenance != IV5_NOTE_SHIELD_FUNDED) { candidate = &c; break; }
+        if (!candidate) throw runtime_error(kNoCandidateRemedy);
+        const int earliest = pwalletMain->PrivacyVNextCNAttestationHeight(candidate->note);
+        if (commit && nBestHeight + 1 < earliest)
+            throw runtime_error(strprintf("migration delay: this note may be attested from height %d", earliest));
+        Object obj;
+        obj.push_back(Pair("chosen_note", PrivacyVNextCandidateObject(*candidate)));
+        obj.push_back(Pair("earliest_attestation_height", earliest));
+        Array warnings;
+        warnings.push_back(std::string("K is public permanently; payouts are transparent and linked to K."));
+        warnings.push_back(std::string("Moving visible CN collateral can link the new registration by amount and timing; use an older self-transfer note."));
+        warnings.push_back(std::string("Legacy private CN keys were linked to an IP through isee. An already-attested K cannot be reused; move the note once before registering."));
+        warnings.push_back(std::string("Finality voting spends and reissues a note; CN collateral is excluded from voting."));
+        warnings.push_back(std::string("Auto-shield is per payout address; keep each CN payout address separate."));
+        obj.push_back(Pair("warnings", warnings));
+        obj.push_back(Pair("dry_run", !commit));
+        if (!commit) return obj;
+        CPubKey payout;
+        if (!pwalletMain->ReserveCNPayeeKey(payout, error)) throw runtime_error(error);
+        const uint256 context = CNShieldedRegistrationContext(payout.GetID());
+        CWalletTx tx;
+        uint256 key;
+        if (!pwalletMain->CreatePrivacyVNextCollateralAttestation(candidate->note, context, false, tx, key, error))
+            throw runtime_error(error);
+        if (key != candidate->keyImage) throw runtime_error("attestation key image differs from the named note");
+        CPrivacyVNextCollateralRegistration record;
+        record.nKind = IV5_COLLATERAL_SHIELDED_CN;
+        record.keyImage = key;
+        record.fundingTxHash = candidate->note.txhash;
+        record.nFundingOutputIndex = candidate->note.nOutputIndex;
+        record.hashContext = context;
+        record.payoutKeyId = payout.GetID();
+        record.attestationTxHash = tx.GetHash();
+        record.nTimeCreated = GetAdjustedTime();
+        if (!pwalletMain->AddPrivacyVNextCollateralRegistration(record, error)) throw runtime_error(error);
+        CReserveKey reserve(pwalletMain);
+        if (!pwalletMain->CommitTransaction(tx, reserve))
+        {
+            pwalletMain->ReleasePrivacyVNextCollateralRegistration(key, error);
+            throw runtime_error("the attestation could not be committed");
+        }
+        obj.push_back(Pair("key_image", key.ToString()));
+        obj.push_back(Pair("payout", CBitcoinAddress(payout.GetID()).ToString()));
+        obj.push_back(Pair("attestation_txid", tx.GetHash().ToString()));
+        return obj;
+    }
+
+    if (strCommand == "retireshielded")
+    {
+        if (params.size() != 2) throw runtime_error("collateralnode retireshielded <keyimage>");
+        if (!pwalletMain) throw runtime_error("no wallet is loaded");
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        RequirePrivacyVNextReady();
+        CWalletTx tx;
+        int64_t fee = 0;
+        std::string error;
+        if (!pwalletMain->CreatePrivacyVNextCollateralExit(uint256(params[1].get_str()), true, tx, fee, error))
+            throw runtime_error(error);
+        Object obj;
+        obj.push_back(Pair("txid", tx.GetHash().ToString()));
+        obj.push_back(Pair("fee", ValueFromAmount(fee)));
+        obj.push_back(Pair("inputs", 1));
         return obj;
     }
 
@@ -1065,6 +1266,7 @@ Value collateralnode(const Array& params, bool fHelp)
         for (size_t i = 0; i < vRecords.size(); ++i)
         {
             const CPrivacyVNextCollateralRegistration& record = vRecords[i];
+            if (record.nKind != IV5_COLLATERAL_LEGACY) continue;
             if (record.strAddr == kFinalityMemberMarker)
                 continue;
             Object one;
@@ -1158,14 +1360,16 @@ Value collateralnode(const Array& params, bool fHelp)
             throw runtime_error(
                 "collateralnode releaseprivate <keyimage>\n"
                 "Releases a held collateral note back to ordinary spending.\n"
-                "This is the deliberate deregistration path: the next spend that takes "
-                "the note deregisters this collateralnode, and because the chain keeps "
-                "the watch record forever, that key image can never be registered "
-                "again.");
+                "Only unpublished registrations can be released. Retire an attested "
+                "note atomically with collateralnode retireshielded.");
         if (pwalletMain == NULL)
             throw runtime_error("no wallet is loaded");
 
         const uint256 keyImage(params[1].get_str());
+        CPrivacyVNextCollateralRegistration record;
+        if (pwalletMain->GetPrivacyVNextCollateralRegistration(keyImage, record) &&
+            record.nKind == IV5_COLLATERAL_SHIELDED_CN)
+            throw runtime_error("use collateralnode retireshielded for an atomic exit");
         std::string strError;
         if (!pwalletMain->ReleasePrivacyVNextCollateralRegistration(keyImage,
                                                                     strError))
@@ -1188,10 +1392,17 @@ Value collateralnode(const Array& params, bool fHelp)
         std::vector<CPrivacyVNextCollateralRegistration> vRecords;
         pwalletMain->ListPrivacyVNextCollateralRegistrations(vRecords);
 
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        CTxDB payeeDB("r");
+        CCNPayeeState payeeState;
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1) &&
+            !LoadCNPayeeState(payeeDB, pindexBest, payeeState))
+            throw runtime_error("CN payee state unavailable");
         Array arr;
         for (size_t i = 0; i < vRecords.size(); ++i)
         {
             const CPrivacyVNextCollateralRegistration& record = vRecords[i];
+            if (record.nKind != IV5_COLLATERAL_LEGACY) continue;
             Object one;
             one.push_back(Pair("key_image", record.keyImage.ToString()));
             one.push_back(Pair("funding_txid", record.fundingTxHash.ToString()));
@@ -1302,6 +1513,7 @@ Value collateralnode(const Array& params, bool fHelp)
 
         Object obj;
         obj.push_back(Pair("registrations", arr));
+        obj.push_back(Pair("shielded", ShieldedCNStatus(payeeState, "")));
         obj.push_back(Pair("held_balance",
                            ValueFromAmount(
                                pwalletMain->GetPrivacyVNextCollateralBalance())));
@@ -1326,6 +1538,15 @@ Value collateralnode(const Array& params, bool fHelp)
         std::vector<CCollateralnodeConfig::CCollateralnodeEntry> mnEntries;
         mnEntries = collateralnodeConfig.getEntries();
         Object mnObj;
+        LOCK(cs_main);
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1))
+        {
+            CTxDB db("r");
+            CCNPayeeState state;
+            if (!LoadCNPayeeState(db, pindexBest, state))
+                throw runtime_error("CN payee state unavailable");
+            mnObj.push_back(Pair("shielded", ShieldedCNStatus(state, "")));
+        }
 
             CScript pubkey;
             pubkey = GetScriptForDestination(activeCollateralnode.pubKeyCollateralnode.GetID());

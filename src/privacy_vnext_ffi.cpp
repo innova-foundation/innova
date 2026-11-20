@@ -1258,10 +1258,9 @@ void WarmPrivacyVNextEffectsCache(
         vWorkers[i].join();
 }
 
-// Effects with proof verification skipped, for a block known to be an ancestor of a
-// compiled-in hash. READS the effects cache and NEVER WRITES it: an unverified result
-// must never be served to a caller that has to verify.
-PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffectsAssumeValid(
+// Shared proof-free effects reader. Reads the verified cache without populating it.
+// Each public wrapper requires its own established validation context.
+static PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffectsWithoutProofs(
     uint32_t wireVersion,
     const std::vector<unsigned char>& payload,
     PrivacyVNextStateEffects& effects)
@@ -1283,6 +1282,22 @@ PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffectsAssumeValid(
     }
     return ExtractPrivacyVNextPayloadEffectsUncached(wireVersion, payload, effects,
                                                      VNEXT_EFFECTS_ASSUME_VALID);
+}
+
+PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffectsAssumeValid(
+    uint32_t wireVersion,
+    const std::vector<unsigned char>& payload,
+    PrivacyVNextStateEffects& effects)
+{
+    return ExtractPrivacyVNextPayloadEffectsWithoutProofs(wireVersion, payload, effects);
+}
+
+PrivacyVNextPayloadValidation ExtractPrivacyVNextConnectedPayloadEffects(
+    uint32_t wireVersion,
+    const std::vector<unsigned char>& payload,
+    PrivacyVNextStateEffects& effects)
+{
+    return ExtractPrivacyVNextPayloadEffectsWithoutProofs(wireVersion, payload, effects);
 }
 
 PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffects(

@@ -739,4 +739,57 @@ BOOST_AUTO_TEST_CASE(deterministic_payment_is_enforced_by_connect_even_without_g
     BOOST_CHECK(ConnectAndRollBack(omitted) == CBlock::CONNECT_RESULT_INVALID);
 }
 
+BOOST_AUTO_TEST_CASE(shielded_payment_is_enforced_by_connect_even_without_gossip)
+{
+    CNPaymentEraGuard eraGuard;
+    CollateralnodeViewGuard cnGuard;
+    DetachedWalletGuard walletGuard;
+    nRegtestCNPaymentsHeight = 0;
+    BOOST_REQUIRE(fRegTest);
+    while (pindexBest->nHeight < CN_PAYEE_MIN_DEPTH)
+    {
+        CandidateBlock cb;
+        BOOST_REQUIRE(BuildCandidate(cb));
+        BOOST_REQUIRE(Seal(cb));
+        BOOST_REQUIRE(ProcessBlock(NULL, &cb.block));
+    }
+    PublicCollateralStateGuard stateGuard;
+    CKey key;
+    key.MakeNewKey(true);
+    const CScript expected = PayToKey(key);
+    CCNPayeeState state;
+    state.hashTip = pindexBest->GetBlockHash();
+    CCNShieldedPayee coin;
+    coin.height = pindexBest->nHeight - CN_PAYEE_MIN_DEPTH;
+    coin.script = expected;
+    state.shielded[uint256(987655)] = coin;
+    {
+        CTxDB db;
+        BOOST_REQUIRE(db.WriteCNPayeeState(state));
+    }
+    nRegtestCNPayeeHeight = pindexBest->nHeight + 1;
+    CandidateBlock good;
+    BOOST_REQUIRE(BuildCandidate(good));
+    BOOST_REQUIRE(Seal(good));
+    BOOST_CHECK(ConnectAndRollBack(good) == CBlock::CONNECT_RESULT_OK);
+    CandidateBlock wrong = good;
+    bool changed = false;
+    for (CTxOut& out : wrong.Coinbase().vout)
+        if (out.scriptPubKey == expected)
+        {
+            out.scriptPubKey = BurnPayee();
+            changed = true;
+        }
+    BOOST_REQUIRE(changed);
+    BOOST_REQUIRE(Seal(wrong));
+    BOOST_CHECK(ConnectAndRollBack(wrong) == CBlock::CONNECT_RESULT_INVALID);
+    AnnounceCollateralnode(key, true);
+    BOOST_CHECK(ConnectAndRollBack(wrong) == CBlock::CONNECT_RESULT_INVALID);
+    CandidateBlock omitted = good;
+    for (CTxOut& out : omitted.Coinbase().vout)
+        if (out.scriptPubKey == expected) out.nValue = 0;
+    BOOST_REQUIRE(Seal(omitted));
+    BOOST_CHECK(ConnectAndRollBack(omitted) == CBlock::CONNECT_RESULT_INVALID);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -1,8 +1,9 @@
-# Collateral-node registration for height 9,070,000
+# Collateral-node registration for height 9,190,000
 
-Mainnet switches to deterministic CN payments at **9,070,000**. Use the
-15-day preparation window to confirm an on-chain registration before activation.
-Existing collateral stays in place.
+Mainnet switches to deterministic CN payments at **9,190,000**. Upgrade and
+confirm a visible registration before activation. Registration is available as
+soon as the network's fork height is configured; there is no fixed preparation
+window. Existing visible collateral stays in place.
 
 1. Upgrade the node and the wallet holding its collateral. Keep the usual
    self-send of exactly **25,000 INN** and the existing CN configuration. Wait
@@ -26,7 +27,7 @@ Existing collateral stays in place.
 `confirmations` counts its confirmations. For an alias, `pubkey_matches` must
 also be true. `pending` and `pending_txid` identify an unconfirmed transaction in
 the local mempool. `eligible_from_height` is the first possible payment height:
-the later of 9,070,000 and 101 blocks after both collateral and registration
+the later of 9,190,000 and 101 blocks after both collateral and registration
 confirmation heights. `-1` means no eligible height can yet be calculated.
 `eligible` applies to the next block; `not_eligible_reason` explains any wait or
 key mismatch. Eligibility does not guarantee selection for every block.
@@ -42,3 +43,38 @@ repeat start. Do not move the collateral to fix a fee error.
 Registrations can confirm before the fork. Historical blocks keep their payment
 rules; valid registrations are collected during replay from genesis, and invalid
 pre-fork records are ignored. Spending the collateral removes its eligibility.
+
+Shielded CN registration also starts at **9,190,000**. A wallet can build its
+attestation when the next block is at or above that height. Earlier ICNS
+attestations never enter the CN payee state and permanently consume their key
+image, so the wallet refuses to build them before that point.
+
+1. Encrypt and unlock the wallet, create or restore its IV5 seed, and prepare an
+   older shielded self-transfer note of exactly **25,000 INN**. Keep its seed
+   backup and issued-address count. `collateralnode collateral-notes` lists
+   candidates. A fresh shield or move can link the registration by amount and
+   timing; the wallet imposes a seed-derived migration delay.
+2. Run `collateralnode registershielded [txhash:index]` to inspect the candidate,
+   its earliest attestation height and privacy information. Add `confirm` to
+   broadcast. The wallet reserves a fresh transparent payout key. No CN
+   announcement or endpoint is required for deterministic selection.
+3. Check `collateralnode statusshielded [keyimage]`. The attestation must be
+   confirmed and at least 100 blocks behind the payment block's parent. An
+   attestation confirmed at height H can first be selected for H + 101; one
+   confirmed at the fork can first receive payment at **9,190,101**.
+4. Use `collateralnode retireshielded <keyimage>` to retire the CN with one
+   atomic self-transfer of its collateral note. The spend removes eligibility
+   in that block; the block's payment still uses its parent state.
+
+Visible and shielded candidates compete for the same deterministic payment.
+Both use a seed from 80 blocks behind the parent, clamped to genesis. Eligibility
+and removals use the parent state. `collateralnode current` and `winners` show
+shielded selections as well as visible ones.
+
+The collateral note and its funding path stay hidden. The permanent key image K,
+its transparent payout address, registration, rewards and eventual exit are
+publicly linked. A key image can be attested only once. Changing payee requires
+a self-transfer and a new attestation. Finality voting, mixing and ordinary
+transfers exclude live collateral, including after seed restoration without a
+local registration record. Finality voting spends and reissues its input, so it
+cannot use CN collateral while the registration remains live.

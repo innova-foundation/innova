@@ -139,7 +139,7 @@ inline bool PrivacyVNextCollateralCandidateBetter(
 // A collateral attestation this wallet published or is about to. Persisted so the note is
 // never picked for an ordinary spend, which would permanently retire its key image for
 // registration.
-class CPrivacyVNextCollateralRegistration
+class CPrivacyVNextLegacyCollateralRegistration
 {
 public:
     uint256 keyImage;
@@ -157,7 +157,7 @@ public:
     std::string strPoolPayout;
     int64_t nTimeCreated;
 
-    CPrivacyVNextCollateralRegistration()
+    CPrivacyVNextLegacyCollateralRegistration()
     {
         SetNull();
     }
@@ -195,6 +195,46 @@ public:
         READWRITE(strAddr);
         READWRITE(strPoolPayout);
         READWRITE(nTimeCreated);
+    )
+};
+
+enum PrivacyVNextCollateralKind
+{
+    IV5_COLLATERAL_LEGACY = 0,
+    IV5_COLLATERAL_SHIELDED_CN = 1
+};
+
+class CPrivacyVNextCollateralRegistration : public CPrivacyVNextLegacyCollateralRegistration
+{
+public:
+    uint8_t nVersion = 1;
+    uint8_t nKind = IV5_COLLATERAL_LEGACY;
+    uint160 payoutKeyId;
+
+    bool IsValid() const
+    {
+        if (nVersion != 1) return false;
+        if (nKind == IV5_COLLATERAL_LEGACY)
+            return CPrivacyVNextLegacyCollateralRegistration::IsValid();
+        if (nKind != IV5_COLLATERAL_SHIELDED_CN || keyImage == 0 ||
+            fundingTxHash == 0 || !strAddr.empty() || !strPoolPayout.empty() ||
+            !vchCollateralPubKey.empty()) return false;
+        const unsigned char* bytes = hashContext.begin();
+        if (bytes[0] != 'I' || bytes[1] != 'C' || bytes[2] != 'N' || bytes[3] != 'S' ||
+            bytes[4] != 1 || bytes[5] != 0) return false;
+        for (size_t i = 0; i < 20; ++i)
+            if (bytes[6 + i] != payoutKeyId.begin()[i]) return false;
+        for (size_t i = 26; i < 32; ++i)
+            if (bytes[i] != 0) return false;
+        return true;
+    }
+
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(*(CPrivacyVNextLegacyCollateralRegistration*)this);
+        READWRITE(this->nVersion);
+        READWRITE(nKind);
+        READWRITE(payoutKeyId);
     )
 };
 

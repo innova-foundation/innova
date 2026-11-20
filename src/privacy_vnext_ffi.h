@@ -88,8 +88,8 @@ struct PrivacyVNextPayloadValidation
 uint8_t PrivacyVNextLocalNetworkId();
 void PrivacyVNextLocalGenesis(unsigned char out[32]);
 
-// Full verdict: outer-version binding, shape and every proof. Only
-// ExtractPrivacyVNextPayloadEffectsAssumeValid skips proofs. Cached per payload on success.
+// Full verdict: outer-version binding, shape and every proof. Cached on success.
+// The assume-valid and connected-effects readers below skip proofs.
 PrivacyVNextPayloadValidation ValidatePrivacyVNextPayload(
     uint32_t wireVersion,
     const std::vector<unsigned char>& payload);
@@ -242,6 +242,15 @@ PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffects(
 // identical to the verifying call for anything it accepts. ONLY for a block established to
 // be an ancestor of the compiled-in assume-valid hash; it checks no height and no chain.
 PrivacyVNextPayloadValidation ExtractPrivacyVNextPayloadEffectsAssumeValid(
+    uint32_t wireVersion,
+    const std::vector<unsigned char>& payload,
+    PrivacyVNextStateEffects& effects);
+
+// Only for transactions this node already connected on the active chain, or whose
+// effects passed consensus validation in the current connect (including accepted merges).
+// Structure is checked; effects equal the verifying call's effects
+// for every accepted payload. Never supplies an unverified proof-cache entry.
+PrivacyVNextPayloadValidation ExtractPrivacyVNextConnectedPayloadEffects(
     uint32_t wireVersion,
     const std::vector<unsigned char>& payload,
     PrivacyVNextStateEffects& effects);

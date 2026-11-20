@@ -502,18 +502,25 @@ public:
 
     // Keyed by key image: that is what the chain watches and what a spend consumes, so
     // the record and the exclusion it drives cannot drift apart.
+    bool WriteCNPayeeKey(const CKeyID& key)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("cnpayeekey"), key), true);
+    }
+
     bool WritePrivacyVNextCollateral(
         const CPrivacyVNextCollateralRegistration& record)
     {
         nWalletDBUpdated++;
-        return Write(std::make_pair(std::string("iv5coll"), record.keyImage),
+        return Write(std::make_pair(std::string("iv5coll2"), record.keyImage),
                      record, true);
     }
 
     bool ErasePrivacyVNextCollateral(const uint256& keyImage)
     {
         nWalletDBUpdated++;
-        return Erase(std::make_pair(std::string("iv5coll"), keyImage));
+        return Erase(std::make_pair(std::string("iv5coll2"), keyImage)) &&
+               Erase(std::make_pair(std::string("iv5coll"), keyImage));
     }
 
     // Keyed by outpoint, not key image: a hold can be placed on an output before the
