@@ -558,7 +558,7 @@ public:
         CPrivacyVNextCollateralRegistration& recordOut) const;
     void ListPrivacyVNextCollateralRegistrations(
         std::vector<CPrivacyVNextCollateralRegistration>& vRecordsOut) const;
-    bool IsPrivacyVNextCollateralLocked(const uint256& keyImage) const;
+    bool IsPrivacyVNextCollateralLocked(const uint256& keyImage, CTxDB* pTxdb = NULL) const;
     bool RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut);
     // CN payout capsules this wallet opens, by descriptor, and the rewards credited from
     // them, by carrier coinbase txid. Guarded by cs_shielded.
@@ -578,7 +578,6 @@ public:
                                     std::map<uint256, CPrivacyVNextCNReceipt>& mapNewReceipts,
                                     std::vector<CPrivacyVNextWalletNote>& vNewNotes,
                                     std::string& strErrorOut);
-    std::set<uint256> setPrivacyVNextChainCollateral;
     bool IsFreshCNPayeeKey(const CKeyID& key) const;
     bool ReserveCNPayeeKey(CPubKey& keyOut, std::string& strErrorOut);
     std::set<CKeyID> setCNPayeeKeys;
@@ -587,7 +586,7 @@ public:
                                          CWalletTx& wtxNew, int64_t& nFeeOut,
                                          std::string& strErrorOut);
     bool IsPrivacyVNextNoteCollateralLocked(
-        const CPrivacyVNextWalletNote& note) const;
+        const CPrivacyVNextWalletNote& note, CTxDB* pTxdb = NULL) const;
     // Notes that could still be attested, best provenance first. Nothing here is
     // chosen on the operator's behalf: the register command prints what it picked.
     bool ListPrivacyVNextCollateralCandidates(

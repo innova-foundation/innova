@@ -11947,11 +11947,17 @@ void CWallet::ListPrivacyVNextCollateralRegistrations(
         vRecordsOut.push_back(it->second);
 }
 
-bool CWallet::IsPrivacyVNextCollateralLocked(const uint256& keyImage) const
+bool CWallet::IsPrivacyVNextCollateralLocked(const uint256& keyImage, CTxDB* pTxdb) const
 {
     LOCK(cs_shielded);
     const auto record = mapPrivacyVNextCollateral.find(keyImage);
-    CTxDB txdb("r");
+    std::unique_ptr<CTxDB> pOwned;
+    if (!pTxdb)
+    {
+        pOwned.reset(new CTxDB("r"));
+        pTxdb = pOwned.get();
+    }
+    CTxDB& txdb = *pTxdb;
     CPrivacyVNextCollateralAttestation attested;
     const TxDBReadStatus watch = txdb.ReadPrivacyVNextCollateralStatus(keyImage, attested);
     if (watch == TXDB_READ_ERROR) return true;
@@ -11960,10 +11966,11 @@ bool CWallet::IsPrivacyVNextCollateralLocked(const uint256& keyImage) const
     return txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent) != TXDB_READ_FOUND;
 }
 
-bool CWallet::IsPrivacyVNextNoteCollateralLocked(const CPrivacyVNextWalletNote& note) const
+bool CWallet::IsPrivacyVNextNoteCollateralLocked(const CPrivacyVNextWalletNote& note,
+                                                  CTxDB* pTxdb) const
 {
     uint256 keyImage;
-    return PrivacyVNextNoteKeyImage(note, keyImage) && IsPrivacyVNextCollateralLocked(keyImage);
+    return PrivacyVNextNoteKeyImage(note, keyImage) && IsPrivacyVNextCollateralLocked(keyImage, pTxdb);
 }
 
 bool CWallet::IsFreshCNPayeeKey(const CKeyID& key) const
@@ -12012,7 +12019,6 @@ bool CWallet::RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut)
 {
     LOCK(cs_shielded);
     CTxDB txdb("r");
-    std::set<uint256> locked;
     for (const auto& note : vPrivacyVNextNotes)
     {
         uint256 key;
@@ -12026,9 +12032,7 @@ bool CWallet::RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut)
             strErrorOut = "IV5 collateral indexes unreadable";
             return false;
         }
-        if (watch == TXDB_READ_FOUND && status == TXDB_READ_NOT_FOUND) locked.insert(key);
     }
-    setPrivacyVNextChainCollateral.swap(locked);
     return true;
 }
 
@@ -12077,6 +12081,7 @@ int64_t CWallet::GetPrivacyVNextBalance(uint64_t nAnchorTreeSize) const
         nSpendHeight = nBestHeight;
     }
     LOCK(cs_shielded);
+    CTxDB txdbLocks("r");
     int64_t nTotal = 0;
     for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
     {
@@ -12084,7 +12089,7 @@ int64_t CWallet::GetPrivacyVNextBalance(uint64_t nAnchorTreeSize) const
         if (!PrivacyVNextNoteIsSpendable(note, nSpendHeight) ||
             note.nLeafIndex >= nAnchorTreeSize)
             continue;
-        if (IsPrivacyVNextNoteCollateralLocked(note) || IsPrivacyVNextNoteHeld(note))
+        if (IsPrivacyVNextNoteCollateralLocked(note, &txdbLocks) || IsPrivacyVNextNoteHeld(note))
             continue;
         if (note.nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
             return std::numeric_limits<int64_t>::max();
@@ -12098,13 +12103,14 @@ int64_t CWallet::GetPrivacyVNextBalance(uint64_t nAnchorTreeSize) const
 int64_t CWallet::GetPrivacyVNextCollateralBalance() const
 {
     LOCK(cs_shielded);
+    CTxDB txdbLocks("r");
     int64_t nTotal = 0;
     for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
     {
         const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
         if (note.fSpent || !note.IsComplete())
             continue;
-        if (!IsPrivacyVNextNoteCollateralLocked(note))
+        if (!IsPrivacyVNextNoteCollateralLocked(note, &txdbLocks))
             continue;
         if (note.nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
             return std::numeric_limits<int64_t>::max();
@@ -12128,6 +12134,7 @@ int64_t CWallet::GetPrivacyVNextUnconfirmedBalance(uint64_t nAnchorTreeSize) con
         nSpendHeight = nBestHeight;
     }
     LOCK(cs_shielded);
+    CTxDB txdbLocks("r");
     int64_t nTotal = 0;
     for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
     {
@@ -12137,7 +12144,7 @@ int64_t CWallet::GetPrivacyVNextUnconfirmedBalance(uint64_t nAnchorTreeSize) con
         if (PrivacyVNextNoteIsSpendable(note, nSpendHeight) &&
             note.nLeafIndex < nAnchorTreeSize)
             continue;
-        if (IsPrivacyVNextNoteCollateralLocked(note) || IsPrivacyVNextNoteHeld(note))
+        if (IsPrivacyVNextNoteCollateralLocked(note, &txdbLocks) || IsPrivacyVNextNoteHeld(note))
             continue;
         if (note.nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
             return std::numeric_limits<int64_t>::max();
@@ -12149,12 +12156,13 @@ int64_t CWallet::GetPrivacyVNextUnconfirmedBalance(uint64_t nAnchorTreeSize) con
 int64_t CWallet::GetPrivacyVNextUnplacedBalance() const
 {
     LOCK(cs_shielded);
+    CTxDB txdbLocks("r");
     int64_t nTotal = 0;
     for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
     {
         const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
         if (note.fSpent || !note.IsComplete() || note.fLeafIndexKnown ||
-            IsPrivacyVNextNoteCollateralLocked(note) || IsPrivacyVNextNoteHeld(note))
+            IsPrivacyVNextNoteCollateralLocked(note, &txdbLocks) || IsPrivacyVNextNoteHeld(note))
             continue;
         if (note.nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
             return std::numeric_limits<int64_t>::max();
@@ -12167,11 +12175,12 @@ int64_t CWallet::GetPrivacyVNextUnplacedBalance() const
 int64_t CWallet::GetPrivacyVNextHeldBalance() const
 {
     LOCK(cs_shielded);
+    CTxDB txdbLocks("r");
     int64_t nTotal = 0;
     for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
     {
         const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
-        if (note.fSpent || !note.IsComplete() || IsPrivacyVNextNoteCollateralLocked(note) ||
+        if (note.fSpent || !note.IsComplete() || IsPrivacyVNextNoteCollateralLocked(note, &txdbLocks) ||
             !IsPrivacyVNextNoteHeld(note))
             continue;
         if (note.nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
