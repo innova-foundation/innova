@@ -7,6 +7,11 @@
 #include <map>
 #include <set>
 #include <limits>
+#include <memory>
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <boost/version.hpp>
 #include <boost/filesystem.hpp>
@@ -358,6 +363,63 @@ bool FlushIBDBatch(bool fForWallet)
 // Tip time recorded at the end of IBD and at shutdown; a fresh one means the node opens synced.
 static fs::path SyncedMarkerPath() { return GetDataDir() / "txleveldb" / "INNOVA_SYNCED"; }
 
+bool fStartupWasUnclean = false;
+
+static fs::path CleanShutdownMarkerPath()
+{
+    return GetDataDir() / "INNOVA_CLEAN_SHUTDOWN";
+}
+
+static bool SyncMarkerDirectory()
+{
+#ifndef WIN32
+    const int fd = open(GetDataDir().string().c_str(), O_RDONLY);
+    if (fd < 0)
+        return false;
+    const bool ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+#else
+    return true;
+#endif
+}
+
+bool ConsumeCleanShutdownMarker()
+{
+    const fs::path path = CleanShutdownMarkerPath();
+    bool clean = false;
+    {
+        fs::ifstream file(path);
+        std::string value;
+        clean = file && std::getline(file, value) && value == "1";
+    }
+    // Failure to clear must stop startup; a stale marker cannot certify another run.
+    fs::remove(path);
+    if (!SyncMarkerDirectory())
+        throw std::runtime_error("could not sync clean-shutdown marker removal");
+    return clean;
+}
+
+bool WriteCleanShutdownMarker()
+{
+    const fs::path path = CleanShutdownMarkerPath();
+    FILE* file = fopen(path.string().c_str(), "wb");
+    if (!file)
+        return false;
+    bool ok = fwrite("1\n", 1, 2, file) == 2;
+    ok = FileCommit(file) && ok;
+    ok = fclose(file) == 0 && ok;
+    if (ok)
+        ok = SyncMarkerDirectory();
+    if (!ok)
+    {
+        boost::system::error_code ec;
+        fs::remove(path, ec);
+        SyncMarkerDirectory();
+    }
+    return ok;
+}
+
 bool OpensSynced(int64_t nMarkerTipTime, int64_t nNow)
 {
     return nMarkerTipTime > 0 && nNow - nMarkerTipTime < 24 * 60 * 60;
@@ -586,6 +648,7 @@ void CTxDB::Close()
     pdb = NULL;
     options.filter_policy = NULL;
     options.block_cache = NULL;
+    batchValues.clear();
     delete activeBatch;
     activeBatch = NULL;
 }
@@ -594,6 +657,7 @@ bool CTxDB::TxnBegin()
 {
     if (activeBatch)
         return false;
+    batchValues.clear();
     activeBatch = new leveldb::WriteBatch();
     return true;
 }
@@ -610,6 +674,7 @@ bool CTxDB::TxnCommit(bool fSync)
         CCriticalBlock lockFiles(BlockFilesUnsyncedLock(), "cs_BlockFilesUnsynced", __FILE__, __LINE__);
         if (fSync && !SyncBlockFiles())
         {
+            batchValues.clear();
             delete activeBatch;
             activeBatch = NULL;
             printf("LevelDB batch commit refused: block files could not be synced\n");
@@ -619,6 +684,7 @@ bool CTxDB::TxnCommit(bool fSync)
         writeOptions.sync = fSync;
         status = pdb->Write(writeOptions, activeBatch);
     }
+    batchValues.clear();
     delete activeBatch;
     activeBatch = NULL;
     if (!status.ok()) {
@@ -1106,7 +1172,7 @@ bool CTxDB::EraseSerializedStringKeyPrefix(const std::string& strPrefix,
         if (key.size() < encodedPrefix.size() ||
             key.compare(0, encodedPrefix.size(), encodedPrefix) != 0)
             break;
-        activeBatch->Delete(key);
+        StageBatchDelete(key);
     }
     const leveldb::Status status = it->status();
     delete it;
@@ -3109,48 +3175,18 @@ bool CTxDB::IterateDAGLinks(std::map<uint256, CBlockDAGData>& mapOut)
     return true;
 }
 
-class CBatchScanner : public leveldb::WriteBatch::Handler {
-public:
-    std::string needle;
-    bool *deleted;
-    std::string *foundValue;
-    bool foundEntry;
-
-    CBatchScanner() : foundEntry(false) {}
-
-    virtual void Put(const leveldb::Slice& key, const leveldb::Slice& value) {
-        if (key.ToString() == needle) {
-            foundEntry = true;
-            *deleted = false;
-            *foundValue = value.ToString();
-        }
-    }
-
-    virtual void Delete(const leveldb::Slice& key) {
-        if (key.ToString() == needle) {
-            foundEntry = true;
-            *deleted = true;
-        }
-    }
-};
-
-// When performing a read, if we have an active batch we need to check it first
-// before reading from the database, as the rest of the code assumes that once
-// a database transaction begins reads are consistent with it. It would be good
-// to change that assumption in future and avoid the performance hit, though in
-// practice it does not appear to be large.
-bool CTxDB::ScanBatch(const CDataStream &key, string *value, bool *deleted) const {
+// Reads see the latest staged value without walking the entire batch.
+bool CTxDB::ScanBatch(const CDataStream& key, string* value, bool* deleted) const
+{
     assert(activeBatch);
     *deleted = false;
-    CBatchScanner scanner;
-    scanner.needle = key.str();
-    scanner.deleted = deleted;
-    scanner.foundValue = value;
-    leveldb::Status status = activeBatch->Iterate(&scanner);
-    if (!status.ok()) {
-        throw runtime_error(status.ToString());
-    }
-    return scanner.foundEntry;
+    const auto it = batchValues.find(key.str());
+    if (it == batchValues.end())
+        return false;
+    *deleted = it->second.first;
+    if (!*deleted)
+        *value = it->second.second;
+    return true;
 }
 
 bool CTxDB::WriteAddrIndex(uint160 addrHash, uint256 txHash)
@@ -3700,6 +3736,35 @@ bool CTxDB::WriteBestInvalidTrust(CBigNum bnBestInvalidTrust)
     return Write(string("bnBestInvalidTrust"), bnBestInvalidTrust);
 }
 
+TxDBReadStatus CTxDB::ReadStartupReconnect(std::set<uint256>& tips)
+{
+    tips.clear();
+    const TxDBReadStatus status = ReadExactStatus(string("startupreconnecttips"), tips);
+    uint256 legacy;
+    const TxDBReadStatus legacyStatus = ReadExactStatus(string("startupreconnect"), legacy);
+    if (status == TXDB_READ_ERROR || legacyStatus == TXDB_READ_ERROR)
+        return TXDB_READ_ERROR;
+    if (legacyStatus == TXDB_READ_FOUND)
+        tips.insert(legacy);
+    return status == TXDB_READ_FOUND || legacyStatus == TXDB_READ_FOUND
+        ? TXDB_READ_FOUND : TXDB_READ_NOT_FOUND;
+}
+
+bool CTxDB::WriteStartupReconnect(const std::set<uint256>& tips)
+{
+    // Migrate the single-tip record in the caller's batch.
+    if (!IsTxnActive())
+        return false;
+    if (tips.empty())
+        return EraseStartupReconnect();
+    return Write(string("startupreconnecttips"), tips) && Erase(string("startupreconnect"));
+}
+
+bool CTxDB::EraseStartupReconnect()
+{
+    return Erase(string("startupreconnecttips")) && Erase(string("startupreconnect"));
+}
+
 static CBlockIndex *InsertBlockIndex(uint256 hash)
 {
     if (hash == 0)
@@ -3760,7 +3825,12 @@ bool CTxDB::LoadBlockIndex()
     // The block index is an in-memory structure that maps hashes to on-disk
     // locations where the contents of the block can be found. Here, we scan it
     // out of the DB and into mapBlockIndex.
-    leveldb::Iterator *iterator = pdb->NewIterator(leveldb::ReadOptions());
+    leveldb::ReadOptions indexReadOptions;
+    indexReadOptions.fill_cache = false;
+    indexReadOptions.verify_checksums = true;
+    std::unique_ptr<leveldb::Iterator> iterator(pdb->NewIterator(indexReadOptions));
+    const int nSizeFloor = GetBlockIndexSizeBackfillFloor();
+    std::vector<CBlockIndex*> vNeedSize;
     // Seek to start key.
     CDataStream ssStartKey(SER_DISK, CLIENT_VERSION);
     ssStartKey << make_pair(string("blockindex"), uint256(0));
@@ -3781,22 +3851,23 @@ bool CTxDB::LoadBlockIndex()
         CDiskBlockIndex diskindex;
         ssValue >> diskindex;
 
-        uint256 blockHash = diskindex.GetBlockHash();
+        uint256 blockHash;
+        ssKey >> blockHash;
+        if (!ssKey.empty() || !ssValue.empty() || blockHash == 0 ||
+            (diskindex.GetStoredBlockHash() != 0 && diskindex.GetStoredBlockHash() != blockHash))
+            return error("LoadBlockIndex() : invalid block index key/value");
 
         // Construct block index object
         CBlockIndex* pindexNew    = InsertBlockIndex(blockHash);
         pindexNew->pprev          = InsertBlockIndex(diskindex.hashPrev);
-        pindexNew->pnext          = InsertBlockIndex(diskindex.hashNext);
+        pindexNew->pnext          = NULL;
         ApplyDiskBlockIndexFields(diskindex, pindexNew);
+        if (BlockIndexNeedsSizeRestore(pindexNew, nSizeFloor))
+            vNeedSize.push_back(pindexNew);
 
         // Watch for genesis block
         if (pindexGenesisBlock == NULL && blockHash == GetGenesisBlockHash())
             pindexGenesisBlock = pindexNew;
-
-        if (!pindexNew->CheckIndex()) {
-            delete iterator;
-            return error("LoadBlockIndex() : CheckIndex failed at %d", pindexNew->nHeight);
-        }
 
         // NovaCoin: build setStakeSeen
         if (pindexNew->IsProofOfStake())
@@ -3804,7 +3875,10 @@ bool CTxDB::LoadBlockIndex()
 
         iterator->Next();
     }
-    delete iterator;
+    if (!iterator->status().ok())
+        return error("LoadBlockIndex() : index iterator failed: %s",
+                     iterator->status().ToString().c_str());
+    iterator.reset();
 
     if (fRequestShutdown)
         return true;
@@ -3812,14 +3886,6 @@ bool CTxDB::LoadBlockIndex()
     // Restore nSize for records predating the field; it is consensus (adaptive size limit,
     // coinbase size penalty). Only entries a size window reaches, written back once.
     {
-        const int nFloor = GetBlockIndexSizeBackfillFloor();
-        std::vector<CBlockIndex*> vNeedSize;
-        for (const PAIRTYPE(uint256, CBlockIndex*)& item : mapBlockIndex)
-        {
-            CBlockIndex* pindex = item.second;
-            if (BlockIndexNeedsSizeRestore(pindex, nFloor))
-                vNeedSize.push_back(pindex);
-        }
         int nRestored = 0;
         std::string strSizeError;
         if (!BackfillBlockIndexSizes(vNeedSize, nRestored, strSizeError))
@@ -3844,6 +3910,15 @@ bool CTxDB::LoadBlockIndex()
             printf("LoadBlockIndex(): restored serialized size for %d block indexes\n", nRestored);
     }
 
+    uint256 hashPersistedTip;
+    int nHeaderCheckFloor = 0;
+    if (ReadHashBestChain(hashPersistedTip))
+    {
+        const auto tip = mapBlockIndex.find(hashPersistedTip);
+        if (tip != mapBlockIndex.end())
+            nHeaderCheckFloor = std::max(0, tip->second->nHeight - DEFAULT_CHECKBLOCKS);
+    }
+
     // Calculate nChainTrust
     vector<pair<int, CBlockIndex*> > vSortedByHeight;
     vSortedByHeight.reserve(mapBlockIndex.size());
@@ -3856,6 +3931,12 @@ bool CTxDB::LoadBlockIndex()
     for (const PAIRTYPE(int, CBlockIndex*)& item : vSortedByHeight)
     {
         CBlockIndex* pindex = item.second;
+        if (!pindex->phashBlock ||
+            (pindex->pprev && pindex->pprev->nHeight != pindex->nHeight - 1))
+            return error("LoadBlockIndex() : broken ancestry at height %d", pindex->nHeight);
+        if ((!fUseFastIndex || pindex->nHeight >= nHeaderCheckFloor) &&
+            pindex->GetBlockHeader().GetHash() != pindex->GetBlockHash())
+            return error("LoadBlockIndex() : header/key mismatch at height %d", pindex->nHeight);
         pindex->BuildSkip();
         pindex->nChainTrust = (pindex->pprev ? pindex->pprev->nChainTrust : 0) + pindex->GetBlockTrust();
         // NovaCoin: calculate stake modifier checksum
@@ -3915,43 +3996,41 @@ bool CTxDB::LoadBlockIndex()
     int nCheckLevel = GetArg("-checklevel", 1);
     int nCheckDepth = GetArg("-checkblocks", DEFAULT_CHECKBLOCKS);
     ClampStartupCheck(nCheckLevel, nCheckDepth, nBestHeight);
-    // Queue block data a stop during sync left missing (QueueBlockDataRepair).
-    for (CBlockIndex* pindex = pindexBest;
-         pindex && pindex->pprev && pindex->nHeight > nBestHeight - BLOCK_DATA_REPAIR_DEPTH;
-         pindex = pindex->pprev)
-    {
-        if (!BlockDataPresent(pindex))
-            QueueBlockDataRepair(pindex);
-    }
+    // Always retain the recovery window, even with disabled optional checks.
+    nCheckDepth = std::max(nCheckDepth, std::min(DEFAULT_CHECKBLOCKS, nBestHeight));
+    const int nScanDepth = std::max(nCheckDepth, std::min(BLOCK_DATA_REPAIR_DEPTH, nBestHeight));
+    int nRollbackHeight = -1;
+    const TxDBReadStatus rollbackStatus = ReadStartupRollback(nRollbackHeight);
+    if (rollbackStatus == TXDB_READ_ERROR ||
+        (rollbackStatus == TXDB_READ_FOUND &&
+         (nRollbackHeight < 0 || nRollbackHeight > nBestHeight)))
+        return error("LoadBlockIndex() : invalid startup rollback record");
+    if (fStartupWasUnclean && !fReadOnly && rollbackStatus == TXDB_READ_NOT_FOUND &&
+        pindexBest->pprev && !PlanStartupRollback(*this, pindexBest->pprev))
+        return false;
 
     printf("Verifying last %i blocks at level %i\n", nCheckDepth, nCheckLevel);
-    CBlockIndex* pindexBad = NULL;
-    for (CBlockIndex* pindex = pindexBest; pindex && pindex->pprev; pindex = pindex->pprev)
+    for (CBlockIndex* pindex = pindexBest;
+         pindex && pindex->pprev && pindex->nHeight > nBestHeight - nScanDepth;
+         pindex = pindex->pprev)
     {
-        if (fRequestShutdown || pindex->nHeight < nBestHeight-nCheckDepth)
-            break;
-        if (IsBlockDataRepairQueued(pindex->GetBlockHash()))
-            continue;
+        if (fRequestShutdown)
+            return true;
         CBlock block;
-        if (!block.ReadFromDisk(pindex) || block.GetHash() != pindex->GetBlockHash())
+        if (!ReadStartupBlock(block, pindex) ||
+            (pindex->nHeight > nBestHeight - nCheckDepth &&
+             (nCheckLevel > 0 || pindex->nHeight > nBestHeight - DEFAULT_CHECKBLOCKS) &&
+             !block.CheckBlock(true, true, false)))
         {
-            if (pindex->nHeight > nBestHeight - BLOCK_DATA_REPAIR_DEPTH)
+            if (pindex->nHeight <= nBestHeight - BLOCK_DATA_REPAIR_DEPTH)
             {
-                QueueBlockDataRepair(pindex);
-                continue;
+                strLoadBlockIndexError = StartupCheckFailureMessage(pindex->nHeight);
+                return error("LoadBlockIndex() : %s", strLoadBlockIndexError.c_str());
             }
-            return error("LoadBlockIndex() : block.ReadFromDisk failed");
+            if (!PlanStartupRollback(*this, pindex->pprev))
+                return false;
+            QueueBlockDataRepair(pindex);
         }
-        if (nCheckLevel > 0 && !block.CheckBlock(true, true, false))
-        {
-            printf("LoadBlockIndex() : *** found bad block at %d, hash=%s\n", pindex->nHeight, pindex->GetBlockHash().ToString().c_str());
-            pindexBad = pindex;
-        }
-    }
-    if (pindexBad && !fRequestShutdown)
-    {
-        strLoadBlockIndexError = StartupCheckFailureMessage(pindexBad->nHeight);
-        return error("LoadBlockIndex() : %s", strLoadBlockIndexError.c_str());
     }
 
     return true;

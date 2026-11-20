@@ -1471,7 +1471,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle);
 // BIP130 tip announcement: headers to a sendheaders peer, inv otherwise. Distinct
 // from the vInventoryToSend queue, which answers requests and is always inv.
 void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce);
-bool LoadExternalBlockFile(FILE* fileIn);
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly = false);
 
 //void PushGetBlocks(CNode* pnode, CBlockIndex* pindexBegin, uint256 hashEnd);
 
@@ -3450,6 +3450,7 @@ private:
     uint256 blockHash;
 
 public:
+    const uint256& GetStoredBlockHash() const { return blockHash; }
     uint256 hashPrev;
     uint256 hashNext;
 
@@ -3606,10 +3607,15 @@ CBlockIndex* SelectBestIndexFromLeaves(CBlockIndex* pBest,
     const std::function<bool(CBlockIndex*, const CBlockIndex*)>& fBetter);
 
 bool BlockDataPresent(const CBlockIndex* pindex);
+bool ReadStartupBlock(CBlock& block, const CBlockIndex* pindex);
 void QueueBlockDataRepair(CBlockIndex* pindex);
 bool IsBlockDataRepairQueued(const uint256& hash);
 bool IsBlockDataRepairPending();
 void RequestBlockDataRepair(CNode* pto);
+bool StartupRecoveryActive();
+void SetStartupRecoveryActive(bool active);
+bool PlanStartupRollback(CTxDB& txdb, const CBlockIndex* target);
+bool VerifyAndRecoverStartupChain(std::string& error);
 
 bool BackfillBlockIndexSizes(const std::vector<CBlockIndex*>& vNeedSize,
                              int& nRestoredOut, std::string& strError);

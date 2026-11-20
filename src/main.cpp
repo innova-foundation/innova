@@ -35,6 +35,7 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
                             std::vector<CTxOut>& vSpent);
 
 #include <memory>
+#include <atomic>
 #include "dag.h"
 #include "dagheaders.h"
 #include "blockprofile.h"
@@ -1013,7 +1014,8 @@ bool Finalise()
     // Persist the deferred locator while the wallet is still registered. A miss
     // here only costs a catch-up rescan on the next start, so it is not fatal.
     std::string strLocatorError;
-    if (!FlushWalletBestChainLocator(strLocatorError))
+    const bool fWalletLocatorSynced = FlushWalletBestChainLocator(strLocatorError);
+    if (!fWalletLocatorSynced)
         printf("Finalise() : could not persist the deferred wallet best-block "
                "locator: %s; the next start rescans from the last durable one\n",
                strLocatorError.c_str());
@@ -1048,11 +1050,12 @@ bool Finalise()
         catch (const std::exception& e)
         {
             printf("Finalise() : the transaction index could not be closed: %s\n", e.what());
+            return false;
         }
     }
 
 
-    return true;
+    return fWalletLocatorSynced;
 }
 
 bool AbortNode(const std::string &strMessage, const std::string &userMessage) {
@@ -18900,6 +18903,279 @@ CBlockIndex* SelectBestIndexFromLeaves(CBlockIndex* pBest,
 // Guarded by cs_main.
 static std::map<uint256, CBlockIndex*> mapBlockDataRepair;
 static int64_t nLastBlockDataRepairAsk = 0;
+static std::atomic<bool> fStartupRecoveryActive(false);
+// Retain target tips until they are committed on the active chain.
+static std::map<uint256, CBlockIndex*> mapStartupReconnectTips;
+static std::map<uint256, CBlockIndex*> mapStartupReconnect;
+static uint256 hashStartupReconnectBest;
+
+bool StartupRecoveryActive() { return fStartupRecoveryActive.load(); }
+void SetStartupRecoveryActive(bool active) { fStartupRecoveryActive.store(active); }
+
+static void RebuildStartupReconnect()
+{
+    AssertLockHeld(cs_main);
+    mapStartupReconnect.clear();
+    for (const auto& item : mapStartupReconnectTips)
+        for (CBlockIndex* p = item.second; p && !p->IsInMainChain(); p = p->pprev)
+            if (!mapStartupReconnect.insert(std::make_pair(p->GetBlockHash(), p)).second)
+                break;
+    hashStartupReconnectBest = hashBestChain;
+}
+
+bool ReadStartupBlock(CBlock& block, const CBlockIndex* pindex)
+{
+    if (!pindex || pindex->nBlockPos < 8)
+        return false;
+    try
+    {
+        CAutoFile file(OpenBlockFile(pindex->nFile, pindex->nBlockPos - 8, "rb"),
+                       SER_DISK, CLIENT_VERSION);
+        if (!file)
+            return false;
+        unsigned char magic[4];
+        unsigned int size = 0;
+        file >> FLATDATA(magic) >> size;
+        if (memcmp(magic, pchMessageStart, sizeof(magic)) != 0 ||
+            size == 0 || size > ADAPTIVE_BLOCK_CEILING)
+            return false;
+        std::vector<unsigned char> bytes(size);
+        file.read(reinterpret_cast<char*>(&bytes[0]), size);
+        CDataStream data(bytes, SER_DISK, CLIENT_VERSION);
+        data >> block;
+        return data.empty() && block.GetHash() == pindex->GetBlockHash();
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
+}
+
+bool PlanStartupRollback(CTxDB& txdb, const CBlockIndex* target)
+{
+    if (!target || target->nHeight < 0 || txdb.IsReadOnly() || txdb.IsTxnActive())
+        return error("Startup recovery : cannot record rollback target");
+    int height = -1;
+    const TxDBReadStatus status = txdb.ReadStartupRollback(height);
+    if (status == TXDB_READ_ERROR)
+        return error("Startup recovery : unreadable rollback target");
+    if (status == TXDB_READ_FOUND && height <= target->nHeight)
+        return true;
+    if (!txdb.TxnBegin())
+        return false;
+    if (!txdb.WriteStartupRollback(target->nHeight))
+    {
+        txdb.TxnAbort();
+        return false;
+    }
+    return txdb.TxnCommit(true);
+}
+
+bool VerifyAndRecoverStartupChain(std::string& strError)
+{
+    strError.clear();
+    LOCK(cs_main);
+    CTxDB txdb;
+    if (!pindexBest || IsBlockDataRepairPending() || txdb.IsTxnActive())
+    {
+        strError = "startup recovery requires readable block data";
+        return false;
+    }
+    CBlockIndex* target = NULL;
+    int height = -1;
+    const TxDBReadStatus status = txdb.ReadStartupRollback(height);
+    if (status == TXDB_READ_ERROR ||
+        (status == TXDB_READ_FOUND && (height < 0 || height > nBestHeight)))
+    {
+        strError = "invalid startup rollback target";
+        return false;
+    }
+    if (status == TXDB_READ_FOUND)
+        target = pindexBest->GetAncestor(height);
+
+    std::set<uint256> reconnectTips;
+    const TxDBReadStatus reconnectStatus = txdb.ReadStartupReconnect(reconnectTips);
+    if (reconnectStatus == TXDB_READ_ERROR)
+    {
+        strError = "unreadable startup reconnect record";
+        return false;
+    }
+    std::map<uint256, CBlockIndex*> reconnect;
+    for (const uint256& hash : reconnectTips)
+    {
+        const auto saved = mapBlockIndex.find(hash);
+        if (saved == mapBlockIndex.end() || !saved->second)
+        {
+            strError = "unreadable startup reconnect record";
+            return false;
+        }
+        reconnect.insert(*saved);
+    }
+
+    // Exercise the actual undo path in an aborted batch; restore its memory effects.
+    if (!txdb.TxnBegin())
+        return false;
+    bool ok = true;
+    CBlockIndex* inconsistent = NULL;
+    const int nVerifyFloor = std::max(1, std::min(nBestHeight - DEFAULT_CHECKBLOCKS + 1,
+                                               target ? target->nHeight : nBestHeight));
+    try
+    {
+        for (CBlockIndex* p = pindexBest; p && p->pprev &&
+             p->nHeight >= nVerifyFloor; p = p->pprev)
+        {
+            if (fRequestShutdown || fShutdown)
+            {
+                ok = false;
+                break;
+            }
+            CBlock block;
+            if (!ReadStartupBlock(block, p))
+            {
+                ok = false;
+                break;
+            }
+            std::set<uint256> skipped;
+            if (p->nHeight >= FORK_HEIGHT_DAG)
+            {
+                std::string reason;
+                if (txdb.ReadDAGSkippedTxsStatus(block, skipped, reason) != TXDB_READ_FOUND)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            unsigned int txPos = p->nBlockPos +
+                ::GetSerializeSize(CBlock(), SER_DISK, CLIENT_VERSION) -
+                2 * GetSizeOfCompactSize(0) + GetSizeOfCompactSize(block.vtx.size());
+            for (const CTransaction& tx : block.vtx)
+            {
+                const CDiskTxPos pos(p->nFile, p->nBlockPos, txPos);
+                txPos += ::GetSerializeSize(tx, SER_DISK, CLIENT_VERSION);
+                if (skipped.count(tx.GetHash()))
+                    continue;
+                CTxIndex index;
+                if (txdb.ReadTxIndexStatus(tx.GetHash(), index) != TXDB_READ_FOUND ||
+                    index.pos != pos ||
+                    index.vSpent.size() != tx.vout.size())
+                    inconsistent = p;
+                if (!tx.IsCoinBase())
+                {
+                    for (const CTxIn& input : tx.vin)
+                    {
+                        if (input.prevout.IsNull() ||
+                            (tx.nVersion == ANON_TXN_VERSION && input.IsAnonInput()))
+                            continue;
+                        CTxIndex prev;
+                        if (txdb.ReadTxIndexStatus(input.prevout.hash, prev) != TXDB_READ_FOUND ||
+                            input.prevout.n >= prev.vSpent.size() ||
+                            prev.vSpent[input.prevout.n] != pos)
+                            inconsistent = p;
+                    }
+                }
+            }
+            if (!block.DisconnectBlock(txdb, p, false))
+            {
+                ok = false;
+                break;
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        strError = strprintf("startup undo/state read failed: %s", e.what());
+        ok = false;
+    }
+    catch (...)
+    {
+        strError = "startup undo/state read failed";
+        ok = false;
+    }
+    txdb.TxnAbort();
+    if (!g_finalityTracker.RestoreCommittedStateAfterAbort())
+        ok = false;
+    if (!ok)
+    {
+        if (strError.empty())
+            strError = "startup undo/state verification failed; retained state cannot be safely disconnected";
+        return false;
+    }
+    if (inconsistent && (!target || inconsistent->pprev->nHeight < target->nHeight))
+    {
+        target = inconsistent->pprev;
+        if (!PlanStartupRollback(txdb, target))
+            return false;
+    }
+    if (target && pindexBest->nHeight >= FORK_HEIGHT_FINALITY)
+    {
+        int nFinal = 0, nLatch = 0, nEpoch = 0;
+        if (CheckReorgAgainstFinality(pindexBest->nHeight, pindexBest,
+                                      nFinal, nLatch, nEpoch) != REORG_FINALITY_ALLOW)
+        {
+            strError = "startup recovery cannot resolve the finalized anchor";
+            return false;
+        }
+        if (target->nHeight < nFinal)
+        {
+            if (inconsistent && inconsistent->nHeight <= nFinal)
+            {
+                strError = "startup state is inconsistent at or below the finalized anchor; resync required";
+                return false;
+            }
+            // Repaired bodies with consistent retained state need no finalized rollback.
+            target = pindexBest->GetAncestor(nFinal);
+        }
+    }
+    if (!target)
+    {
+        mapStartupReconnectTips.swap(reconnect);
+        RebuildStartupReconnect();
+        nLastBlockDataRepairAsk = 0;
+        return true;
+    }
+    if (target != pindexBest)
+    {
+        reconnectTips.insert(pindexBest->GetBlockHash());
+        reconnect.insert(std::make_pair(pindexBest->GetBlockHash(), pindexBest));
+    }
+
+    CBlock block;
+    if (!ReadStartupBlock(block, target) || !block.CheckBlock(true, true, false))
+    {
+        strError = "startup rollback boundary is unreadable";
+        return false;
+    }
+    // Keep the peer-fetch plan across another crash or an offline clean stop.
+    if (!txdb.TxnBegin())
+        return false;
+    if (!txdb.WriteStartupRollback(target->nHeight) ||
+        !txdb.WriteStartupReconnect(reconnectTips))
+    {
+        txdb.TxnAbort();
+        return false;
+    }
+    if (!txdb.TxnCommit(true))
+        return false;
+    if (target != pindexBest && !block.SetBestChain(txdb, target))
+    {
+        strError = "startup rollback could not commit";
+        return false;
+    }
+    if (!txdb.TxnBegin())
+        return false;
+    if (!txdb.EraseStartupRollback())
+    {
+        txdb.TxnAbort();
+        return false;
+    }
+    if (!txdb.TxnCommit(true))
+        return false;
+    mapStartupReconnectTips.swap(reconnect);
+    RebuildStartupReconnect();
+    nLastBlockDataRepairAsk = 0;
+    printf("Startup recovery : rolled back to height %d\n", nBestHeight);
+    return true;
+}
 
 bool BlockDataPresent(const CBlockIndex* pindex)
 {
@@ -18945,19 +19221,54 @@ bool IsBlockDataRepairPending()
 void RequestBlockDataRepair(CNode* pto)
 {
     TRY_LOCK(cs_main, lockMain);
-    if (!lockMain || mapBlockDataRepair.empty() || !pto->fSuccessfullyConnected)
+    if (!lockMain || !pto->fSuccessfullyConnected)
+        return;
+    if (!StartupRecoveryActive())
+    {
+        std::set<uint256> pending;
+        for (const auto& item : mapStartupReconnectTips)
+            if (!item.second->IsInMainChain())
+                pending.insert(item.first);
+        if (pending.size() != mapStartupReconnectTips.size())
+        {
+            CTxDB txdb;
+            if (txdb.TxnBegin())
+            {
+                if (!txdb.WriteStartupReconnect(pending))
+                    txdb.TxnAbort();
+                else if (txdb.TxnCommit(true))
+                {
+                    for (auto it = mapStartupReconnectTips.begin(); it != mapStartupReconnectTips.end(); )
+                        if (!pending.count(it->first))
+                            it = mapStartupReconnectTips.erase(it);
+                        else
+                            ++it;
+                    RebuildStartupReconnect();
+                }
+            }
+        }
+        if (hashStartupReconnectBest != hashBestChain)
+            RebuildStartupReconnect();
+    }
+    const auto& requests = mapBlockDataRepair.empty() ? mapStartupReconnectTips : mapBlockDataRepair;
+    if (requests.empty() || (StartupRecoveryActive() && mapBlockDataRepair.empty()))
         return;
     // One peer every 30 s.
     if (GetTime() - nLastBlockDataRepairAsk < 30)
         return;
     nLastBlockDataRepairAsk = GetTime();
     std::vector<CInv> vInv;
-    for (const auto& item : mapBlockDataRepair)
+    for (const auto& item : requests)
     {
+        if (mapBlockDataRepair.empty() &&
+            (item.second->IsInMainChain() || item.second->nChainTrust <= nBestChainTrust))
+            continue;
         vInv.push_back(CInv(MSG_BLOCK, item.first));
         if (vInv.size() >= 1000)
             break;
     }
+    if (vInv.empty())
+        return;
     printf("Requesting %u blocks for data repair from %s\n",
            (unsigned int)vInv.size(), pto->addrName.c_str());
     pto->PushMessage("getdata", vInv);
@@ -18967,8 +19278,10 @@ void RequestBlockDataRepair(CNode* pto)
 static bool RepairBlockData(const CBlock& block, CBlockIndex* pindex)
 {
     AssertLockHeld(cs_main);
+    if (pindex->nBlockPos < 8)
+        return error("RepairBlockData() : invalid block position");
     const uint256 hash = pindex->GetBlockHash();
-    if (block.BuildMerkleTree() != block.hashMerkleRoot)
+    if (block.GetHash() != hash || !block.CheckBlock(true, true, false))
         return error("RepairBlockData() : merkle root mismatch for %s", hash.ToString().substr(0,20).c_str());
     // nSize is the network serialization.
     const unsigned int nNetSize = ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
@@ -18977,7 +19290,10 @@ static bool RepairBlockData(const CBlock& block, CBlockIndex* pindex)
                      hash.ToString().substr(0,20).c_str(), nNetSize, pindex->nSize);
     const unsigned int nSize = ::GetSerializeSize(block, SER_DISK, CLIENT_VERSION);
     {
-        CAutoFile fileout = CAutoFile(OpenBlockFile(pindex->nFile, 0, "rb+"), SER_DISK, CLIENT_VERSION);
+        FILE* output = OpenBlockFile(pindex->nFile, 0, "rb+");
+        if (!output && !fs::exists(GetDataDir() / strprintf("blk%04u.dat", pindex->nFile)))
+            output = OpenBlockFile(pindex->nFile, 0, "wb+");
+        CAutoFile fileout(output, SER_DISK, CLIENT_VERSION);
         if (!fileout)
             return error("RepairBlockData() : cannot open block file %u", pindex->nFile);
         if (fseek(fileout, pindex->nBlockPos - 8, SEEK_SET) != 0)
@@ -18987,20 +19303,13 @@ static bool RepairBlockData(const CBlock& block, CBlockIndex* pindex)
         NoteBlockFileWrite(pindex->nFile, FileCommit(fileout));
     }
     CBlock check;
-    if (!check.ReadFromDisk(pindex) || check.GetHash() != hash)
+    if (!ReadStartupBlock(check, pindex))
         return error("RepairBlockData() : %s is still unreadable after the rewrite", hash.ToString().substr(0,20).c_str());
     mapBlockDataRepair.erase(hash);
     printf("Repaired block data at height %d; %u left\n",
            pindex->nHeight, (unsigned int)mapBlockDataRepair.size());
     if (mapBlockDataRepair.empty())
-    {
-        // Startup skipped the checks that read these blocks; a restart runs them.
-        const std::string strMessage = _("Innova repaired block data that an unexpected shutdown "
-                                         "left incomplete. Start Innova again to finish loading.");
-        printf("Block data repair complete; shutting down for a restart\n");
-        uiInterface.ThreadSafeMessageBox(strMessage, "Innova", CClientUIInterface::OK | CClientUIInterface::ICON_INFORMATION | CClientUIInterface::MODAL);
-        StartShutdown();
-    }
+        printf("Block data repair complete; continuing startup\n");
     return true;
 }
 
@@ -19029,6 +19338,24 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
             return RepairBlockData(*pblock, itRepair->second);
         // Hold new blocks until the repair is done.
         return error("ProcessBlock() : block data repair pending, deferring %s", hash.ToString().substr(0,20).c_str());
+    }
+    if (StartupRecoveryActive() && pfrom != NULL)
+        return false;
+    if (!mapStartupReconnectTips.empty() && hashStartupReconnectBest != hashBestChain)
+        RebuildStartupReconnect();
+    auto reconnect = mapStartupReconnect.find(hash);
+    if (reconnect != mapStartupReconnect.end())
+    {
+        CBlockIndex* p = reconnect->second;
+        if (p->IsInvalid())
+            return error("ProcessBlock() : startup reconnect block %s is marked failed/invalid",
+                         hash.ToString().substr(0,20).c_str());
+        if (p->IsInMainChain() || p->nChainTrust <= nBestChainTrust)
+            return true;
+        CTxDB txdb;
+        if (!pblock->CheckBlock(true, true, false) || !pblock->SetBestChain(txdb, p))
+            return false;
+        return true;
     }
     if (mapBlockIndex.count(hash))
         return error("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str());
@@ -19941,7 +20268,7 @@ static bool ImportFrameIsIndexedGenesis(const CBlock& block)
            block.GetHash() == GetGenesisBlockHash();
 }
 
-bool LoadExternalBlockFile(FILE* fileIn)
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly)
 {
     int64_t nStart = GetTimeMillis();
 
@@ -19952,7 +20279,8 @@ bool LoadExternalBlockFile(FILE* fileIn)
         LOCK(cs_main);
         CAutoFile blkdat(fileIn, SER_DISK, CLIENT_VERSION);
         unsigned int nPos = 0;
-        while (nPos != (unsigned int)-1 && blkdat.good() && !fRequestShutdown)
+        while (nPos != (unsigned int)-1 && blkdat.good() && !fRequestShutdown &&
+               (!fRepairOnly || IsBlockDataRepairPending()))
         {
             unsigned char pchData[65536];
             do {
@@ -19994,6 +20322,8 @@ bool LoadExternalBlockFile(FILE* fileIn)
                 CBlock block;
                 blkdat >> block;
                 nPos += 4 + nSize;      // advance regardless of accept/reject
+                if (fRepairOnly && !IsBlockDataRepairQueued(block.GetHash()))
+                    continue;
                 if (ProcessBlock(NULL, &block))
                     nLoaded++;
                 else if (ImportFrameIsIndexedGenesis(block))
@@ -20530,6 +20860,22 @@ void PrecheckHeaders(const std::vector<CBlock>& vHeaders, std::vector<uint256>& 
 
 bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, int64_t nTimeReceived)
 {
+    if (StartupRecoveryActive())
+    {
+        if (strCommand == "block")
+        {
+            if (pfrom->nVersion == 0)
+                return false;
+            CBlock block;
+            vRecv >> block;
+            LOCK(cs_main);
+            auto it = mapBlockDataRepair.find(block.GetHash());
+            return it == mapBlockDataRepair.end() || RepairBlockData(block, it->second);
+        }
+        if (strCommand != "version" && strCommand != "verack" &&
+            strCommand != "ping" && strCommand != "pong" && strCommand != "getdata")
+            return true;
+    }
     RandAddSeedPerfmon();
     if (fDebugNet)
         printf("received: %s (%" PRIszu" bytes)\n", strCommand.c_str(), vRecv.size());
@@ -22015,6 +22361,8 @@ bool ProcessMessages(CNode* pfrom)
 // SendMessages under cs_vSend (inverts the cs_vNodes -> cs_vSend order).
 void SendMessagesGlobal()
 {
+    if (StartupRecoveryActive())
+        return;
     TRY_LOCK(cs_main, lockMain);
     if (!lockMain)
         return;
@@ -22062,6 +22410,8 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         return true;
 
     RequestBlockDataRepair(pto);
+    if (StartupRecoveryActive())
+        return true;
     SendDAGHeadersRequest(pto);
 
     bool pingSend = false;

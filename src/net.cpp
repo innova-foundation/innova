@@ -3110,10 +3110,16 @@ void StartTor(void* parg)
 }
 #endif
 
+bool StartStakeMiner()
+{
+    return !GetBoolArg("-staking", true) || NewThread(ThreadStakeMiner, pwalletMain);
+}
+
 void StartNode(void* parg)
 {
     // Make this thread recognisable as the startup thread
     RenameThread("innova-start");
+    const bool fRepairOnly = StartupRecoveryActive();
 
     int64_t nStart = GetTimeMillis();
     // Attempt to find any banned nodes via our banlist.dat
@@ -3194,10 +3200,10 @@ void StartNode(void* parg)
         printf("Error; NewThread(ThreadDumpAddress) failed\n");
 
     // Mine proof-of-stake blocks in the background
-    if (!GetBoolArg("-staking", true))
+    if (!GetBoolArg("-staking", true) || fRepairOnly)
         printf("Staking disabled\n");
     else
-        if (!NewThread(ThreadStakeMiner, pwalletMain))
+        if (!StartStakeMiner())
             printf("Error: NewThread(ThreadStakeMiner) failed\n");
 
     // Dump network addresses and bans upon bootup

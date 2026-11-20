@@ -341,7 +341,6 @@ TEST_OBJS= \
     obj/test/nyx_ui_tests.o \
     obj/test/base64_tests.o \
     obj/test/getarg_tests.o \
-    obj/test/reorg_robustness_tests.o \
     obj/test/mruset_tests.o \
     obj/test/netbase_tests.o \
     obj/test/ringsig_tests.o \
@@ -488,7 +487,8 @@ obj/test/idag_connect_rule_tests.o obj/test/iv5_privacy_coverage_tests.o \
     obj/test/mempool_rbf_tests.o \
     obj/test/migration_exempt_tests.o \
     obj/test/dagheaders_tests.o \
-    obj/test/sync_ibd_tests.o
+    obj/test/sync_ibd_tests.o \
+    obj/test/reorg_robustness_tests.o
 
 # The suite reads its JSON vectors from src/test/data.  Compiling the absolute
 # path in keeps that resolution independent of the caller's working directory.
