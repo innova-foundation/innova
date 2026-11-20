@@ -539,9 +539,6 @@ static const CRPCCommand vRPCCommands[] =
 
     /* Cold Staking Delegation Commands (NullStake V3) */
     { "n_delegatestake",        &n_delegatestake,        false,  true },
-    { "z_mintmofncoldstake",    &z_mintmofncoldstake,    false,  true },
-    { "z_reclaimmofncoldstake", &z_reclaimmofncoldstake, false,  true },
-    { "n_newmofnmemberkey",     &n_newmofnmemberkey,     false,  true },
     { "n_importdelegation",     &n_importdelegation,     false,  true },
     { "n_revokecoldstake",      &n_revokecoldstake,      false,  true },
     { "n_coldstakeinfo",        &n_coldstakeinfo,        true,   false },
@@ -1744,9 +1741,6 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "z_iv5unshield"         && n > 1) ConvertTo<double>(params[1]);
     if (strMethod == "z_send"                && n > 2) ConvertTo<double>(params[2]);
     if (strMethod == "z_send"                && n > 3) ConvertTo<int64_t>(params[3]);
-    if (strMethod == "z_mintmofncoldstake"   && n > 1) ConvertTo<double>(params[1]);
-    if (strMethod == "z_mintmofncoldstake"   && n > 3) ConvertTo<json_spirit::Array>(params[3]);
-    if (strMethod == "z_mintmofncoldstake"   && n > 4) ConvertTo<int64_t>(params[4]);
     if (strMethod == "n_delegatestake"       && n > 1) ConvertTo<double>(params[1]);
 
 

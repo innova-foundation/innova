@@ -940,49 +940,6 @@ inline int GetForkHeightTallyGovernance()
 }
 #define FORK_HEIGHT_TALLY_GOVERNANCE (GetForkHeightTallyGovernance())
 
-// M-of-N cold-staking gates, off the public ladder: they return the sentinel off regtest
-// so the guarded paths fail closed.
-
-// Half-aggregated Schnorr M-of-N shielded cold staking (public-signer tier).
-inline int GetForkHeightNullStakeDelegSet()
-{
-    extern bool fRegTest;
-    if (fRegTest) return 12;
-    return PRIVACY_VNEXT_HEIGHT_UNSET;
-}
-#define FORK_HEIGHT_NULLSTAKE_DELEGSET (GetForkHeightNullStakeDelegSet())
-
-// Owner-override reclaim of an idle M-of-N cold-stake note.
-inline int GetForkHeightNullStakeReclaim()
-{
-    extern bool fRegTest;
-    if (fRegTest) return 12;
-    return PRIVACY_VNEXT_HEIGHT_UNSET;
-}
-#define FORK_HEIGHT_NULLSTAKE_RECLAIM (GetForkHeightNullStakeReclaim())
-
-// ZK-hidden-signer M-of-N tier (NULLSTAKE_AUTHMODE_B2C_HIDDEN). Must be
-// >= FORK_HEIGHT_NULLSTAKE_DELEGSET. Gated at the consensus call sites, not the verifier.
-inline int GetForkHeightNullStakeB2C()
-{
-    extern bool fRegTest;
-    if (fRegTest) return 14;         // > DELEGSET(12), so e2e can exercise pre/post-B2C with one 2006 note
-    return PRIVACY_VNEXT_HEIGHT_UNSET;
-}
-#define FORK_HEIGHT_NULLSTAKE_B2C (GetForkHeightNullStakeB2C())
-
-// Blocks a spent cv3 leaf must sit un-restaked before an owner reclaim. Must exceed
-// the realistic re-stake interval and be >> MIN_SHIELDED_SPEND_DEPTH. Only regtest reaches it.
-inline int GetReclaimTimelock()
-{
-    extern bool fRegTest;
-    extern bool fTestNet;
-    if (fRegTest) return 20;         // short for regtest e2e
-    if (fTestNet) return 720;
-    return 43200;
-}
-#define RECLAIM_TIMELOCK (GetReclaimTimelock())
-
 // Compile-time target spacing for persisted or consensus-adjacent code: nTargetSpacing is
 // reassigned on regtest. Keep PRE_DAG_TARGET_SPACING in sync with its init value.
 static const int64_t PRE_DAG_TARGET_SPACING = 15;
@@ -2050,8 +2007,8 @@ public:
     // NullStake V3 coinstake — only for SHIELDED_TX_VERSION_NULLSTAKE_COLD
     CNullStakeKernelProofV3 nullstakeProofV3;
 
-    // Owner reclaim — only for SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM
-    CNullStakeReclaimAuth reclaimAuth;
+    // Stored retired version-2007 fields.
+    CRetiredNullStakeReclaimAuth retiredReclaimAuth;
 
     // Denial-of-service detection:
     mutable int nDoS;
@@ -2079,8 +2036,8 @@ public:
         if (this->nVersion == SHIELDED_TX_VERSION || this->nVersion == SHIELDED_TX_VERSION_DSP_PROTOTYPE
             || this->nVersion == SHIELDED_TX_VERSION_FCMP || this->nVersion == SHIELDED_TX_VERSION_NULLSTAKE
             || this->nVersion == SHIELDED_TX_VERSION_NULLSTAKE_V2 || this->nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD
-            || this->nVersion == SHIELDED_TX_VERSION_MOFN_MINT
-            || this->nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM)
+            || this->nVersion == SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT
+            || this->nVersion == SHIELDED_TX_VERSION_RETIRED_RECLAIM)
         {
             bool fVNextEnvelope = false;
             if (fRead)
@@ -2145,20 +2102,18 @@ public:
                         nType, nVersion, ser_action);
                 }
             }
-            // M-of-N mint output extension (version-gated, like the DSP fields): a per-output
-            // type marker; marked outputs additionally carry the fresh value commitment Vv and the
-            // 97-byte Okamoto (G,J) link. Existing shielded versions are byte-for-byte unchanged.
-            if (this->nVersion == SHIELDED_TX_VERSION_MOFN_MINT)
+            // Stored version-2006 extension; keep its original bytes.
+            if (this->nVersion == SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT)
             {
                 for (size_t i = 0; i < vShieldedOutput.size(); i++)
                 {
-                    READWRITE(vShieldedOutput[i].nMofNType);
-                    if (vShieldedOutput[i].nMofNType == 1)
+                    READWRITE(vShieldedOutput[i].nRetiredMintType);
+                    if (vShieldedOutput[i].nRetiredMintType == 1)
                     {
-                        READWRITE(vShieldedOutput[i].valueCommitmentVv);
+                        READWRITE(vShieldedOutput[i].retiredMintValueCommitment);
                         nSerSize += ::SerReadWriteLimitedVector(
-                            s, pthis->vShieldedOutput[i].vchMofNLink,
-                            NULLSTAKE_MOFN_MINTLINK_SIZE,
+                            s, pthis->vShieldedOutput[i].vchRetiredMintLink,
+                            RETIRED_NULLSTAKE_MINT_LINK_SIZE,
                             nType, nVersion, ser_action);
                     }
                 }
@@ -2179,10 +2134,10 @@ public:
             {
                 READWRITE(nullstakeProofV3);
             }
-            // Owner reclaim authorization (version 2007)
-            if (this->nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM)
+            // Stored retired version-2007 fields.
+            if (this->nVersion == SHIELDED_TX_VERSION_RETIRED_RECLAIM)
             {
-                READWRITE(reclaimAuth);
+                READWRITE(retiredReclaimAuth);
             }
             }
         }
@@ -2226,8 +2181,8 @@ public:
         if (nVersion == SHIELDED_TX_VERSION || nVersion == SHIELDED_TX_VERSION_DSP_PROTOTYPE
             || nVersion == SHIELDED_TX_VERSION_FCMP || nVersion == SHIELDED_TX_VERSION_NULLSTAKE
             || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_V2 || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD
-            || nVersion == SHIELDED_TX_VERSION_MOFN_MINT
-            || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM)
+            || nVersion == SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT
+            || nVersion == SHIELDED_TX_VERSION_RETIRED_RECLAIM)
         {
             ss << (unsigned int)vShieldedSpend.size();
             for (size_t i = 0; i < vShieldedSpend.size(); i++)
@@ -2270,23 +2225,12 @@ public:
                     ss << vShieldedOutput[i].vchPlaintextBlind;
                     ss << vShieldedOutput[i].vchRecipientScript;
                 }
-                // M-of-N mint fields committed to the binding-sig hash: without this an
-                // in-flight adversary could re-randomize cv3/Vv/link and permanently brick the note.
-                if (nVersion == SHIELDED_TX_VERSION_MOFN_MINT)
-                {
-                    ss << vShieldedOutput[i].nMofNType;
-                    if (vShieldedOutput[i].nMofNType == 1)
-                    {
-                        ss << vShieldedOutput[i].valueCommitmentVv;
-                        ss << vShieldedOutput[i].vchMofNLink;
-                    }
-                }
             }
             ss << nValueBalance;
             if (nVersion == SHIELDED_TX_VERSION_DSP_PROTOTYPE || nVersion == SHIELDED_TX_VERSION_FCMP
                 || nVersion == SHIELDED_TX_VERSION_NULLSTAKE || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_V2
-                || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD || nVersion == SHIELDED_TX_VERSION_MOFN_MINT
-                || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM)
+                || nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD || nVersion == SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT
+                || nVersion == SHIELDED_TX_VERSION_RETIRED_RECLAIM)
                 ss << nPrivacyMode;
             // NullStake V1 coinstake proof committed to binding sig hash
             if (nVersion == SHIELDED_TX_VERSION_NULLSTAKE)
@@ -2297,11 +2241,6 @@ public:
             // NullStake V3 coinstake proof committed to binding sig hash
             if (nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD)
                 ss << nullstakeProofV3;
-            // The reclaim authorization (set + M + owner + delegationHash) is committed
-            // here so the owner spend-auth signature (rk == vchPkOwner) binds the revealed set/owner and
-            // cannot be re-targeted; vchRk / vchSpendAuthSig themselves are deliberately NOT in the sighash.
-            if (nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM)
-                ss << reclaimAuth;
             // Deliberately omit bindingSig
         }
         return ss.GetHash();
@@ -2385,12 +2324,15 @@ public:
                 privacyVNext.IsPresent());
     }
 
-    // An owner-override reclaim of an idle M-of-N cold-stake note. NOT a coinstake
-    // (deliberately excluded from IsCoinStake), so fValidatedCoinstake is always false for it.
-    bool IsMofNReclaim() const
+    // Retired legacy forms stay classified as shielded and fail closed. IV5
+    // envelopes using historical version aliases do not carry these fields.
+    bool IsRetiredNullStake() const
     {
-        return nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM &&
-               !privacyVNext.IsPresent();
+        return IsShielded() &&
+               (nVersion == SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT ||
+                nVersion == SHIELDED_TX_VERSION_RETIRED_RECLAIM ||
+                (nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD &&
+                 nullstakeProofV3.nThresholdM != 0));
     }
 
     bool IsDSP() const

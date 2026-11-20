@@ -73,8 +73,8 @@ enum DeserializeTarget
     DESERIALIZE_NULLSTAKE_V1,
     DESERIALIZE_NULLSTAKE_V2,
     DESERIALIZE_NULLSTAKE_V3,
-    DESERIALIZE_NULLSTAKE_RECLAIM,
-    DESERIALIZE_NULLSTAKE_HIDDEN_AUTH,
+    DESERIALIZE_RETIRED_NULLSTAKE_RECLAIM,
+    DESERIALIZE_RETIRED_NULLSTAKE_HIDDEN_AUTH,
     DESERIALIZE_TARGET_COUNT
 };
 
@@ -136,11 +136,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     case DESERIALIZE_NULLSTAKE_V3:
         (void)TryDeserializeEnvelope<CNullStakeKernelProofV3>(payload, payloadSize);
         break;
-    case DESERIALIZE_NULLSTAKE_RECLAIM:
-        (void)TryDeserializeEnvelope<CNullStakeReclaimAuth>(payload, payloadSize);
+    case DESERIALIZE_RETIRED_NULLSTAKE_RECLAIM:
+        (void)TryDeserializeEnvelope<CRetiredNullStakeReclaimAuth>(payload, payloadSize);
         break;
-    case DESERIALIZE_NULLSTAKE_HIDDEN_AUTH:
-        (void)TryDeserializeEnvelope<CNullStakeMofNHiddenAuthProof>(payload, payloadSize);
+    case DESERIALIZE_RETIRED_NULLSTAKE_HIDDEN_AUTH:
+        (void)TryDeserializeEnvelope<CRetiredNullStakeHiddenAuth>(payload, payloadSize);
         break;
     }
 

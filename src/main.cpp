@@ -121,116 +121,6 @@ static bool CheckShieldedAnonSetChainState(
     return true;
 }
 
-// The value commitment used for the binding signature + value balance:
-// the fresh 2-generator Vv for a 2006 M-of-N mint output, cv_plain_out for a 2005 M-of-N cold-stake
-// coinstake re-mint, the raw cv otherwise -- see MofNOutputBindingCommitment below.
-
-// True when this shielded tx is a kernel-validated M-of-N cold-stake coinstake (vtx[1] of a PoS
-// block, identified by the position-only fValidatedCoinstake flag -- NEVER tx shape). Its staked-note
-// SPEND and ALL its re-minted OUTPUTS are bound to the single public delegation D =
-// nullstakeProofV3.delegationHash (3c.2 principal-continuity: no value can leave the owner-bound D).
-static inline bool IsMofNColdCoinstake(const CTransaction& tx, bool fValidatedCoinstake)
-{
-    return fValidatedCoinstake
-        && tx.nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD
-        && tx.nullstakeProofV3.nThresholdM > 0;
-}
-
-// The 2-generator value commitment for a shielded OUTPUT in the binding signature / value balance:
-//   - a 2006 M-of-N mint output      -> its fresh Vv;
-//   - a 2005 M-of-N coinstake re-mint -> cv_plain_out = cv3 - D*J (3c.2: forces every re-minted output
-//       under the owner-bound D; a wrong D leaves a J residual the range proof rejects, and the J terms
-//       cancel the spend-side cv_plain so the homomorphic balance stays exact);
-//   - any ordinary output             -> the raw cv.
-// NEVER feed a 3-generator cv3 into the binding sig (its delegationHash*J residual breaks conservation).
-static bool MofNOutputBindingCommitment(const CTransaction& tx, size_t i, bool fValidatedCoinstake,
-                                        CPedersenCommitment& cvOut)
-{
-    const CShieldedOutputDescription& o = tx.vShieldedOutput[i];
-    if (o.IsMofNMint())
-    {
-        cvOut = o.valueCommitmentVv;
-        return true;
-    }
-    if (IsMofNColdCoinstake(tx, fValidatedCoinstake))
-        return NullStakeMofNDeriveValueCommitment(o.cv, tx.nullstakeProofV3.delegationHash, cvOut);
-    cvOut = o.cv;
-    return true;
-}
-
-// The 2-generator VALUE commitment for a shielded SPEND. For the staked note of an
-// M-of-N cold-stake coinstake (vtx[1].vShieldedSpend[0]) it is cv_plain = cv3 - delegationHash*J; for
-// every other spend it is the raw cv. The value-based spend checks (range proof, nullifier-binding,
-// binding signature) use this; the MEMBERSHIP proofs (FCMP, Lelantus) MUST keep the raw cv3 leaf, and
-// the spend-auth sig is cv-independent. The carve-out is gated ONLY by the kernel-validated position
-// (fValidatedCoinstake, set only for vtx[1] of a PoS block), the cold-stake version, nThresholdM>0,
-// and i==0 -- NEVER by tx shape. cv3 is pinned by the FCMP membership proof, so a wrong delegationHash
-// leaves a J residual that every value check over cv_plain rejects (self-enforcing, fail-closed).
-static bool MofNSpendValueCommitment(const CTransaction& tx, size_t i, bool fValidatedCoinstake,
-                                     CPedersenCommitment& cvValueOut)
-{
-    cvValueOut = tx.vShieldedSpend[i].cv;
-    if (fValidatedCoinstake
-        && tx.nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD
-        && tx.nullstakeProofV3.nThresholdM > 0
-        && i == 0)
-    {
-        return NullStakeMofNDeriveValueCommitment(tx.vShieldedSpend[i].cv,
-                                                  tx.nullstakeProofV3.delegationHash, cvValueOut);
-    }
-    // An owner reclaim (an ordinary tx, never fValidatedCoinstake) spends the idle cv3
-    // note at spend[0] via the SAME cv_plain = cv3 - D*J derivation, using the reclaim's delegationHash.
-    // This branch is reachable only once ConnectInputs's reclaim gates (D recompute, rk==owner + the
-    // mandatory owner spend-auth sig, and the inactivity timelock) have passed.
-    if (tx.nVersion == SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM && i == 0)
-    {
-        return NullStakeMofNDeriveValueCommitment(tx.vShieldedSpend[i].cv,
-                                                  tx.reclaimAuth.delegationHash, cvValueOut);
-    }
-    return true;
-}
-
-// Validate the M-of-N mint extension on one shielded output.
-// Sets fIsMofN. For an M-of-N output it runs the two value-binding checks (range over Vv + the
-// mandatory (G,J) link cv3<->Vv); the caller must NOT also run the normal range/plaintext path on
-// such an output (it would run over cv3 and fail). For a normal output it only enforces that no
-// M-of-N fields are present. Returns false (with strErr) on any malformed or failed M-of-N output.
-static bool CheckMofNMintOutput(const CTransaction& tx, size_t i, bool fHideAmount,
-                                int nHeight, bool& fIsMofN, std::string& strErr)
-{
-    const CShieldedOutputDescription& o = tx.vShieldedOutput[i];
-    fIsMofN = false;
-
-    // The M-of-N fields (marker, Vv, link) are serialized ONLY for marker==1 outputs of a MOFN_MINT
-    // tx; in every other case they hold construction defaults that never reach the wire, so nMofNType
-    // is the only authoritative signal. (A default CPedersenCommitment is a 33-zero point, NOT empty,
-    // so an emptiness test on valueCommitmentVv is not a reliable "absent" check.)
-    if (tx.nVersion != SHIELDED_TX_VERSION_MOFN_MINT)
-    {
-        if (o.nMofNType != 0)
-        { strErr = "M-of-N marker on a non-mint tx version"; return false; }
-        return true;
-    }
-
-    if (o.nMofNType == 0)
-        return true;   // ordinary output inside a mint tx; carries no wire-level M-of-N data
-    if (o.nMofNType != 1) { strErr = "invalid M-of-N output marker"; return false; }
-
-    fIsMofN = true;
-    if (nHeight < FORK_HEIGHT_NULLSTAKE_DELEGSET)                                       // INV-9
-    { strErr = "M-of-N mint output before DELEGSET fork height"; return false; }
-    if (!fHideAmount || o.nPlaintextValue != -1 || !o.vchPlaintextBlind.empty())
-    { strErr = "M-of-N mint output must be hidden-amount"; return false; }
-    if (o.cv.vchCommitment.size() != 33 || o.valueCommitmentVv.vchCommitment.size() != 33 ||
-        o.vchMofNLink.size() != NULLSTAKE_MOFN_MINTLINK_SIZE)                           // shape
-    { strErr = "M-of-N mint output malformed shape"; return false; }
-    if (!VerifyBulletproofRangeProof(o.valueCommitmentVv, o.rangeProof))                // range
-    { strErr = "M-of-N mint Vv range proof failed"; return false; }
-    if (!VerifyNullStakeMofNMintLink(o.cv, o.valueCommitmentVv, o.vchMofNLink))         // MANDATORY
-    { strErr = "M-of-N mint (G,J) value-binding link failed"; return false; }
-    return true;
-}
-
 //
 // Global state
 //
@@ -2084,6 +1974,9 @@ bool CTransaction::CheckTransaction() const
         return DoS(100, error("CTransaction::CheckTransaction() : legacy shielded transaction version %d is disabled on public networks",
                               nVersion));
 
+    if (IsRetiredNullStake())
+        return DoS(100, error("CTransaction::CheckTransaction() : retired NullStake encoding"));
+
     // Basic checks that don't depend on any context
     if (vin.empty() && !IsShielded() && !IsPrivacyVNext())
         return DoS(10, error("CTransaction::CheckTransaction() : vin empty"));
@@ -2184,10 +2077,12 @@ bool CTransaction::CheckTransaction() const
 
         for (const CShieldedOutputDescription& output : vShieldedOutput)
         {
-            if (output.vchMofNLink.size() > NULLSTAKE_MOFN_MINTLINK_SIZE)
-                return DoS(100, error("CTransaction::CheckTransaction() : shielded output M-of-N link too large (%u > %u)",
-                                      (unsigned int)output.vchMofNLink.size(),
-                                      (unsigned int)NULLSTAKE_MOFN_MINTLINK_SIZE));
+            if (output.nRetiredMintType != 0)
+                return DoS(100, error("CTransaction::CheckTransaction() : retired shielded output extension"));
+            if (output.vchRetiredMintLink.size() > RETIRED_NULLSTAKE_MINT_LINK_SIZE)
+                return DoS(100, error("CTransaction::CheckTransaction() : retired shielded output link too large (%u > %u)",
+                                      (unsigned int)output.vchRetiredMintLink.size(),
+                                      (unsigned int)RETIRED_NULLSTAKE_MINT_LINK_SIZE));
         }
 
         if (nValueBalance < -MAX_MONEY || nValueBalance > MAX_MONEY)
@@ -4447,12 +4342,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
 
                     for (size_t i = 0; i < tx.vShieldedSpend.size(); i++)
                     {
-                        // An owner reclaim (2007) spends a 3-generator cv3 leaf; its value proofs verify over
-                        // cv_plain = cv3 - D*J, as in ConnectInputs. Other spends use the raw commitment. The
-                        // reclaim gates are still enforced by ConnectInputs.
-                        CPedersenCommitment cvSpendValue;
-                        if (!MofNSpendValueCommitment(tx, i, false, cvSpendValue))
-                            return error("CTxMemPool::accept() : shielded spend %d value commitment derivation failed", (int)i);
+                        const CPedersenCommitment& cvSpendValue = tx.vShieldedSpend[i].cv;
 
                         if (fHideAmount)
                         {
@@ -4532,11 +4422,6 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
                         printf("CTxMemPool::accept() : verifying output proofs\n");
                     for (size_t i = 0; i < tx.vShieldedOutput.size(); i++)
                     {
-                        bool fIsMofN = false; std::string strMofN;
-                        if (!CheckMofNMintOutput(tx, i, fHideAmount, nBestHeight + 1, fIsMofN, strMofN))
-                            return error("CTxMemPool::accept() : shielded output %d: %s", (int)i, strMofN.c_str());
-                        if (fIsMofN)
-                            continue;   // value bound by range-over-Vv + the (G,J) link (CheckMofNMintOutput)
                         if (fHideAmount)
                         {
                             if (!VerifyBulletproofRangeProof(tx.vShieldedOutput[i].cv, tx.vShieldedOutput[i].rangeProof))
@@ -4573,16 +4458,12 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
                         std::vector<CPedersenCommitment> vInCommits, vOutCommits;
                         for (size_t i = 0; i < tx.vShieldedSpend.size(); i++)
                         {
-                            CPedersenCommitment cvIn;   // cv_plain for a 2007 reclaim spend[0] (mirror ConnectInputs); cv otherwise
-                            if (!MofNSpendValueCommitment(tx, i, false, cvIn))
-                                return error("CTxMemPool::accept() : shielded spend %d value commitment derivation failed", (int)i);
+                            const CPedersenCommitment& cvIn = tx.vShieldedSpend[i].cv;
                             vInCommits.push_back(cvIn);
                         }
                         for (size_t i = 0; i < tx.vShieldedOutput.size(); i++)
                         {
-                            CPedersenCommitment cvOut;   // Vv for a 2006 M-of-N mint output; cv otherwise
-                            if (!MofNOutputBindingCommitment(tx, i, false, cvOut))
-                                return error("CTxMemPool::accept() : M-of-N output %d value commitment derivation failed", (int)i);
+                            const CPedersenCommitment& cvOut = tx.vShieldedOutput[i].cv;
                             vOutCommits.push_back(cvOut);
                         }
 
@@ -9321,6 +9202,8 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
              IsBoundaryAActiveAtHeight(nInclusionHeight)))
             return DoS(100, error("ConnectInputs() : legacy shielded transaction version %d is disabled in this network/era",
                                   nVersion));
+        if (IsRetiredNullStake())
+            return DoS(100, error("ConnectInputs() : retired NullStake encoding"));
         if (IsPrivacyVNext() &&
             (!IsBoundaryBActiveAtHeight(nInclusionHeight) ||
              !IsShieldedVNextConsensusReady()))
@@ -9586,62 +9469,9 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
                                           nVersion, SHIELDED_TX_VERSION_FCMP));
                 }
 
-                // Owner-reclaim gates. A reclaim (version 2007) spends an idle cv3 note by
-                // OWNER authority instead of the M-of-N quorum. These fail-closed checks gate the cv_plain
-                // carve-out (MofNSpendValueCommitment) so it is reachable ONLY for a real, timelocked,
-                // owner-signed reclaim -- the spend-lock is not re-opened for an attacker.
-                if (IsMofNReclaim())
-                {
-                    if (nBlockHeight < FORK_HEIGHT_NULLSTAKE_RECLAIM)
-                        return DoS(100, error("ConnectInputs() : owner reclaim before fork height"));
-                    if (vShieldedSpend.empty())
-                        return DoS(100, error("ConnectInputs() : owner reclaim has no shielded spend"));
-                    if (reclaimAuth.vchPkOwner.size() != 33)
-                        return DoS(100, error("ConnectInputs() : owner reclaim invalid owner pubkey"));
-                    // (a) the revealed set+M+owner must recompute to the spent note's delegation hash D
-                    // (the note's J-coefficient); a substituted set/owner leaves a J residual the cv_plain
-                    // value checks reject.
-                    uint256 dRecomputed;
-                    if (!ComputeNullStakeV3DelegationSetHash(reclaimAuth.vStakerSet, reclaimAuth.nThresholdM,
-                                                             reclaimAuth.vchPkOwner, dRecomputed)
-                        || dRecomputed != reclaimAuth.delegationHash)
-                        return DoS(100, error("ConnectInputs() : owner reclaim delegation hash mismatch"));
-                    // (b) owner authorization: the mandatory spend-auth signature (verified in the spend
-                    // loop below) must be under rk == vchPkOwner, making it a proof of knowledge of the
-                    // owner secret key. A third party knows the public set+owner but not the owner key.
-                    if (vShieldedSpend[0].vchRk != reclaimAuth.vchPkOwner)
-                        return DoS(100, error("ConnectInputs() : owner reclaim spend key is not the owner key"));
-                    // (c) inactivity timelock: the spent cv3 leaf must have been on-chain (un-restaked) for
-                    // at least RECLAIM_TIMELOCK blocks. Staking re-mints the note (fresh leaf), so an actively
-                    // staked note never ages this far. Deterministic on nBlockHeight; fail closed if the
-                    // leaf's age cannot be established (missing / stale-after-reorg index).
-                    {
-                        uint64_t nLeafIdx = 0, nLeafCount = 0;
-                        if (!txdb.ReadShieldedCommitmentIndex(vShieldedSpend[0].cv.vchCommitment, nLeafIdx))
-                            return DoS(100, error("ConnectInputs() : owner reclaim leaf not found for timelock"));
-                        txdb.ReadShieldedCommitmentCount(nLeafCount);
-                        if (nLeafIdx >= nLeafCount)
-                            return DoS(100, error("ConnectInputs() : owner reclaim leaf index out of range"));
-                        CPedersenCommitment cvBack;
-                        if (!txdb.ReadShieldedCommitment(nLeafIdx, cvBack)
-                            || cvBack.vchCommitment != vShieldedSpend[0].cv.vchCommitment)
-                            return DoS(100, error("ConnectInputs() : owner reclaim leaf index stale (reorg)"));
-                        int nLeafHeight = 0;
-                        if (!txdb.ReadShieldedCommitmentHeight(nLeafIdx, nLeafHeight))
-                            return DoS(100, error("ConnectInputs() : owner reclaim leaf insertion height missing"));
-                        if (nBlockHeight - nLeafHeight < RECLAIM_TIMELOCK)
-                            return DoS(100, error("ConnectInputs() : owner reclaim before inactivity timelock"));
-                    }
-                }
-
                 for (size_t i = 0; i < vShieldedSpend.size(); i++)
                 {
-                    // The value-based checks (range, nullifier-binding, binding sig)
-                    // use cv_plain = cv3 - delegationHash*J for an M-of-N cold-stake coinstake's staked
-                    // note; the FCMP/Lelantus MEMBERSHIP proofs keep the raw cv3 leaf below.
-                    CPedersenCommitment cvSpendValue;
-                    if (!MofNSpendValueCommitment(*this, i, fValidatedCoinstake, cvSpendValue))
-                        return DoS(100, error("ConnectInputs() : shielded spend %d M-of-N cv_plain derivation failed", (int)i));
+                    const CPedersenCommitment& cvSpendValue = vShieldedSpend[i].cv;
 
                     if (fHideAmount)
                     {
@@ -9709,41 +9539,12 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
                             return DoS(100, error("ConnectInputs() : shielded spend %d missing nullifier binding proof (required post-fork)", (int)i));
                         if (sp.nullifier != NullifierTagFromPoint(sp.vchNullifierPoint))
                             return DoS(100, error("ConnectInputs() : shielded spend %d nullifier does not match bound note", (int)i));
-                        // Bind the nullifier to the value commitment cv_plain (NOT cv3) for an
-                        // M-of-N stake spend. This MUST be re-run over cv_plain, never skipped: dropping it would
-                        // let the staked note be re-spent under a mismatched nullifier (infinite-stake / double-spend).
                         if (!VerifyNullifierBindingProof(cvSpendValue, sp.vchNullifierPoint, sighash, sp.vchNullifierBindingProof, fBlock ? nBlockHeight : nBlockHeight + 1))
                             return DoS(100, error("ConnectInputs() : shielded spend %d nullifier binding proof failed", (int)i));
                     }
                 }
                 for (size_t i = 0; i < vShieldedOutput.size(); i++)
                 {
-                    bool fIsMofN = false; std::string strMofN;
-                    // Gate the M-of-N mint-output fork at the EFFECTIVE mining height: the actual block
-                    // height when connecting a block (deterministic, consensus), or tip+1 in the mempool
-                    // (where the tx will be mined next), matching the mempool-accept direct check.
-                    int nMofNGateHeight = fBlock ? nBlockHeight : nBlockHeight + 1;
-                    if (!CheckMofNMintOutput(*this, i, fHideAmount, nMofNGateHeight, fIsMofN, strMofN))
-                        return DoS(100, error("ConnectInputs() : shielded output %d: %s", (int)i, strMofN.c_str()));
-                    if (fIsMofN)
-                        continue;   // 2006 mint output: value bound by range-over-Vv + the (G,J) link
-
-                    if (IsMofNColdCoinstake(*this, fValidatedCoinstake))
-                    {
-                        // 3c.2 continuity: every re-minted output is a cv3 under the public delegation D.
-                        // Force hidden-amount (a plaintext output would bypass the J-residual check), then
-                        // verify the range proof over cv_plain_out = cv3 - D*J; a wrong D leaves a J residual
-                        // the 2-generator range proof rejects (fail-closed), so value cannot leave D.
-                        if (!fHideAmount)
-                            return DoS(100, error("ConnectInputs() : M-of-N coinstake output %d must be hidden-amount", (int)i));
-                        CPedersenCommitment cvOutValue;
-                        if (!NullStakeMofNDeriveValueCommitment(vShieldedOutput[i].cv, nullstakeProofV3.delegationHash, cvOutValue))
-                            return DoS(100, error("ConnectInputs() : M-of-N coinstake output %d cv_plain derivation failed", (int)i));
-                        if (!VerifyBulletproofRangeProof(cvOutValue, vShieldedOutput[i].rangeProof))
-                            return DoS(100, error("ConnectInputs() : M-of-N coinstake output %d continuity range proof failed", (int)i));
-                        continue;
-                    }
-
                     if (fHideAmount)
                     {
                         if (!VerifyBulletproofRangeProof(vShieldedOutput[i].cv, vShieldedOutput[i].rangeProof))
@@ -9757,16 +9558,6 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
                             return DoS(100, error("ConnectInputs() : DSP output %d commitment opening proof failed", (int)i));
                     }
                 }
-                // 3c.2: an M-of-N cold-stake coinstake must keep ALL value inside D-bound shielded outputs --
-                // no value-bearing transparent vout (only the empty coinstake marker vout[0] is permitted),
-                // so neither principal nor the minted reward can be skimmed to a transparent output.
-                if (IsMofNColdCoinstake(*this, fValidatedCoinstake))
-                {
-                    for (size_t k = 0; k < vout.size(); k++)
-                        if (vout[k].nValue > 0)
-                            return DoS(100, error("ConnectInputs() : M-of-N coinstake has a value-bearing transparent output"));
-                }
-
                 if (!fHideAmount)
                 {
                     int64_t nPlainIn = 0, nPlainOut = 0;
@@ -9785,20 +9576,12 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
                     std::vector<CPedersenCommitment> vInCommits, vOutCommits;
                     for (size_t i = 0; i < vShieldedSpend.size(); i++)
                     {
-                        // cv_plain for the M-of-N stake spend: cv3 would inject a delegationHash*J
-                        // residual that breaks the homomorphic value balance. Outputs already use Vv below.
-                        CPedersenCommitment cvIn;
-                        if (!MofNSpendValueCommitment(*this, i, fValidatedCoinstake, cvIn))
-                            return DoS(100, error("ConnectInputs() : binding-sig M-of-N cv_plain derivation failed"));
+                        const CPedersenCommitment& cvIn = vShieldedSpend[i].cv;
                         vInCommits.push_back(cvIn);
                     }
                     for (size_t i = 0; i < vShieldedOutput.size(); i++)
                     {
-                        // Vv for a 2006 mint output; cv_plain_out = cv3 - D*J for a 2005 M-of-N coinstake
-                        // re-mint (3c.2 -- cancels the spend-side cv_plain so the balance stays exact); cv otherwise.
-                        CPedersenCommitment cvOut;
-                        if (!MofNOutputBindingCommitment(*this, i, fValidatedCoinstake, cvOut))
-                            return DoS(100, error("ConnectInputs() : M-of-N output %d value commitment derivation failed (binding sig)", (int)i));
+                        const CPedersenCommitment& cvOut = vShieldedOutput[i].cv;
                         vOutCommits.push_back(cvOut);
                     }
 
@@ -12663,17 +12446,8 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
             if (pindex->nHeight < FORK_HEIGHT_NULLSTAKE_V3)
                 return DoS(100, error("ConnectBlock() : NullStake V3 cold stake coinstake before fork height"));
 
-            // Half-aggregated M-of-N (nThresholdM > 0) cold staking activates only at
-            // the DELEGSET fork. Before it, only the legacy 1-of-1 (nThresholdM == 0) is valid.
-            if (vtx[1].nullstakeProofV3.nThresholdM > 0 &&
-                pindex->nHeight < FORK_HEIGHT_NULLSTAKE_DELEGSET)
-                return DoS(100, error("ConnectBlock() : NullStake V3 M-of-N coinstake before DELEGSET fork height"));
-            // The ZK-hidden-signer tier (nAuthMode == B2C_HIDDEN) activates only at the B2C fork.
-            // Defense-in-depth on the coinstake path (the live hidden-signer staking path is the finality vote).
-            if (vtx[1].nullstakeProofV3.nThresholdM > 0 &&
-                vtx[1].nullstakeProofV3.nAuthMode == NULLSTAKE_AUTHMODE_B2C_HIDDEN &&
-                pindex->nHeight < FORK_HEIGHT_NULLSTAKE_B2C)
-                return DoS(100, error("ConnectBlock() : NullStake V3 B2-c hidden coinstake before B2C fork height"));
+            if (vtx[1].nullstakeProofV3.nThresholdM != 0)
+                return DoS(100, error("ConnectBlock() : retired NullStake encoding"));
 
             if (vtx[1].nullstakeProofV3.IsNull())
                 return DoS(100, error("ConnectBlock() : NullStake V3 kernel proof missing"));
@@ -12686,38 +12460,6 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                                        (unsigned int)vtx[1].nullstakeProofV3.acProof.GetProofSize(),
                                        (unsigned int)BPAC_V3_MAX_PROOF_SIZE));
 
-            // Bound the M-of-N vectors before the kernel verifier (defense in depth; the tier
-            // verifiers also enforce these). Branch on nAuthMode so the bounds match the tier the verifier
-            // dispatches to -- otherwise a hidden-signer proof (empty half-agg triple) would be wrongly
-            // rejected here before the tier-aware verifier runs.
-            if (vtx[1].nullstakeProofV3.nThresholdM > 0)
-            {
-                const CNullStakeKernelProofV3& mp = vtx[1].nullstakeProofV3;
-                bool fBounds = mp.nThresholdM <= MAX_NULLSTAKE_MOFN_MEMBERS &&
-                               !mp.vStakerSet.empty() && mp.vStakerSet.size() <= MAX_NULLSTAKE_MOFN_MEMBERS &&
-                               mp.nThresholdM <= mp.vStakerSet.size();
-                if (mp.nAuthMode == NULLSTAKE_AUTHMODE_B2C_HIDDEN)
-                {
-                    // Hidden tier: the public half-agg triple MUST be empty; carries a hiddenAuth blob.
-                    fBounds = fBounds &&
-                              mp.vSignerPubKeys.empty() && mp.vSignerRPoints.empty() &&
-                              mp.vchAggregatedSScalar.empty() &&
-                              !mp.hiddenAuth.IsNull() &&
-                              mp.hiddenAuth.GetProofSize() <= NULLSTAKE_B2C_MAX_AUTH_SIZE;
-                }
-                else
-                {
-                    // Public half-agg tier: the M signer vectors + the aggregated s-scalar.
-                    fBounds = fBounds &&
-                              mp.vSignerPubKeys.size() >= mp.nThresholdM &&
-                              mp.vSignerPubKeys.size() <= MAX_NULLSTAKE_MOFN_SIGNERS &&
-                              mp.vSignerRPoints.size() == mp.vSignerPubKeys.size() &&
-                              mp.vchAggregatedSScalar.size() == 32;
-                }
-                if (!fBounds)
-                    return DoS(100, error("ConnectBlock() : NullStake V3 M-of-N structural bounds violated"));
-            }
-
             if (vtx[1].nullstakeProofV3.nTimeTx != nTime)
                 return DoS(100, error("ConnectBlock() : NullStake V3 nTimeTx %" PRId64 " != block time %" PRId64,
                                        (int64_t)vtx[1].nullstakeProofV3.nTimeTx, (int64_t)nTime));
@@ -12729,11 +12471,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                     return DoS(100, error("ConnectBlock() : NullStake V3 delegation hash is zero"));
             }
 
-            // 1-of-1 carries a 33-byte pk_stake; an M-of-N proof carries an EMPTY pk_stake
-            // (it has a staker SET, bounded above) and the M-of-N verifier requires it empty,
-            // so this structural check applies only to the legacy 1-of-1 path.
-            if (vtx[1].nullstakeProofV3.nThresholdM == 0 &&
-                vtx[1].nullstakeProofV3.vchPkStake.size() != 33)
+            if (vtx[1].nullstakeProofV3.vchPkStake.size() != 33)
                 return DoS(100, error("ConnectBlock() : NullStake V3 pk_stake invalid size"));
             if (vtx[1].nullstakeProofV3.vchPkOwner.size() != 33)
                 return DoS(100, error("ConnectBlock() : NullStake V3 pk_owner invalid size"));
@@ -18339,8 +18077,7 @@ bool CBlock::CheckBlockSignature() const
         return rkPubKey.Verify(GetHash(), vchBlockSig);
     }
 
-    // NullStake V3 (Private Cold Staking): verify the block signature against pk_stake (1-of-1)
-    // or, for M-of-N, against any member of the committed staker set.
+    // NullStake V3: verify the block signature against the single staking key.
     if (vtx[1].nVersion == SHIELDED_TX_VERSION_NULLSTAKE_COLD)
     {
         if (vchBlockSig.empty())
@@ -18348,23 +18085,8 @@ bool CBlock::CheckBlockSignature() const
 
         const CNullStakeKernelProofV3& p = vtx[1].nullstakeProofV3;
 
-        if (p.nThresholdM > 0)
-        {
-            // M-of-N has no single staking key. The block producer is a hot-wallet member of
-            // the staker set; require the block signature to verify against ANY committed set
-            // member. The M-of-N authorization of the stake itself is enforced separately in
-            // the kernel proof (VerifyNullStakeMofNKernelProofV3); this only ties the block to
-            // a legitimate set member so a non-member cannot stuff the coinstake into a block.
-            for (size_t i = 0; i < p.vStakerSet.size(); i++)
-            {
-                if (p.vStakerSet[i].size() != 33)
-                    continue;
-                CPubKey member(p.vStakerSet[i]);
-                if (member.IsValid() && member.IsFullyValid() && member.Verify(GetHash(), vchBlockSig))
-                    return true;
-            }
+        if (p.nThresholdM != 0)
             return false;
-        }
 
         if (p.vchPkStake.size() != 33)
             return false;

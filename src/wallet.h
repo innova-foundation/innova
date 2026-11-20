@@ -664,16 +664,6 @@ public:
     bool AddColdStakeDelegation(const CColdStakeDelegation& deleg);
     bool ImportColdStakeDelegation(const CColdStakeDelegation& deleg);
 
-    // M-of-N cold-stake delegations this wallet has minted, keyed by delegationHash D
-    // (CMofNDelegation defined in shielded.h). Persisted to walletdb ("mofndeleg").
-    std::map<uint256, CMofNDelegation> mapMofNDelegations;
-    bool AddMofNDelegation(const CMofNDelegation& deleg);
-
-    // Imported M-of-N staker MEMBER secret keys (half-agg pubkey -> secret scalar), so this
-    // wallet can co-produce M-of-N finality votes for delegations whose committed set includes these members.
-    // Persisted to walletdb ("mofnmkey"). Keyed by the 33-byte half-agg pubkey = HalfAggStakeDerivePubKey(secret).
-    std::map<std::vector<unsigned char>, uint256> mapMofNMemberKeys;
-    bool AddMofNMemberKey(const std::vector<unsigned char>& vchPubKey, const uint256& secret);
     bool RevokeColdStakeDelegation(const uint256& hashOwner);
     std::vector<CShieldedWalletNote> SelectShieldedNotesForColdStaking(const CColdStakeDelegation& deleg) const;
 

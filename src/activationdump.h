@@ -215,21 +215,6 @@ inline std::string GetActivationLadderJSON()
       &GetForkHeightCommitteeSigCanonical, true, NULL, NULL, NULL, false, NULL, "activates_at", NULL, NULL },
     { "FORK_HEIGHT_TALLY_GOVERNANCE", "GetForkHeightTallyGovernance", "src/main.h",
       &GetForkHeightTallyGovernance, true, NULL, NULL, "FORK_HEIGHT_DAG", true, NULL, "activates_at", NULL, NULL },
-    // Retired from the public ladder: legacy 2005-2007 envelopes and legacy private votes
-    // are rejected off regtest by IsLegacyPrivacyPolicyDisabled before the gate is read.
-    // Only regtest keeps a height; elsewhere the unset sentinel, not a scheduled rung.
-    { "FORK_HEIGHT_NULLSTAKE_DELEGSET", "GetForkHeightNullStakeDelegSet", "src/main.h",
-      &GetForkHeightNullStakeDelegSet, false,
-      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
-      NULL, false, NULL, "activates_at", NULL, NULL },
-    { "FORK_HEIGHT_NULLSTAKE_RECLAIM", "GetForkHeightNullStakeReclaim", "src/main.h",
-      &GetForkHeightNullStakeReclaim, false,
-      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
-      NULL, false, NULL, "activates_at", NULL, NULL },
-    { "FORK_HEIGHT_NULLSTAKE_B2C", "GetForkHeightNullStakeB2C", "src/main.h",
-      &GetForkHeightNullStakeB2C, false,
-      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
-      NULL, false, NULL, "activates_at", NULL, NULL },
     // Zero off mainnet means no reset, so the same literal that makes ring
     // signatures active everywhere disables this gate.
     { "FORK_HEIGHT_IDNS_RESET", "GetForkHeightIDNSReset", "src/main.h",
@@ -287,7 +272,6 @@ inline std::string GetActivationLadderJSON()
     const CActivationConst vConsts[] = {
     { "FORK_MIN_CN_PROTO_VERSION", NULL, "src/main.h", FORK_MIN_CN_PROTO_VERSION, "protocol_version" },
     { "NULLSTAKE_PINNED_AGE", NULL, "src/main.h", NULLSTAKE_PINNED_AGE, "seconds" },
-    { "RECLAIM_TIMELOCK", "GetReclaimTimelock", "src/main.h", RECLAIM_TIMELOCK, "blocks" },
     { "MIN_SHIELDED_SPEND_DEPTH", NULL, "src/shielded.h", MIN_SHIELDED_SPEND_DEPTH, "blocks" },
     // The effective cap, not the MAX_MONEY literal: regtest may lower it.
     { "GetSupplyCapAmount", "GetSupplyCapAmount", "src/main.h", GetSupplyCapAmount(), "satoshi" },

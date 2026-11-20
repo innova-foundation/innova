@@ -214,8 +214,6 @@ BOOST_AUTO_TEST_CASE(boundary_b_lands_inside_the_ladder_window)
     BOOST_CHECK(nB > GetForkHeightDAG());
     BOOST_CHECK(nB > GetForkHeightIDNSReset());
     BOOST_CHECK(nB < ShiftMainnetV5Activation(8060000));
-    BOOST_CHECK(nB < GetForkHeightNullStakeDelegSet());
-    BOOST_CHECK(nB < GetForkHeightNullStakeB2C());
 
     // Schema V4 is expected of an epoch by its END height, so an epoch must not
     // straddle the boundary. B == A == DAG + one post-DAG epoch puts the

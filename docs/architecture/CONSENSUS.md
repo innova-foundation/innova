@@ -231,8 +231,8 @@ weight, a reward, and a stake proof. Votes come in three proof modes
   proof; weight and reward are in the clear. This is the compatibility path the
   post-DAG staking thread emits.
 - `FINALITY_PROOF_NULLSTAKE_V2` (2) — private, ZK NullStake stake proof.
-- `FINALITY_PROOF_NULLSTAKE_V3_COLD` (3) — private cold-stake / M-of-N proof;
-  weight and reward are hidden and settled only through the tally certificate.
+- `FINALITY_PROOF_NULLSTAKE_V3_COLD` (3) — reserved legacy private cold-stake
+  envelope; legacy private votes are permanently refused.
 
 Vote validity is bounded in time and position: a vote must land within
 `FINALITY_VOTE_INCLUSION_WINDOW` = 24 blocks after its epoch boundary, per-block
@@ -331,7 +331,6 @@ fresh trusted mainnet tip; the effective height of any gate is base + shift.
 | Finality | `FORK_HEIGHT_FINALITY` | 7,800,820 | PoS epoch finality gadget |
 | DAG | `FORK_HEIGHT_DAG` | 7,801,200 | IDAG ordering, 1s blocks, PoS-minting disabled, reward /15; co-activates epoch-state (`EPOCH_ROOT_FCMP`, `VOTESET_ROOT`, `EPOCH_STATE_V2`) and tally governance |
 | DAGKnight | `FORK_HEIGHT_DAGKNIGHT` | 7,851,200 (DAG base + 50,000) | adaptive-`k` DAGKNIGHT ordering (replaces GHOSTDAG) |
-| NullStake deleg-set / reclaim / hidden-signer | `FORK_HEIGHT_NULLSTAKE_DELEGSET` / `_RECLAIM` / `_NULLSTAKE_B2C` | unset (sentinel) off regtest | M-of-N shielded cold staking (public-signer and ZK-hidden-signer tiers), owner-override reclaim; regtest-only (12 / 12 / 14), not on the mainnet or testnet ladder |
 | IDNS name reset | `FORK_HEIGHT_IDNS_RESET` | 7,800,420 | names registered before this height expire and registrations resume here; seated after the first gate and before DAG, so a term bought in the window spans the 15s→1s spacing change |
 | Committee signature canonicality | `FORK_HEIGHT_COMMITTEE_SIG_CANONICAL` | 7,800,000 | requires low-S DER on committee signatures; an unenforced encoding is third-party malleable and changes a certificate's hash without its signers |
 | Legacy FCMP proof policy | `VerifyFCMPProof()` | n/a | the in-tree path-proof layer is removed; the envelope decodes so historical transactions parse, but no membership statement is accepted on any network at any height |

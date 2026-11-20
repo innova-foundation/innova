@@ -153,11 +153,8 @@ enum FinalityResult
 bool ExtractFinalityStakeKeyID(const CScript& scriptPubKey,
                                CKeyID& keyIDOut);
 
-/** Decide whether an operator-selected finality vote mode may use a private
- * note of the given kind.  Plain shielded notes generate NullStake V2 proofs;
- * M-of-N delegated notes generate NullStake V3 cold-stake proofs. */
-bool FinalityVoteModeAllowsPrivateNote(const std::string& strVoteMode,
-                                       bool fIsMofN);
+/** Decide whether the selected mode uses legacy plain-note proof generation. */
+bool FinalityVoteModeAllowsPrivateNote(const std::string& strVoteMode);
 
 /** Finality-vote emission lanes. A node emits in exactly one lane: emitting in both
  *  would link its identity-lane key to its anonymous tags. */

@@ -10381,30 +10381,6 @@ bool CWallet::ImportColdStakeDelegation(const CColdStakeDelegation& deleg)
     return AddColdStakeDelegation(deleg);
 }
 
-bool CWallet::AddMofNDelegation(const CMofNDelegation& deleg)
-{
-    LOCK(cs_shielded);
-    mapMofNDelegations[deleg.delegationHash] = deleg;
-    if (fFileBacked)
-    {
-        CWalletDB walletdb(strWalletFile);
-        walletdb.WriteMofNDelegation(deleg.delegationHash, deleg);
-    }
-    return true;
-}
-
-bool CWallet::AddMofNMemberKey(const std::vector<unsigned char>& vchPubKey, const uint256& secret)
-{
-    LOCK(cs_shielded);
-    mapMofNMemberKeys[vchPubKey] = secret;
-    if (fFileBacked)
-    {
-        CWalletDB walletdb(strWalletFile);
-        walletdb.WriteMofNMemberKey(vchPubKey, secret);
-    }
-    return true;
-}
-
 bool CWallet::RevokeColdStakeDelegation(const uint256& hashOwner)
 {
     LOCK(cs_shielded);
@@ -11083,21 +11059,6 @@ bool CWallet::IsShieldedOutputMine(
             uint256 expectedCmu = noteOut.GetCommitment();
             if (expectedCmu == output.cmu)
                 return true;
-            // An M-of-N cold-stake note's leaf is cv3 = value*H + blind*G + D*J, so its
-            // cmu is SHA256d(cv3), NOT SHA256d(cv_plain) (= the decrypted note's GetCommitment). If this
-            // output is marked M-of-N, match it against the wallet's known delegations by reconstructing
-            // cv3 from the decrypted (value, blind) and each candidate D.
-            if (output.IsMofNMint())
-            {
-                for (std::map<uint256, CMofNDelegation>::const_iterator dit = mapMofNDelegations.begin();
-                     dit != mapMofNDelegations.end(); ++dit)
-                {
-                    CPedersenCommitment cv3;
-                    if (CreateNullStakeMofNCommitment(noteOut.nValue, noteOut.vchBlind, dit->first, cv3)
-                        && cv3.GetHash() == output.cmu)
-                        return true;
-                }
-            }
         }
     }
     return false;

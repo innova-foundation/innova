@@ -158,7 +158,7 @@ std::vector<unsigned char> SerializeShieldedOutputWithOrdinaryVectors(
     return std::vector<unsigned char>(ss.begin(), ss.end());
 }
 
-std::vector<unsigned char> SerializeMofNMintTxWithOrdinaryVectors(
+std::vector<unsigned char> SerializeRetiredMintTxWithOrdinaryVectors(
     const CTransaction& tx)
 {
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
@@ -184,11 +184,11 @@ std::vector<unsigned char> SerializeMofNMintTxWithOrdinaryVectors(
     }
     for (size_t i = 0; i < tx.vShieldedOutput.size(); ++i)
     {
-        ss << tx.vShieldedOutput[i].nMofNType;
-        if (tx.vShieldedOutput[i].nMofNType == 1)
+        ss << tx.vShieldedOutput[i].nRetiredMintType;
+        if (tx.vShieldedOutput[i].nRetiredMintType == 1)
         {
-            ss << tx.vShieldedOutput[i].valueCommitmentVv;
-            ss << tx.vShieldedOutput[i].vchMofNLink;
+            ss << tx.vShieldedOutput[i].retiredMintValueCommitment;
+            ss << tx.vShieldedOutput[i].vchRetiredMintLink;
         }
     }
     ss << tx.bindingSig;
@@ -672,8 +672,8 @@ BOOST_AUTO_TEST_CASE(consensus_proof_versions_preserve_legacy_stream_shadowing)
             CFinalityTallyShare(), 2,
             context.nType, context.nVersion);
         CheckLegacyShadowedVersionContext(
-            CNullStakeMofNHiddenAuthProof(),
-            NULLSTAKE_B2C_HIDDEN_AUTH_VERSION,
+            CRetiredNullStakeHiddenAuth(),
+            RETIRED_NULLSTAKE_HIDDEN_AUTH_VERSION,
             context.nType, context.nVersion);
 
         // The certificate is the exception: its member version is encoded.
@@ -694,14 +694,14 @@ BOOST_AUTO_TEST_CASE(consensus_proof_versions_preserve_legacy_stream_shadowing)
     CTransaction nestedSentinel;
     nestedSentinel.nVersion = SHIELDED_TX_VERSION_NULLSTAKE_COLD;
     nestedSentinel.nullstakeProofV3.nThresholdM = 1;
-    nestedSentinel.nullstakeProofV3.nAuthMode = NULLSTAKE_AUTHMODE_B2C_HIDDEN;
+    nestedSentinel.nullstakeProofV3.nAuthMode = RETIRED_NULLSTAKE_AUTH_HIDDEN;
     nestedSentinel.nullstakeProofV3.acProof.nVersion = 0x12345678;
     nestedSentinel.nullstakeProofV3.hiddenAuth.nVersion = 0x12345678;
 
     CTransaction nestedDefaults = nestedSentinel;
     nestedDefaults.nullstakeProofV3.acProof.nVersion = BPAC_PROOF_VERSION;
     nestedDefaults.nullstakeProofV3.hiddenAuth.nVersion =
-        NULLSTAKE_B2C_HIDDEN_AUTH_VERSION;
+        RETIRED_NULLSTAKE_HIDDEN_AUTH_VERSION;
 
     const std::vector<unsigned char> nestedSentinelBytes =
         SerializeEnvelope(nestedSentinel);
@@ -720,7 +720,7 @@ BOOST_AUTO_TEST_CASE(consensus_proof_versions_preserve_legacy_stream_shadowing)
                       BPAC_PROOF_VERSION);
     BOOST_CHECK_EQUAL(
         nestedDecoded.nullstakeProofV3.hiddenAuth.nVersion,
-        (unsigned int)NULLSTAKE_B2C_HIDDEN_AUTH_VERSION);
+        (unsigned int)RETIRED_NULLSTAKE_HIDDEN_AUTH_VERSION);
 }
 
 BOOST_AUTO_TEST_CASE(adrenaline_wallet_disk_migration_is_lossless_and_fail_closed)
@@ -1049,7 +1049,7 @@ BOOST_AUTO_TEST_CASE(shielded_recipient_payload_decoding_is_exact_and_versioned)
     BOOST_REQUIRE_EQUAL(noteBytes.size(), 151U);
 
     BOOST_REQUIRE(DecodeShieldedRecipientPayload(
-        SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM, noteBytes, kind,
+        SHIELDED_TX_VERSION_RETIRED_RECLAIM, noteBytes, kind,
         decodedAddress, decodedNote));
     BOOST_CHECK_EQUAL(kind, SHIELDED_RECIPIENT_LEGACY_NOTE);
     BOOST_CHECK(decodedAddress == address);
@@ -1412,13 +1412,13 @@ BOOST_AUTO_TEST_CASE(proof_envelopes_accept_maxima_and_reject_max_plus_one)
 
     CNullStakeKernelProofV3 nullStakeV3;
     nullStakeV3.nThresholdM = 1;
-    nullStakeV3.nAuthMode = NULLSTAKE_AUTHMODE_HALFAGG;
+    nullStakeV3.nAuthMode = RETIRED_NULLSTAKE_AUTH_PUBLIC;
     nullStakeV3.vStakerSet.assign(
-        MAX_NULLSTAKE_MOFN_MEMBERS, std::vector<unsigned char>(33, 0x85));
+        RETIRED_NULLSTAKE_MAX_MEMBERS, std::vector<unsigned char>(33, 0x85));
     nullStakeV3.vSignerPubKeys.assign(
-        MAX_NULLSTAKE_MOFN_SIGNERS, std::vector<unsigned char>(33, 0x86));
+        RETIRED_NULLSTAKE_MAX_SIGNERS, std::vector<unsigned char>(33, 0x86));
     nullStakeV3.vSignerRPoints.assign(
-        MAX_NULLSTAKE_MOFN_SIGNERS, std::vector<unsigned char>(33, 0x87));
+        RETIRED_NULLSTAKE_MAX_SIGNERS, std::vector<unsigned char>(33, 0x87));
     nullStakeV3.vchAggregatedSScalar.assign(32, 0x88);
     BOOST_CHECK(RoundTripsAtLimit(nullStakeV3));
 
@@ -1426,16 +1426,16 @@ BOOST_AUTO_TEST_CASE(proof_envelopes_accept_maxima_and_reject_max_plus_one)
     oversizedV3.vStakerSet.push_back(std::vector<unsigned char>(33, 0x89));
     BOOST_CHECK(RejectsWithoutThrow(oversizedV3));
 
-    CNullStakeReclaimAuth reclaim;
+    CRetiredNullStakeReclaimAuth reclaim;
     reclaim.vStakerSet.assign(
-        MAX_NULLSTAKE_MOFN_MEMBERS, std::vector<unsigned char>(33, 0x91));
+        RETIRED_NULLSTAKE_MAX_MEMBERS, std::vector<unsigned char>(33, 0x91));
     reclaim.vchPkOwner.assign(33, 0x92);
     BOOST_CHECK(RoundTripsAtLimit(reclaim));
     reclaim.vStakerSet.push_back(std::vector<unsigned char>(33, 0x93));
     BOOST_CHECK(RejectsWithoutThrow(reclaim));
 
-    CNullStakeMofNHiddenAuthProof hiddenAuth;
-    hiddenAuth.vchResearchProof.assign(NULLSTAKE_B2C_MAX_AUTH_SIZE, 0xa1);
+    CRetiredNullStakeHiddenAuth hiddenAuth;
+    hiddenAuth.vchResearchProof.assign(RETIRED_NULLSTAKE_MAX_AUTH_SIZE, 0xa1);
     BOOST_CHECK(RoundTripsAtLimit(hiddenAuth));
     hiddenAuth.vchResearchProof.push_back(0xa2);
     BOOST_CHECK(RejectsWithoutThrow(hiddenAuth));
@@ -1553,18 +1553,18 @@ BOOST_AUTO_TEST_CASE(shielded_transaction_optional_vectors_preserve_wire_and_rej
     oversized.vShieldedOutput[0].vchRecipientScript.push_back(0xf6);
     BOOST_CHECK(RejectsWithoutThrow(oversized));
 
-    CTransaction mofn;
-    mofn.nVersion = SHIELDED_TX_VERSION_MOFN_MINT;
-    CShieldedOutputDescription mofnOutput;
-    mofnOutput.nMofNType = 1;
-    mofnOutput.vchMofNLink.assign(NULLSTAKE_MOFN_MINTLINK_SIZE, 0xa6);
-    mofn.vShieldedOutput.push_back(mofnOutput);
-    BOOST_CHECK(RoundTripsAtLimit(mofn));
-    BOOST_CHECK(SerializeEnvelope(mofn) ==
-                SerializeMofNMintTxWithOrdinaryVectors(mofn));
+    CTransaction retiredMint;
+    retiredMint.nVersion = SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT;
+    CShieldedOutputDescription retiredOutput;
+    retiredOutput.nRetiredMintType = 1;
+    retiredOutput.vchRetiredMintLink.assign(RETIRED_NULLSTAKE_MINT_LINK_SIZE, 0xa6);
+    retiredMint.vShieldedOutput.push_back(retiredOutput);
+    BOOST_CHECK(RoundTripsAtLimit(retiredMint));
+    BOOST_CHECK(SerializeEnvelope(retiredMint) ==
+                SerializeRetiredMintTxWithOrdinaryVectors(retiredMint));
 
-    oversized = mofn;
-    oversized.vShieldedOutput[0].vchMofNLink.push_back(0xa7);
+    oversized = retiredMint;
+    oversized.vShieldedOutput[0].vchRetiredMintLink.push_back(0xa7);
     BOOST_CHECK(RejectsWithoutThrow(oversized));
 
     // CheckTransaction's size gate is context-free; exercise it with a legacy
@@ -1572,10 +1572,10 @@ BOOST_AUTO_TEST_CASE(shielded_transaction_optional_vectors_preserve_wire_and_rej
     CTransaction linkShape;
     linkShape.nVersion = SHIELDED_TX_VERSION;
     CShieldedOutputDescription linkOutput;
-    linkOutput.vchMofNLink.assign(NULLSTAKE_MOFN_MINTLINK_SIZE, 0xa8);
+    linkOutput.vchRetiredMintLink.assign(RETIRED_NULLSTAKE_MINT_LINK_SIZE, 0xa8);
     linkShape.vShieldedOutput.push_back(linkOutput);
     BOOST_CHECK(linkShape.CheckTransaction());
-    linkShape.vShieldedOutput[0].vchMofNLink.push_back(0xa9);
+    linkShape.vShieldedOutput[0].vchRetiredMintLink.push_back(0xa9);
     BOOST_CHECK(!linkShape.CheckTransaction());
 }
 
@@ -2117,7 +2117,7 @@ BOOST_AUTO_TEST_CASE(vnext_envelope_marker_schema_and_length_are_strict)
 BOOST_AUTO_TEST_CASE(vnext_compatibility_envelopes_are_disjoint_from_history)
 {
     for (int version = SHIELDED_TX_VERSION;
-         version <= SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM; ++version)
+         version <= SHIELDED_TX_VERSION_RETIRED_RECLAIM; ++version)
     {
         CTransaction historical;
         historical.nVersion = version;
@@ -2163,7 +2163,7 @@ BOOST_AUTO_TEST_CASE(public_networks_consensus_reject_all_legacy_shielded_versio
     BOOST_REQUIRE(IsLegacyPrivacyPolicyDisabled());
 
     for (int nVersion = SHIELDED_TX_VERSION;
-         nVersion <= SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM;
+         nVersion <= SHIELDED_TX_VERSION_RETIRED_RECLAIM;
          ++nVersion)
     {
         CTransaction tx;
@@ -2181,7 +2181,7 @@ BOOST_AUTO_TEST_CASE(the_public_network_seal_is_what_rejects_a_valid_legacy_shie
     CTransaction linkShape;
     linkShape.nVersion = SHIELDED_TX_VERSION;
     CShieldedOutputDescription linkOutput;
-    linkOutput.vchMofNLink.assign(NULLSTAKE_MOFN_MINTLINK_SIZE, 0xa8);
+    linkOutput.vchRetiredMintLink.assign(RETIRED_NULLSTAKE_MINT_LINK_SIZE, 0xa8);
     linkShape.vShieldedOutput.push_back(linkOutput);
 
     BOOST_REQUIRE(!IsLegacyPrivacyPolicyDisabled());
@@ -2210,11 +2210,10 @@ BOOST_AUTO_TEST_CASE(a_payload_may_not_ride_a_legacy_pool_version)
         BOOST_CHECK_EQUAL(tx.nDoS, 100);
     }
 
-    // The rule stops before the finality/M-of-N profiles: those envelopes carry no
-    // pool operation and are not selected from the mempool by block assembly, so
-    // widening the range would break them.
+    // Higher versions are independent IV5 profile aliases. Preserve those
+    // selectors, including their reserved operation identifiers.
     BOOST_CHECK(SHIELDED_TX_VERSION_NULLSTAKE > SHIELDED_TX_VERSION_FCMP);
-    BOOST_CHECK(SHIELDED_TX_VERSION_DSP > SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM);
+    BOOST_CHECK(SHIELDED_TX_VERSION_DSP > SHIELDED_TX_VERSION_RETIRED_RECLAIM);
 }
 
 BOOST_AUTO_TEST_CASE(future_versions_do_not_inherit_legacy_privacy_predicates)
@@ -2340,12 +2339,6 @@ BOOST_AUTO_TEST_CASE(v5_activation_ladder_preserves_stage_dependencies)
     BOOST_CHECK(GetForkHeightNullStakeV2() > GetForkHeightNullStake());
     BOOST_CHECK(GetForkHeightNullStakeV3() > GetForkHeightNullStakeV2());
 
-    // The three M-of-N rungs are retired from the public ladder and hold the unset
-    // sentinel, so they order after every scheduled rung and schedule nothing.
-    BOOST_CHECK_EQUAL(GetForkHeightNullStakeDelegSet(), PRIVACY_VNEXT_HEIGHT_UNSET);
-    BOOST_CHECK_EQUAL(GetForkHeightNullStakeReclaim(), PRIVACY_VNEXT_HEIGHT_UNSET);
-    BOOST_CHECK_EQUAL(GetForkHeightNullStakeB2C(), PRIVACY_VNEXT_HEIGHT_UNSET);
-
     // Finality certifies DAG order, so it must be live before the DAG turns on.
     BOOST_CHECK(GetForkHeightFinality() > GetForkHeightPoem());
     BOOST_CHECK(GetForkHeightDAG() > GetForkHeightFinality());
@@ -2360,14 +2353,6 @@ BOOST_AUTO_TEST_CASE(v5_activation_ladder_preserves_stage_dependencies)
     BOOST_CHECK_EQUAL(GetForkHeightBoundaryB(), GetForkHeightBoundaryA());
     BOOST_CHECK(IsBoundaryBConfigured());
 
-    // The M-of-N cold-staking gates hold the sentinel off regtest, so these orderings
-    // hold trivially. The retirement is asserted in
-    // retired_mofn_gates_never_open_on_a_public_network.
-    BOOST_CHECK(GetForkHeightNullStakeDelegSet() > GetForkHeightDAG());
-    BOOST_CHECK(GetForkHeightNullStakeReclaim() > GetForkHeightDAG());
-    BOOST_CHECK(GetForkHeightNullStakeB2C() > GetForkHeightDAG());
-    BOOST_CHECK(GetForkHeightNullStakeB2C() >= GetForkHeightNullStakeDelegSet());
-
     // No mainnet gate may fall below the first gate; a rung that did would
     // activate against a pre-v5 network.
     const int nGates[] = {
@@ -2375,8 +2360,7 @@ BOOST_AUTO_TEST_CASE(v5_activation_ladder_preserves_stage_dependencies)
         GetForkHeightNullSend(), GetForkHeightNullStake(), GetForkHeightNullStakeV2(),
         GetForkHeightNullStakeV3(), GetForkHeightSerialV2(), GetForkHeightIDNSReset(),
         GetForkHeightPoem(), GetForkHeightFinality(), GetForkHeightDAG(),
-        GetForkHeightDAGKnight(), GetForkHeightNullStakeDelegSet(),
-        GetForkHeightNullStakeReclaim(), GetForkHeightNullStakeB2C(),
+        GetForkHeightDAGKnight(),
     };
     for (size_t i = 0; i < sizeof(nGates) / sizeof(nGates[0]); i++)
         BOOST_CHECK(nGates[i] >= nFirst);
@@ -2391,58 +2375,59 @@ BOOST_AUTO_TEST_CASE(v5_activation_ladder_preserves_stage_dependencies)
                 GetForkHeightBoundaryB() >= GetForkHeightBoundaryA());
 }
 
-// A retired gate must never compare open: no reachable height clears it off regtest,
-// including 8,150,160. On regtest both sides of the fork stay reachable.
-BOOST_AUTO_TEST_CASE(retired_mofn_gates_never_open_on_a_public_network)
+// Retired legacy envelopes are rejected even on regtest, while their bytes
+// remain decodable for stored transactions.
+BOOST_AUTO_TEST_CASE(retired_nullstake_encodings_are_always_refused)
 {
     NetFlagGuard guard;
-
-    const int vHeights[] = { 0, 1, 12, 14, 1500, 1600, 8130300, 8150160,
-                             PRIVACY_VNEXT_HEIGHT_UNSET - 1 };
-    const unsigned int nHeights = sizeof(vHeights) / sizeof(vHeights[0]);
-
-    for (int nPass = 0; nPass < 2; ++nPass)
+    struct HeightGuard
     {
-        fRegTest = false;
-        fTestNet = (nPass == 1);
-
-        BOOST_REQUIRE(IsLegacyPrivacyPolicyDisabled());
-        BOOST_CHECK_EQUAL(GetForkHeightNullStakeDelegSet(), PRIVACY_VNEXT_HEIGHT_UNSET);
-        BOOST_CHECK_EQUAL(GetForkHeightNullStakeReclaim(), PRIVACY_VNEXT_HEIGHT_UNSET);
-        BOOST_CHECK_EQUAL(GetForkHeightNullStakeB2C(), PRIVACY_VNEXT_HEIGHT_UNSET);
-
-        for (unsigned int i = 0; i < nHeights; ++i)
+        int previous;
+        HeightGuard() : previous(nBestHeight) {}
+        ~HeightGuard() { nBestHeight = previous; }
+    } heightGuard;
+    for (int net = 0; net < 3; ++net)
+    {
+        fRegTest = net == 2;
+        fTestNet = net == 1;
+        nBestHeight = FORK_HEIGHT_DSP;
+        CTransaction plain;
+        plain.nVersion = SHIELDED_TX_VERSION_NULLSTAKE_COLD;
+        plain.vShieldedOutput.resize(1);
+        if (fRegTest)
+            BOOST_REQUIRE(plain.CheckTransaction());
+        const int versions[] = { SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT,
+                                 SHIELDED_TX_VERSION_RETIRED_RECLAIM };
+        for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); ++i)
         {
-            BOOST_CHECK(vHeights[i] < GetForkHeightNullStakeDelegSet());
-            BOOST_CHECK(vHeights[i] < GetForkHeightNullStakeReclaim());
-            BOOST_CHECK(vHeights[i] < GetForkHeightNullStakeB2C());
+            CTransaction tx = plain;
+            tx.nVersion = versions[i];
+            CDataStream encoded(SER_NETWORK, PROTOCOL_VERSION);
+            encoded << tx;
+            CTransaction decoded;
+            encoded >> decoded;
+            BOOST_CHECK(encoded.empty());
+            BOOST_CHECK_EQUAL(decoded.nVersion, versions[i]);
+            BOOST_CHECK(decoded.IsRetiredNullStake());
+            BOOST_CHECK(!decoded.CheckTransaction());
+        }
+        for (unsigned int mode = 0; mode <= 1; ++mode)
+        {
+            CTransaction tx = plain;
+            tx.nVersion = SHIELDED_TX_VERSION_NULLSTAKE_COLD;
+            tx.nullstakeProofV3.nThresholdM = 1;
+            tx.nullstakeProofV3.nAuthMode = mode;
+            CDataStream encoded(SER_NETWORK, PROTOCOL_VERSION);
+            encoded << tx;
+            CTransaction decoded;
+            encoded >> decoded;
+            BOOST_CHECK(encoded.empty());
+            BOOST_CHECK_EQUAL(decoded.nullstakeProofV3.nThresholdM, 1u);
+            BOOST_CHECK_EQUAL(decoded.nullstakeProofV3.nAuthMode, mode);
+            BOOST_CHECK(decoded.IsRetiredNullStake());
+            BOOST_CHECK(!decoded.CheckTransaction());
         }
     }
-
-    // The upstream seal that makes the retirement a second barrier rather than the
-    // only one: the envelopes these gates guarded never reach a gated call site.
-    fRegTest = false;
-    fTestNet = false;
-    for (int nVersion = SHIELDED_TX_VERSION_NULLSTAKE_COLD;
-         nVersion <= SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM; ++nVersion)
-    {
-        CTransaction tx;
-        tx.nVersion = nVersion;
-        BOOST_REQUIRE(tx.IsShielded());
-        BOOST_CHECK(!tx.CheckTransaction());
-        BOOST_CHECK_EQUAL(tx.nDoS, 100);
-    }
-
-    // Regtest keeps real heights, and B2C still follows DELEGSET so one 2006 note can
-    // exercise both sides of the B2C fork.
-    fRegTest = true;
-    fTestNet = false;
-    BOOST_CHECK(!IsLegacyPrivacyPolicyDisabled());
-    BOOST_CHECK_EQUAL(GetForkHeightNullStakeDelegSet(), 12);
-    BOOST_CHECK_EQUAL(GetForkHeightNullStakeReclaim(), 12);
-    BOOST_CHECK_EQUAL(GetForkHeightNullStakeB2C(), 14);
-    BOOST_CHECK(GetForkHeightNullStakeB2C() >= GetForkHeightNullStakeDelegSet());
-    BOOST_CHECK(GetForkHeightNullStakeDelegSet() < PRIVACY_VNEXT_HEIGHT_UNSET);
 }
 
 // The shipped ladder satisfies the ordering only because B is unset, which on its
@@ -2554,7 +2539,7 @@ BOOST_AUTO_TEST_CASE(legacy_shielded_versions_are_refused_on_every_public_networ
 
     int nDifferentialVersions = 0;
     for (int nVersion = SHIELDED_TX_VERSION;
-         nVersion <= SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM; nVersion++)
+         nVersion <= SHIELDED_TX_VERSION_RETIRED_RECLAIM; nVersion++)
     {
         // A minimal legacy shielded transaction: one shielded output, so the
         // shape checks that follow the seal have as little to say as possible.

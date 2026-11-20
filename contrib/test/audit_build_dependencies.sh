@@ -28,7 +28,7 @@ for name in makefile.unix makefile.osx; do
         fail "$name ignores a nested LevelDB clean failure"
     fi
 
-    for object in bulletproof_ac_tests finality_committee_sig_tests halfagg_stake_tests epoch_state_determinism_tests smessage_hmac_tests; do
+    for object in bulletproof_ac_tests finality_committee_sig_tests epoch_state_determinism_tests smessage_hmac_tests; do
         grep -q "obj/test/${object}\.o" "$makefile" || \
             fail "$name does not compile ${object}.o"
     done
@@ -78,7 +78,7 @@ for name in makefile.unix makefile.osx; do
     grep -Eq '^leveldb/libleveldb\.a: FORCE' "$makefile" || \
         fail "$name does not re-enter the nested LevelDB build unconditionally"
 
-    for target in check-legacy-aggregate check-bpac check-finality-committee-sig check-halfagg-stake check-epoch-state-determinism check-smessage-hmac; do
+    for target in check-legacy-aggregate check-bpac check-finality-committee-sig check-epoch-state-determinism check-smessage-hmac; do
         grep -q "^${target}: test_innova" "$makefile" || \
             fail "$name does not define $target"
         release_line=$(grep '^release-check:' "$makefile")

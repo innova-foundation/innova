@@ -1598,26 +1598,7 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             LOCK(pwallet->cs_shielded);
             pwallet->mapColdStakeDelegations[hashOwner] = deleg;
         }
-        else if (strType == "mofndeleg")
-        {
-            uint256 delegationHash;
-            ssKey >> delegationHash;
-            CMofNDelegation deleg;
-            ssValue >> deleg;
-
-            LOCK(pwallet->cs_shielded);
-            pwallet->mapMofNDelegations[delegationHash] = deleg;
-        }
-        else if (strType == "mofnmkey")
-        {
-            std::vector<unsigned char> vchPubKey;
-            ssKey >> vchPubKey;
-            uint256 secret;
-            ssValue >> secret;
-
-            LOCK(pwallet->cs_shielded);
-            pwallet->mapMofNMemberKeys[vchPubKey] = secret;
-        }
+        // Retired delegation records are unknown keys and remain untouched on disk.
         else if (strType == "adrenaline")
         {
             if (ssValue.size() >

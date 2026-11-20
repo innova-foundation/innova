@@ -36,7 +36,7 @@ row 13 h13 2008 1 "$AA" 964 100000 0 3 1 2 -             -   -
 # 14: a fee note declaring a zero balance -- not a note that credits the pool.
 row 14 h14 2008 1 "$AA" 0   0      0  3 1 1 -             -   -
 # 15: two votes, one transparent one nullstake.
-row 15 h15 1 1 "$AA" 0    -      -  -  1 1 "transparent/-;nullstake_v3_cold/b2c_hidden" - -
+row 15 h15 1 1 "$AA" 0    -      -  -  1 1 "transparent/-;nullstake_v2/-" - -
 # 16: a v2 certificate with a zero committee set hash.
 row 16 h16 1 1 "$AA" 0    -      -  -  1 1 -               2   "$ZERO"
 # 17: a v4 certificate with a real committee set hash -- the note lane.
@@ -84,9 +84,9 @@ eq "splits a block carrying two votes into two rows" \
    "$(scan_votes - 15 15 | wc -l | tr -d ' ')" "2"
 eq "keeps each vote's proof mode" \
    "$(scan_votes - 15 15 | awk '{print $2}' | tr '\n' ' ')" \
-   "transparent nullstake_v3_cold "
-eq "keeps the authorization mode of the private vote" \
-   "$(scan_votes - 15 15 | awk '$2 ~ /nullstake/ {print $3}')" "b2c_hidden"
+   "transparent nullstake_v2 "
+eq "leaves the legacy private vote without an authorization mode" \
+   "$(scan_votes - 15 15 | awk '$2 ~ /nullstake/ {print $3}')" "-"
 eq "returns nothing for a block with no votes" \
    "$(scan_votes - 11 11 | wc -l | tr -d ' ')" "0"
 
