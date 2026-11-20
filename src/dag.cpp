@@ -4902,6 +4902,22 @@ bool CDAGManager::TestReachable(const uint256& hashAncestor, const uint256& hash
     return reachIndex.IsUsable() && reachIndex.IsReachable(hashAncestor, hashDescendant);
 }
 
+void CDAGManager::TestSwapGraph(CDAGManager& other)
+{
+    if (&other == this)
+        return;
+    LOCK2(cs_dag, other.cs_dag);
+    mapDAGData.swap(other.mapDAGData);
+    setDAGTips.swap(other.setDAGTips);
+    mapPendingChildrenByParent.swap(other.mapPendingChildrenByParent);
+    vRebuiltVertices.swap(other.vRebuiltVertices);
+    mapBlueSetCache.swap(other.mapBlueSetCache);
+    mapDAGKnightAnchorCache.swap(other.mapDAGKnightAnchorCache);
+    mapDAGKnightPastCache.swap(other.mapDAGKnightPastCache);
+    setDAGKnightPastScratch.swap(other.setDAGKnightPastScratch);
+    std::swap(reachIndex, other.reachIndex);
+}
+
 int CDAGManager::CompareBlockOrder(const uint256& hashA, const uint256& hashB,
                                     int& nConfidence) const
 {

@@ -640,6 +640,9 @@ public:
     bool TestIsDAGAncestorWithinMergeDepth(const uint256& hashAncestor,
                                            const uint256& hashDescendant, bool fUseIndex) const;
     bool TestReachable(const uint256& hashAncestor, const uint256& hashDescendant) const;
+    /** Test hook: exchange the vertex graph and its caches with another manager.
+     *  Epoch states and prune/order heights stay. */
+    void TestSwapGraph(CDAGManager& other);
 
 private:
     struct CDAGKnightAnchorState

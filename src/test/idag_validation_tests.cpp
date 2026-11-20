@@ -102,6 +102,40 @@ uint256 TestDAGActiveSetDigest(const CBlock& block,
         ss << *it;
     return ss.GetHash();
 }
+
+// Runs a case on an empty DAG graph with its own indexes; restores the chain's on any exit.
+struct LocalDAGScope
+{
+    CDAGManager chainGraph;
+    CBlockIndex* pOldBest;
+    uint256 nOldBestChainTrust;
+    bool fOldRegTest;
+    bool fOldTestNet;
+    std::vector<uint256> vIndexed;
+
+    LocalDAGScope()
+        : pOldBest(pindexBest), nOldBestChainTrust(nBestChainTrust),
+          fOldRegTest(fRegTest), fOldTestNet(fTestNet)
+    {
+        g_dagManager.TestSwapGraph(chainGraph);
+    }
+    ~LocalDAGScope()
+    {
+        for (const uint256& hash : vIndexed)
+            mapBlockIndex.erase(hash);
+        pindexBest = pOldBest;
+        nBestChainTrust = nOldBestChainTrust;
+        fRegTest = fOldRegTest;
+        fTestNet = fOldTestNet;
+        g_dagManager.TestSwapGraph(chainGraph);
+    }
+    void Index(const uint256& hash, CBlockIndex& index)
+    {
+        BOOST_REQUIRE(!mapBlockIndex.count(hash));
+        index.phashBlock = &mapBlockIndex.insert(std::make_pair(hash, &index)).first->first;
+        vIndexed.push_back(hash);
+    }
+};
 } // namespace
 
 BOOST_AUTO_TEST_CASE(finality_stake_proof_spent_in_same_block_is_rejected)
@@ -142,7 +176,7 @@ BOOST_AUTO_TEST_CASE(post_dag_coinbase_reward_accounting_has_size_penalty)
 
 BOOST_AUTO_TEST_CASE(select_best_dag_tip_allows_non_best_chain_tip)
 {
-    CBlockIndex* oldBest = pindexBest;
+    LocalDAGScope scope;
 
     uint256 hParent(4242000);
     uint256 hSideTip(4242001);
@@ -159,12 +193,9 @@ BOOST_AUTO_TEST_CASE(select_best_dag_tip_allows_non_best_chain_tip)
     mainTip.pprev = &parent;
     parent.pnext = &mainTip;
 
-    mapBlockIndex[hParent] = &parent;
-    mapBlockIndex[hSideTip] = &sideTip;
-    mapBlockIndex[hMainTip] = &mainTip;
-    parent.phashBlock = &mapBlockIndex.find(hParent)->first;
-    sideTip.phashBlock = &mapBlockIndex.find(hSideTip)->first;
-    mainTip.phashBlock = &mapBlockIndex.find(hMainTip)->first;
+    scope.Index(hParent, parent);
+    scope.Index(hSideTip, sideTip);
+    scope.Index(hMainTip, mainTip);
 
     pindexBest = &mainTip;
 
@@ -181,14 +212,6 @@ BOOST_AUTO_TEST_CASE(select_best_dag_tip_allows_non_best_chain_tip)
 
     CBlockIndex* selected = g_dagManager.SelectBestDAGTip();
     BOOST_CHECK(selected == &sideTip);
-
-    g_dagManager.RemoveBlockDAGData(hSideTip);
-    g_dagManager.RemoveBlockDAGData(hMainTip);
-    g_dagManager.RemoveBlockDAGData(hParent);
-    mapBlockIndex.erase(hSideTip);
-    mapBlockIndex.erase(hMainTip);
-    mapBlockIndex.erase(hParent);
-    pindexBest = oldBest;
 }
 
 // Equal DAG scores at or above V3 break by height, then hash; otherwise tips of equal
@@ -196,7 +219,7 @@ BOOST_AUTO_TEST_CASE(select_best_dag_tip_allows_non_best_chain_tip)
 // GetBlockEntropy: complements 1, 2, 4 weigh 1, 2, 3 units, so 1 + 2 ties 3.
 BOOST_AUTO_TEST_CASE(equal_dag_score_above_v3_breaks_by_height_before_hash)
 {
-    CBlockIndex* oldBest = pindexBest;
+    LocalDAGScope scope;
 
     const uint256 hParent(4243000);
     const uint256 hFirst = ~uint256(1);
@@ -221,14 +244,10 @@ BOOST_AUTO_TEST_CASE(equal_dag_score_above_v3_breaks_by_height_before_hash)
     second.pprev = &first;
     shortTip.pprev = &parent;
 
-    mapBlockIndex[hParent] = &parent;
-    mapBlockIndex[hFirst] = &first;
-    mapBlockIndex[hSecond] = &second;
-    mapBlockIndex[hShort] = &shortTip;
-    parent.phashBlock = &mapBlockIndex.find(hParent)->first;
-    first.phashBlock = &mapBlockIndex.find(hFirst)->first;
-    second.phashBlock = &mapBlockIndex.find(hSecond)->first;
-    shortTip.phashBlock = &mapBlockIndex.find(hShort)->first;
+    scope.Index(hParent, parent);
+    scope.Index(hFirst, first);
+    scope.Index(hSecond, second);
+    scope.Index(hShort, shortTip);
 
     std::vector<uint256> noParents;
     std::vector<uint256> onParent;
@@ -254,23 +273,13 @@ BOOST_AUTO_TEST_CASE(equal_dag_score_above_v3_breaks_by_height_before_hash)
 
     CBlockIndex* selected = g_dagManager.SelectBestDAGTip();
     BOOST_CHECK(selected == &second);
-
-    g_dagManager.RemoveBlockDAGData(hShort);
-    g_dagManager.RemoveBlockDAGData(hSecond);
-    g_dagManager.RemoveBlockDAGData(hFirst);
-    g_dagManager.RemoveBlockDAGData(hParent);
-    mapBlockIndex.erase(hShort);
-    mapBlockIndex.erase(hSecond);
-    mapBlockIndex.erase(hFirst);
-    mapBlockIndex.erase(hParent);
-    pindexBest = oldBest;
 }
 
 // At and above V3 an equal DAG score breaks on higher height first, then hash. Here the
 // lower tip holds the lower hash, so the two rules disagree.
 BOOST_AUTO_TEST_CASE(v3_equal_dag_score_breaks_by_height_before_hash)
 {
-    CBlockIndex* oldBest = pindexBest;
+    LocalDAGScope scope;
     BOOST_REQUIRE(g_dagManager.GetDAGTips().empty());
 
     // A block whose compact target is zero contributes no trust, which is what
@@ -292,12 +301,9 @@ BOOST_AUTO_TEST_CASE(v3_equal_dag_score_breaks_by_height_before_hash)
     root.nBits = 0;
     highTip.nBits = 0;
 
-    mapBlockIndex[hLow] = &lowTip;
-    mapBlockIndex[hRoot] = &root;
-    mapBlockIndex[hHigh] = &highTip;
-    lowTip.phashBlock = &mapBlockIndex.find(hLow)->first;
-    root.phashBlock = &mapBlockIndex.find(hRoot)->first;
-    highTip.phashBlock = &mapBlockIndex.find(hHigh)->first;
+    scope.Index(hLow, lowTip);
+    scope.Index(hRoot, root);
+    scope.Index(hHigh, highTip);
 
     std::vector<uint256> noParents;
     std::vector<uint256> rootOnly;
@@ -315,14 +321,6 @@ BOOST_AUTO_TEST_CASE(v3_equal_dag_score_breaks_by_height_before_hash)
 
     CBlockIndex* selected = g_dagManager.SelectBestDAGTip();
     BOOST_CHECK(selected == &highTip);
-
-    g_dagManager.RemoveBlockDAGData(hHigh);
-    g_dagManager.RemoveBlockDAGData(hRoot);
-    g_dagManager.RemoveBlockDAGData(hLow);
-    mapBlockIndex.erase(hHigh);
-    mapBlockIndex.erase(hRoot);
-    mapBlockIndex.erase(hLow);
-    pindexBest = oldBest;
 }
 
 BOOST_AUTO_TEST_CASE(dag_sibling_conflict_detection_covers_nullifiers_and_prevouts)
@@ -710,7 +708,7 @@ BOOST_AUTO_TEST_CASE(dag_sibling_precedence_is_independent_of_dag_order_rebuilds
     const int nDAGHeight = FORK_HEIGHT_DAG;
     BOOST_REQUIRE(nDAGHeight + 3 < FORK_HEIGHT_EPOCH_STATE_V3);
 
-    CBlockIndex* pOldBest = pindexBest;
+    LocalDAGScope scope;
 
     // hMerge is the smallest of the five, so the pre-rebuild hash rule answers "no
     // sibling precedes me" while the height rule and any rebuilt order answer "both do".
@@ -736,16 +734,11 @@ BOOST_AUTO_TEST_CASE(dag_sibling_precedence_is_independent_of_dag_order_rebuilds
     child.pprev = &siblingA;
     merge.pprev = &child;
 
-    mapBlockIndex[hParent] = &parent;
-    mapBlockIndex[hSiblingA] = &siblingA;
-    mapBlockIndex[hSiblingB] = &siblingB;
-    mapBlockIndex[hChild] = &child;
-    mapBlockIndex[hMerge] = &merge;
-    parent.phashBlock = &mapBlockIndex.find(hParent)->first;
-    siblingA.phashBlock = &mapBlockIndex.find(hSiblingA)->first;
-    siblingB.phashBlock = &mapBlockIndex.find(hSiblingB)->first;
-    child.phashBlock = &mapBlockIndex.find(hChild)->first;
-    merge.phashBlock = &mapBlockIndex.find(hMerge)->first;
+    scope.Index(hParent, parent);
+    scope.Index(hSiblingA, siblingA);
+    scope.Index(hSiblingB, siblingB);
+    scope.Index(hChild, child);
+    scope.Index(hMerge, merge);
 
     std::vector<uint256> noParents;
     std::vector<uint256> ofParent(1, hParent);
@@ -802,18 +795,6 @@ BOOST_AUTO_TEST_CASE(dag_sibling_precedence_is_independent_of_dag_order_rebuilds
     BOOST_CHECK(!DAGSiblingPrecedesBlock(hSiblingA, hSiblingA));
     BOOST_CHECK(DAGSiblingPrecedesBlock(hSiblingB, hSiblingA));
     BOOST_CHECK(!DAGSiblingPrecedesBlock(hSiblingA, hSiblingB));
-
-    g_dagManager.RemoveBlockDAGData(hMerge);
-    g_dagManager.RemoveBlockDAGData(hChild);
-    g_dagManager.RemoveBlockDAGData(hSiblingB);
-    g_dagManager.RemoveBlockDAGData(hSiblingA);
-    g_dagManager.RemoveBlockDAGData(hParent);
-    mapBlockIndex.erase(hMerge);
-    mapBlockIndex.erase(hChild);
-    mapBlockIndex.erase(hSiblingB);
-    mapBlockIndex.erase(hSiblingA);
-    mapBlockIndex.erase(hParent);
-    pindexBest = pOldBest;
 }
 
 // Schema-V3 epoch order ranks parents by nDAGScore, which below FORK_HEIGHT_DAGKNIGHT
@@ -821,8 +802,7 @@ BOOST_AUTO_TEST_CASE(dag_sibling_precedence_is_independent_of_dag_order_rebuilds
 // networks never hit this). The order must be stable across a rebuild.
 BOOST_AUTO_TEST_CASE(schema_v3_order_is_stable_across_a_dag_rebuild_below_dagknight)
 {
-    const bool fOldRegTest = fRegTest;
-    const bool fOldTestNet = fTestNet;
+    LocalDAGScope scope;
     fRegTest = false;
     fTestNet = false;   // mainnet fork heights
 
@@ -834,8 +814,6 @@ BOOST_AUTO_TEST_CASE(schema_v3_order_is_stable_across_a_dag_rebuild_below_dagkni
 
     const int nBase = FORK_HEIGHT_EPOCH_STATE_V3 + 100;
     BOOST_REQUIRE(nBase + 3 < FORK_HEIGHT_DAGKNIGHT);
-
-    CBlockIndex* pOldBest = pindexBest;
 
     uint256 hParent(0x9db0001);
     uint256 hSiblingA(0x9db0002);
@@ -866,16 +844,11 @@ BOOST_AUTO_TEST_CASE(schema_v3_order_is_stable_across_a_dag_rebuild_below_dagkni
     child.nBits = 0x1d00ffff;
     merge.nBits = 0x1d00ffff;
 
-    mapBlockIndex[hParent] = &parent;
-    mapBlockIndex[hSiblingA] = &siblingA;
-    mapBlockIndex[hSiblingB] = &siblingB;
-    mapBlockIndex[hChild] = &child;
-    mapBlockIndex[hMerge] = &merge;
-    parent.phashBlock = &mapBlockIndex.find(hParent)->first;
-    siblingA.phashBlock = &mapBlockIndex.find(hSiblingA)->first;
-    siblingB.phashBlock = &mapBlockIndex.find(hSiblingB)->first;
-    child.phashBlock = &mapBlockIndex.find(hChild)->first;
-    merge.phashBlock = &mapBlockIndex.find(hMerge)->first;
+    scope.Index(hParent, parent);
+    scope.Index(hSiblingA, siblingA);
+    scope.Index(hSiblingB, siblingB);
+    scope.Index(hChild, child);
+    scope.Index(hMerge, merge);
 
     std::vector<uint256> noParents;
     std::vector<uint256> ofParent(1, hParent);
@@ -952,21 +925,6 @@ BOOST_AUTO_TEST_CASE(schema_v3_order_is_stable_across_a_dag_rebuild_below_dagkni
                         "ColorBlock produced a different nDAGScore on rebuild than on arrival, "
                         "so GetDAGKnightSelectedParent ranks the same committed parents "
                         "differently depending on local rebuild history");
-
-    g_dagManager.RemoveBlockDAGData(hMerge);
-    g_dagManager.RemoveBlockDAGData(hChild);
-    g_dagManager.RemoveBlockDAGData(hSiblingB);
-    g_dagManager.RemoveBlockDAGData(hSiblingA);
-    g_dagManager.RemoveBlockDAGData(hParent);
-    mapBlockIndex.erase(hMerge);
-    mapBlockIndex.erase(hChild);
-    mapBlockIndex.erase(hSiblingB);
-    mapBlockIndex.erase(hSiblingA);
-    mapBlockIndex.erase(hParent);
-    pindexBest = pOldBest;
-
-    fRegTest = fOldRegTest;
-    fTestNet = fOldTestNet;
 }
 
 // BuildEpochStateV2Compat reads node-local fBlue, so it must never own an epoch with
