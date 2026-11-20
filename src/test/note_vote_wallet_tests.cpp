@@ -26,6 +26,8 @@
 #include "../txdb.h"
 #include "../util.h"
 #include "../wallet.h"
+#include "../walletdb.h"
+#include "../cn_payee.h"
 #include "synthetic_chain.h"
 
 #include <algorithm>
@@ -1133,6 +1135,199 @@ BOOST_AUTO_TEST_CASE(the_producer_window_is_the_note_vote_window)
                                              nBoundary + FINALITY_NOTE_VOTE_INCLUSION_WINDOW,
                                              keyImage, error));
     BOOST_CHECK_MESSAGE(Mentions(error, strClosed), error);
+}
+
+BOOST_AUTO_TEST_CASE(shielded_cn_exit_spends_only_its_named_note)
+{
+    LOCK(cs_main);
+    struct Fork
+    {
+        int saved = nRegtestCNPayeeHeight;
+        Fork() { nRegtestCNPayeeHeight = 100; }
+        ~Fork() { nRegtestCNPayeeHeight = saved; }
+    } fork;
+    struct Height
+    {
+        int saved = nBestHeight;
+        ~Height() { nBestHeight = saved; }
+    } height;
+    CTxDB db;
+    FundedNote note;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(FundNote(db, 0x79,
+        INNOVA_PRIVACY_VNEXT_COLLATERAL_ATTESTATION_AMOUNT, note, error), error);
+    VoteChain chain(0x6E770900U);
+    CEpochState anchor = AnchorRecord(note, chain.pBoundary);
+    ScopedEpochRecord record4(db, kEpoch - 1, anchor);
+    CEpochState next = anchor;
+    next.nEpoch = kEpoch;
+    next.nHeightStart = anchor.nHeightEnd + 1;
+    next.nHeightEnd = anchor.nHeightEnd + 300;
+    ScopedEpochRecord record5(db, kEpoch, next);
+    next.nEpoch = kEpoch + 1;
+    next.nHeightStart += 300;
+    next.nHeightEnd += 300;
+    ScopedEpochRecord record6(db, kEpoch + 1, next);
+    nBestHeight = next.nHeightEnd + 1;
+    CWallet wallet;
+    LoadWallet(wallet, note, 100);
+    const uint256 key = AsUint256(note.keyImage);
+    BOOST_REQUIRE(db.WritePrivacyVNextCollateral(key, CPrivacyVNextCollateralAttestation(
+        uint256(901), CNShieldedRegistrationContext(CKeyID(uint160(11))), 200)));
+    BOOST_CHECK(wallet.IsPrivacyVNextCollateralLocked(key));
+    CWalletTx exit;
+    int64_t fee = 0;
+    BOOST_REQUIRE_MESSAGE(wallet.CreatePrivacyVNextCollateralExit(key, false, exit, fee, error), error);
+    BOOST_CHECK(wallet.IsPrivacyVNextCollateralLocked(key));
+    BOOST_CHECK(wallet.setPrivacyVNextInFlight.empty());
+    BOOST_CHECK(exit.vin.empty());
+    BOOST_CHECK(exit.vout.empty());
+    PrivacyVNextStateEffects effects;
+    BOOST_REQUIRE(ExtractPrivacyVNextPayloadEffects(exit.nVersion, exit.privacyVNext.vchPayload, effects).IsValid());
+    BOOST_REQUIRE_EQUAL(effects.keyImages.size(), 1U);
+    BOOST_CHECK(effects.keyImages[0] == note.keyImage);
+    BOOST_CHECK(effects.attestationKeyImages.empty());
+    BOOST_CHECK_EQUAL(effects.nTransparentValueBalance, 0);
+    BOOST_CHECK_EQUAL(effects.nFee, MIN_TX_FEE_SHIELDED);
+    BOOST_CHECK_EQUAL(effects.outputLeaves.size(), 2U);
+    CCNPayeeState payees;
+    CCNShieldedPayee entry;
+    entry.height = 200;
+    entry.script = GetScriptForDestination(CKeyID(uint160(11)));
+    payees.shielded[key] = entry;
+    CCNPayeeUndo undo;
+    BOOST_REQUIRE(ApplyCNPayeeTx(payees, exit, nBestHeight, &undo));
+    BOOST_CHECK(payees.shielded.empty());
+    BOOST_CHECK_EQUAL(undo.previousShielded[key].height, 200);
+    std::vector<PrivacyVNextScanMatch> matches;
+    std::vector<PrivacyVNextDigest> images;
+    uint8_t count = 0;
+    const auto scanKeys = ScanKeysForPayload(note.seed, exit.privacyVNext.vchPayload, true);
+    BOOST_REQUIRE_MESSAGE(ScanPrivacyVNextPayload(PRIVACY_VNEXT_SCAN_FULL, LocalNetwork(), 0,
+        exit.nVersion, exit.privacyVNext.vchPayload, scanKeys, matches, images, count, error), error);
+    BOOST_REQUIRE_EQUAL(matches.size(), 2U);
+    BOOST_CHECK_EQUAL(matches[0].nAmount + matches[1].nAmount + fee, note.spend.nAmount);
+    BOOST_REQUIRE(db.ErasePrivacyVNextCollateral(key));
+    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralExit(key, false, exit, fee, error));
+}
+
+BOOST_AUTO_TEST_CASE(seed_only_restore_refuses_attested_note_for_vote_mix_and_transfer)
+{
+    LOCK(cs_main);
+    struct Height
+    {
+        int saved = nBestHeight;
+        ~Height() { nBestHeight = saved; }
+    } height;
+    CTxDB db;
+    FundedNote note;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(FundNote(db, 0x7b,
+        INNOVA_PRIVACY_VNEXT_COLLATERAL_ATTESTATION_AMOUNT, note, error), error);
+    VoteChain chain(0x6E770901U);
+    CEpochState anchor = AnchorRecord(note, chain.pBoundary);
+    ScopedEpochRecord record4(db, kEpoch - 1, anchor);
+    CEpochState next = anchor;
+    next.nEpoch = kEpoch;
+    next.nHeightStart = anchor.nHeightEnd + 1;
+    next.nHeightEnd = anchor.nHeightEnd + 300;
+    ScopedEpochRecord record5(db, kEpoch, next);
+    next.nEpoch = kEpoch + 1;
+    next.nHeightStart += 300;
+    next.nHeightEnd += 300;
+    ScopedEpochRecord record6(db, kEpoch + 1, next);
+    nBestHeight = next.nHeightEnd + 1;
+
+    // Restore only the encrypted seed, then rediscover the note.
+    CWallet restored("iv5-seed-only-collateral.dat");
+    CKeyingMaterial master(32, 0x31);
+    CSecret seed(note.seed.begin(), note.seed.end());
+    CPrivacyVNextSeedRecord backup;
+    backup.nGeneration = PRIVACY_VNEXT_WALLET_SEED_GENERATION;
+    backup.nNextAddressIndex = 1;
+    backup.hashSeedCommitment = Hash(seed.begin(), seed.end());
+    BOOST_REQUIRE(EncryptSecret(master, seed, uint256(1), backup.vchCryptedSeed));
+    BOOST_REQUIRE_MESSAGE(restored.LoadPrivacyVNextSeedRecord(backup, error), error);
+    BOOST_REQUIRE_MESSAGE(restored.UnlockPrivacyVNextSeed(master, error), error);
+    CKeyingMaterial recovered;
+    BOOST_REQUIRE(restored.GetPrivacyVNextSeed(recovered));
+    PrivacyVNextDigest recoveredSeed;
+    std::copy(recovered.begin(), recovered.end(), recoveredSeed.begin());
+    PrivacyVNextDerivedKeys keys;
+    BOOST_REQUIRE_MESSAGE(DerivePrivacyVNextKeys(recoveredSeed, LocalGenesis(), 0,
+        LocalNetwork(), 0, keys, error), error);
+    PrivacyVNextEncryptedNote encrypted;
+    encrypted.nOutputIndex = 0;
+    encrypted.genesis = LocalGenesis();
+    encrypted.leafO = note.encrypted.leaf.owner;
+    encrypted.leafC = note.encrypted.leaf.commitment;
+    encrypted.noteEphemeral = note.encrypted.noteEphemeral;
+    encrypted.tweakEphemeral = note.encrypted.tweakEphemeral;
+    encrypted.vchCiphertext = note.encrypted.vchRecipientCiphertext;
+    encrypted.inputContext = FundingContext();
+    PrivacyVNextScannedNote scanned;
+    BOOST_REQUIRE_MESSAGE(ScanPrivacyVNextNote(PRIVACY_VNEXT_SCAN_FULL, LocalNetwork(), 0,
+        encrypted, keys.viewSecret, keys.spendSecret, scanned, error), error);
+    BOOST_REQUIRE(scanned.keyImage == note.keyImage);
+    CPrivacyVNextWalletNote owned = WalletNoteOf(note, 100);
+    owned.vchSpendSecret = DigestBytes(scanned.spendSecret);
+    owned.vchY = DigestBytes(scanned.y);
+    owned.vchMask = DigestBytes(scanned.mask);
+    owned.vchKeyImage = DigestBytes(scanned.keyImage);
+    restored.vPrivacyVNextNotes.push_back(owned);
+    const uint256 key = AsUint256(scanned.keyImage);
+    struct WalletDB : CWalletDB
+    {
+        WalletDB() : CWalletDB("iv5-seed-only-collateral.dat") {}
+        using CDB::Exists;
+    } walletdb;
+    BOOST_REQUIRE(!walletdb.Exists(std::make_pair(std::string("iv5coll2"), key)));
+    BOOST_REQUIRE(restored.mapPrivacyVNextCollateral.empty());
+    BOOST_REQUIRE(!restored.IsPrivacyVNextNoteHeld(owned));
+    std::vector<CPrivacyVNextWalletNote> selected;
+    int64_t value = 0;
+    CPrivacyVNextWalletNote chosen;
+    std::vector<unsigned char> witness;
+    BOOST_REQUIRE(restored.SelectPrivacyVNextNotes(COIN, nBestHeight + 1, selected, value));
+    BOOST_REQUIRE(restored.SelectPrivacyVNextMixNote(db, owned.nAmount, nBestHeight + 1,
+        note.nTreeSize, chosen, error));
+    BOOST_REQUIRE_MESSAGE(restored.SelectPrivacyVNextVoteNote(db, note.vchTreeState,
+        DigestBytes(note.finalizedRoot), note.nTreeSize, nBestHeight + 1, COIN,
+        {}, chosen, witness, error), error);
+
+    BOOST_REQUIRE(db.WritePrivacyVNextCollateral(key, CPrivacyVNextCollateralAttestation(
+        uint256(903), CNShieldedRegistrationContext(CKeyID(uint160(12))), 200)));
+    struct Watch
+    {
+        CTxDB& db;
+        uint256 key;
+        ~Watch() { db.ErasePrivacyVNextCollateral(key); }
+    } watch{db, key};
+    BOOST_REQUIRE_MESSAGE(restored.RefreshPrivacyVNextCollateralLocks(error), error);
+    BOOST_CHECK(restored.IsPrivacyVNextCollateralLocked(key));
+    BOOST_CHECK(restored.mapPrivacyVNextCollateral.empty());
+    BOOST_CHECK(!restored.SelectPrivacyVNextNotes(COIN, nBestHeight + 1, selected, value));
+    BOOST_CHECK(!restored.SelectPrivacyVNextMixNote(db, owned.nAmount, nBestHeight + 1,
+        note.nTreeSize, chosen, error));
+    BOOST_CHECK_EQUAL(restored.CountPrivacyVNextMixNotes(db, owned.nAmount, nBestHeight + 1), 0U);
+    CWalletTx tx;
+    uint256 voted;
+    BOOST_CHECK(!restored.CreatePrivacyVNextNoteVote(db, anchor, chain.pBoundary->GetBlockHash(),
+        chain.pBoundary->nHeight, nBestHeight + 1, COIN, false, tx, voted, error));
+    BOOST_CHECK(Mentions(error, "no unspent IV5 note"));
+    PrivacyVNextAddressComponents recipient;
+    recipient.nNetwork = LocalNetwork();
+    recipient.nAddressType = 0;
+    recipient.spendPublic = keys.spendPublic;
+    recipient.viewPublic = keys.viewPublic;
+    std::string address;
+    BOOST_REQUIRE(EncodePrivacyVNextAddress(recipient, address, error));
+    int64_t fee = 0;
+    size_t inputs = 0;
+    BOOST_CHECK(!restored.CreatePrivacyVNextTransfer(address, COIN, iv5::DISCLOSURE_MASK,
+        false, tx, fee, inputs, error));
+    BOOST_CHECK(Mentions(error, "insufficient"));
+    BOOST_CHECK(!walletdb.Exists(std::make_pair(std::string("iv5coll2"), key)));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

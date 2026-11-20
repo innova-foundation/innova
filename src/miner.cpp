@@ -848,10 +848,10 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
                 CCNPayeeState state;
                 if (!LoadCNPayeeState(txdb, pindexPrev, state))
                 {
-                    printf("CreateNewBlock: public collateral state unavailable\n");
+                    printf("CreateNewBlock: CN payee state unavailable\n");
                     return NULL;
                 }
-                hasPayment = SelectCNPayee(state, pindexPrev->nHeight, payee);
+                hasPayment = SelectCNPayee(state, pindexPrev->nHeight, GetCNPayeeSeed(pindexPrev), payee);
             }
             else if(!collateralnodePayments.GetBlockPayee(pindexPrev->nHeight+1, payee)){
                 found = false;

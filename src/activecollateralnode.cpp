@@ -22,7 +22,7 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
     CTxDB db("r");
     CCNPayeeState state;
     if (!LoadCNPayeeState(db, pindexBest, state))
-    { reason = "CN registration state unavailable"; return false; }
+    { reason = "CN payee state unavailable"; return false; }
     const auto coin = state.coins.find(collateral);
     if (coin == state.coins.end())
     { reason = "CN collateral is not an unspent confirmed 25000 INN output"; return false; }
@@ -238,6 +238,38 @@ void CActiveCollateralnode::ManageStatus()
 {
     std::string errorMessage;
 
+    if (pwalletMain && IsCNPayeeActiveAtHeight(nBestHeight + 1))
+    {
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        CTxDB db("r");
+        CCNPayeeState state;
+        if (!LoadCNPayeeState(db, pindexBest, state))
+        {
+            status = COLLATERALNODE_NOT_CAPABLE;
+            notCapableReason = "CN payee state unavailable";
+            return;
+        }
+        bool owned = false, eligible = false;
+        {
+            LOCK(pwalletMain->cs_shielded);
+            for (const auto& note : pwalletMain->vPrivacyVNextNotes)
+            {
+                if (note.vchKeyImage.size() != 32) continue;
+                const uint256 key(note.vchKeyImage);
+                const auto entry = state.shielded.find(key);
+                if (entry == state.shielded.end()) continue;
+                owned = true;
+                eligible |= entry->second.height <= nBestHeight - CN_PAYEE_MIN_DEPTH;
+            }
+        }
+        if (owned)
+        {
+            status = eligible ? COLLATERALNODE_IS_CAPABLE : COLLATERALNODE_INPUT_TOO_NEW;
+            notCapableReason = eligible ? "" : "Shielded CN registration is maturing";
+            return;
+        }
+    }
+
     if(!fCollateralNode) return;
 
     if (fDebug) printf("CActiveCollateralnode::ManageStatus() - Begin\n");
@@ -387,6 +419,7 @@ bool CActiveCollateralnode::RegisterFromPrivateCollateral(std::string& errorMess
     CTxDB txdb("r");
     for (size_t i = 0; i < vRecords.size(); ++i) {
         const CPrivacyVNextCollateralRegistration& record = vRecords[i];
+        if (record.nKind != IV5_COLLATERAL_LEGACY) continue;
         CPrivacyVNextCollateralAttestation attested;
         bool fLocalFailure = false;
         if(!IsPrivacyVNextCollateralRegistered(txdb, record.keyImage, attested, fLocalFailure))

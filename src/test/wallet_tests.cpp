@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "main.h"
+#include "cn_payee.h"
 #include "privacy_vnext_ffi.h"
 #include "wallet.h"
 #include "walletdb.h"
@@ -819,6 +820,117 @@ BOOST_AUTO_TEST_CASE(privacy_vnext_collateral_lock_excludes_a_note_across_reload
 
 // Ranking for a private registration: provenance dominates age (an old shield-funded
 // note ranks below a fresh mask-7 self-transfer); within a class the oldest note wins.
+BOOST_AUTO_TEST_CASE(restored_notes_derive_collateral_locks_from_chain)
+{
+    LOCK(cs_main);
+    CTxDB db;
+    CWallet restored;
+    const int height = 1000;
+    CPrivacyVNextWalletNote note = MakeVNextNote(25000ULL * COIN,
+        height - MIN_SHIELDED_SPEND_DEPTH, true, 0x76);
+    note.nLeafIndex = 0;
+    restored.vPrivacyVNextNotes.push_back(note);
+    uint256 key;
+    std::copy(note.vchKeyImage.begin(), note.vchKeyImage.end(), key.begin());
+    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(9)));
+    BOOST_REQUIRE(db.ErasePrivacyVNextNullifier(key));
+    BOOST_REQUIRE(db.WritePrivacyVNextCollateral(key,
+        CPrivacyVNextCollateralAttestation(uint256(991), context, 100)));
+    std::string error;
+    BOOST_REQUIRE(restored.RefreshPrivacyVNextCollateralLocks(error));
+    BOOST_CHECK(restored.mapPrivacyVNextCollateral.empty());
+    BOOST_CHECK(restored.IsPrivacyVNextNoteCollateralLocked(note));
+    BOOST_CHECK(restored.setPrivacyVNextChainCollateral.count(key));
+    std::vector<CPrivacyVNextWalletNote> selected;
+    int64_t value;
+    BOOST_CHECK(!restored.SelectPrivacyVNextNotes(1, height, selected, value));
+    CPrivacyVNextWalletNote selectedNote;
+    BOOST_CHECK(!restored.SelectPrivacyVNextMixNote(db, note.nAmount, height, 1, selectedNote, error));
+    BOOST_CHECK_EQUAL(restored.CountPrivacyVNextMixNotes(db, note.nAmount, height), 0U);
+    std::vector<unsigned char> witness;
+    BOOST_CHECK(!restored.SelectPrivacyVNextVoteNote(db, std::vector<unsigned char>(1, 0),
+        std::vector<unsigned char>(32, 0), 1, height, COIN, std::set<uint256>(), selectedNote, witness, error));
+    CPrivacyVNextNullifierSpent spent;
+    spent.txnHash = uint256(992);
+    spent.nHeight = height;
+    spent.nIndex = 0;
+    BOOST_REQUIRE(db.WritePrivacyVNextNullifier(key, spent));
+    BOOST_CHECK(!restored.IsPrivacyVNextCollateralLocked(key));
+    BOOST_REQUIRE(db.ErasePrivacyVNextNullifier(key));
+    BOOST_CHECK(restored.IsPrivacyVNextCollateralLocked(key));
+    BOOST_REQUIRE(db.ErasePrivacyVNextCollateral(key));
+    BOOST_CHECK(!restored.IsPrivacyVNextCollateralLocked(key));
+}
+
+BOOST_AUTO_TEST_CASE(typed_collateral_records_migrate_legacy_wallets)
+{
+    struct RawWalletDB : CWalletDB
+    {
+        explicit RawWalletDB(const std::string& file) : CWalletDB(file) {}
+        using CDB::Write;
+        using CDB::Exists;
+        using CDB::Read;
+    } db("iv5-typed-collateral.dat");
+    const CPrivacyVNextWalletNote note = MakeVNextNote(25000ULL * COIN, 10, true, 0x77);
+    CPrivacyVNextCollateralRegistration old = MakeCollateralRecord(note);
+    const auto oldKey = std::make_pair(std::string("iv5coll"), old.keyImage);
+    BOOST_REQUIRE(db.Write(oldKey, static_cast<const CPrivacyVNextLegacyCollateralRegistration&>(old)));
+    CWallet loaded("iv5-typed-collateral.dat");
+    BOOST_REQUIRE_EQUAL(db.LoadWallet(&loaded), DB_LOAD_OK);
+    CPrivacyVNextCollateralRegistration migrated;
+    BOOST_REQUIRE(loaded.GetPrivacyVNextCollateralRegistration(old.keyImage, migrated));
+    BOOST_CHECK_EQUAL(migrated.nVersion, 1);
+    BOOST_CHECK_EQUAL(migrated.nKind, IV5_COLLATERAL_LEGACY);
+    BOOST_CHECK(migrated.hashContext == old.hashContext);
+    BOOST_CHECK(!db.Exists(oldKey));
+    BOOST_REQUIRE(db.Read(std::make_pair(std::string("iv5coll2"), old.keyImage), migrated));
+    CPrivacyVNextCollateralRegistration shielded;
+    shielded.nKind = IV5_COLLATERAL_SHIELDED_CN;
+    shielded.keyImage = uint256(1999);
+    shielded.fundingTxHash = uint256(2000);
+    shielded.payoutKeyId = uint160(1);
+    shielded.hashContext = CNShieldedRegistrationContext(CKeyID(shielded.payoutKeyId));
+    BOOST_REQUIRE(shielded.IsValid());
+    BOOST_REQUIRE(db.WritePrivacyVNextCollateral(shielded));
+    CWallet reopened("iv5-typed-collateral.dat");
+    BOOST_REQUIRE_EQUAL(db.LoadWallet(&reopened), DB_LOAD_OK);
+    BOOST_REQUIRE(reopened.GetPrivacyVNextCollateralRegistration(shielded.keyImage, migrated));
+    BOOST_CHECK_EQUAL(migrated.nKind, IV5_COLLATERAL_SHIELDED_CN);
+    migrated.nVersion = 2;
+    BOOST_CHECK(!migrated.IsValid());
+    migrated = shielded;
+    migrated.payoutKeyId = uint160(2);
+    BOOST_CHECK(!migrated.IsValid());
+    BOOST_REQUIRE(db.ErasePrivacyVNextCollateral(old.keyImage));
+    BOOST_REQUIRE(db.ErasePrivacyVNextCollateral(shielded.keyImage));
+}
+
+BOOST_AUTO_TEST_CASE(cn_payout_keys_cannot_be_reused_and_delay_survives_restore)
+{
+    CWallet wallet;
+    CKey key;
+    key.MakeNewKey(true);
+    const CKeyID id = key.GetPubKey().GetID();
+    BOOST_CHECK(wallet.IsFreshCNPayeeKey(id));
+    CWalletTx tx;
+    tx.vout.push_back(CTxOut(COIN, GetScriptForDestination(id)));
+    wallet.mapWallet[uint256(77)] = tx;
+    BOOST_CHECK(!wallet.IsFreshCNPayeeKey(id));
+    wallet.mapWallet.clear();
+    wallet.setCNPayeeKeys.insert(id);
+    BOOST_CHECK(!wallet.IsFreshCNPayeeKey(id));
+    wallet.vchPrivacyVNextSeed.assign(32, 0x17);
+    CWallet restored;
+    restored.vchPrivacyVNextSeed = wallet.vchPrivacyVNextSeed;
+    CPrivacyVNextWalletNote note;
+    note.txhash = uint256(31);
+    note.nHeight = 100;
+    const int earliest = wallet.PrivacyVNextCNAttestationHeight(note);
+    BOOST_CHECK_EQUAL(restored.PrivacyVNextCNAttestationHeight(note), earliest);
+    BOOST_CHECK(earliest >= note.nHeight + MIN_SHIELDED_SPEND_DEPTH + 100);
+    BOOST_CHECK(earliest <= note.nHeight + MIN_SHIELDED_SPEND_DEPTH + 1000);
+}
+
 BOOST_AUTO_TEST_CASE(privacy_vnext_collateral_candidates_rank_by_provenance_then_age)
 {
     std::vector<CPrivacyVNextCollateralCandidate> v(5);

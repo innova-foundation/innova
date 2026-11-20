@@ -10,6 +10,8 @@
 
 #include "../privacy_vnext/rust/include/innova_privacy_vnext.h"
 #include "../main.h"
+#include "../cn_payee.h"
+#include "../wallet.h"
 #include "../ed25519_zk.h"
 #include "../privacy_vnext_builder.h"
 #include "../privacy_vnext_ffi.h"
@@ -656,7 +658,7 @@ BOOST_AUTO_TEST_CASE(an_attestation_is_watched_and_never_spent)
     bool fLocalFailure = false;
     BOOST_REQUIRE_MESSAGE(
         ConnectPrivacyVNextAttestations(txdb, tx, effects, 900, false,
-                                        setBlockAttestations, fLocalFailure,
+                                        setBlockAttestations, std::set<uint256>(), fLocalFailure,
                                         error),
         error);
 
@@ -845,10 +847,10 @@ BOOST_AUTO_TEST_CASE(a_note_is_attested_once_and_only_while_unspent)
         std::set<uint256> setBlock;
         BOOST_CHECK(ConnectPrivacyVNextAttestations(txdb, first, effects, 901,
                                                     true, setBlock,
-                                                    fLocalFailure, error));
+                                                    std::set<uint256>(), fLocalFailure, error));
         BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, first, effects, 901,
                                                      true, setBlock,
-                                                     fLocalFailure, error));
+                                                     std::set<uint256>(), fLocalFailure, error));
         BOOST_CHECK(!fLocalFailure);
     }
 
@@ -857,14 +859,14 @@ BOOST_AUTO_TEST_CASE(a_note_is_attested_once_and_only_while_unspent)
         std::set<uint256> setBlock;
         BOOST_REQUIRE(ConnectPrivacyVNextAttestations(txdb, first, effects, 901,
                                                       false, setBlock,
-                                                      fLocalFailure, error));
+                                                      std::set<uint256>(), fLocalFailure, error));
     }
     {
         std::set<uint256> setBlock;
         const CTransaction second = CarryingTx(payload, 1500000003);
         BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, second, effects, 902,
                                                      false, setBlock,
-                                                     fLocalFailure, error));
+                                                     std::set<uint256>(), fLocalFailure, error));
         BOOST_CHECK(!fLocalFailure);
     }
     BOOST_REQUIRE(DisconnectPrivacyVNextAttestations(txdb, first, effects,
@@ -881,7 +883,7 @@ BOOST_AUTO_TEST_CASE(a_note_is_attested_once_and_only_while_unspent)
         std::set<uint256> setBlock;
         BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, first, effects, 903,
                                                      false, setBlock,
-                                                     fLocalFailure, error));
+                                                     std::set<uint256>(), fLocalFailure, error));
         BOOST_CHECK(!fLocalFailure);
     }
     BOOST_REQUIRE(txdb.ErasePrivacyVNextNullifier(watched));
@@ -919,7 +921,7 @@ BOOST_AUTO_TEST_CASE(a_spend_deregisters_and_a_reorg_restores)
     std::set<uint256> setBlock;
     BOOST_REQUIRE(ConnectPrivacyVNextAttestations(txdb, attestation, effects,
                                                   910, false, setBlock,
-                                                  fLocalFailure, error));
+                                                  std::set<uint256>(), fLocalFailure, error));
     BOOST_CHECK(IsPrivacyVNextCollateralRegistered(txdb, watched, live,
                                                    fLocalFailure));
 
@@ -952,7 +954,7 @@ BOOST_AUTO_TEST_CASE(a_spend_deregisters_and_a_reorg_restores)
         std::set<uint256> setReplay;
         BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, attestation, effects,
                                                      911, false, setReplay,
-                                                     fLocalFailure, error));
+                                                     std::set<uint256>(), fLocalFailure, error));
     }
     BOOST_CHECK(!IsPrivacyVNextCollateralRegistered(txdb, watched, live,
                                                     fLocalFailure));
@@ -1302,14 +1304,14 @@ BOOST_AUTO_TEST_CASE(a_member_registration_is_refused_at_every_height)
             BOOST_CHECK_MESSAGE(
                 !ConnectPrivacyVNextAttestations(txdb, tx, effects,
                                                  arms[i].nHeight, false, setBlock,
-                                                 fLocalFailure, error),
+                                                 std::set<uint256>(), fLocalFailure, error),
                 "operation 9 connected at arm " << i);
             BOOST_CHECK(!fLocalFailure);
             BOOST_CHECK(setBlock.empty());
             std::set<uint256> setCheck;
             BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, tx, effects,
                                                          arms[i].nHeight, true,
-                                                         setCheck, fLocalFailure,
+                                                         setCheck, std::set<uint256>(), fLocalFailure,
                                                          error));
             CPrivacyVNextCollateralAttestation unwritten;
             BOOST_CHECK_EQUAL(
@@ -1324,7 +1326,7 @@ BOOST_AUTO_TEST_CASE(a_member_registration_is_refused_at_every_height)
                 ConnectPrivacyVNextAttestations(txdb, collateralTx,
                                                 collateralEffects,
                                                 arms[i].nHeight, false, setBlock,
-                                                fLocalFailure, error),
+                                                std::set<uint256>(), fLocalFailure, error),
                 error);
             CPrivacyVNextCollateralAttestation attested;
             BOOST_REQUIRE_EQUAL(
@@ -1461,7 +1463,7 @@ BOOST_AUTO_TEST_CASE(a_member_key_off_the_curve_is_refused)
     std::set<uint256> setBlock;
     bool fLocalFailure = false;
     BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, tx, effects, 980, false,
-                                                 setBlock, fLocalFailure,
+                                                 setBlock, std::set<uint256>(), fLocalFailure,
                                                  error));
     BOOST_CHECK(!fLocalFailure);
 
@@ -1886,6 +1888,116 @@ BOOST_AUTO_TEST_CASE(a_note_vote_binds_its_boundary_and_its_operation)
     std::vector<unsigned char> relabeled = payload;
     relabeled[2] = iv5::NOTE_TRANSFER;
     BOOST_CHECK_NE(ValidationResult(relabeled), kValid);
+}
+
+BOOST_AUTO_TEST_CASE(icns_spend_then_attest_check_and_connect_match)
+{
+    LOCK(cs_main);
+    CTxDB txdb;
+    BOOST_REQUIRE(txdb.TxnBegin());
+    PrivacyVNextStateEffects effects;
+    PrivacyVNextDigest image;
+    image.fill(0x6d);
+    effects.attestationKeyImages.push_back(image);
+    const uint256 key = AsUint256(image);
+    BOOST_REQUIRE(txdb.ErasePrivacyVNextNullifier(key));
+    BOOST_REQUIRE(txdb.ErasePrivacyVNextCollateral(key));
+    CTransaction tx;
+    std::string error;
+    for (bool justCheck : {true, false})
+    {
+        std::set<uint256> attestations, spent;
+        spent.insert(key);
+        if (!justCheck)
+        {
+            CPrivacyVNextNullifierSpent consumed;
+            consumed.txnHash = uint256(123);
+            consumed.nIndex = 0;
+            consumed.nHeight = 1000;
+            BOOST_REQUIRE(txdb.WritePrivacyVNextNullifier(key, consumed));
+        }
+        bool local = false;
+        BOOST_CHECK(!ConnectPrivacyVNextAttestations(txdb, tx, effects, 1000,
+                                                     justCheck, attestations, spent, local, error));
+        BOOST_CHECK(!local);
+        CPrivacyVNextCollateralAttestation unwritten;
+        BOOST_CHECK(txdb.ReadPrivacyVNextCollateralStatus(key, unwritten) == TXDB_READ_NOT_FOUND);
+    }
+    BOOST_REQUIRE(txdb.TxnAbort());
+}
+
+BOOST_AUTO_TEST_CASE(icns_attest_then_spend_has_no_live_payee)
+{
+    LOCK(cs_main);
+    struct Fork
+    {
+        int saved = nRegtestCNPayeeHeight;
+        Fork() { nRegtestCNPayeeHeight = 100; }
+        ~Fork() { nRegtestCNPayeeHeight = saved; }
+    } fork;
+    CTxDB txdb;
+    FundedNote note;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(FundNote(txdb, 0x72, kTier, note, error), error);
+    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(0x73)));
+    PrivacyVNextDigest registration;
+    std::copy(context.begin(), context.end(), registration.begin());
+    std::vector<unsigned char> payload;
+    PrivacyVNextDigest image;
+    BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextCollateralAttestationPayload(
+        LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
+        NoTransparentSide(), registration, note.spend, payload, image, error), error);
+    const CTransaction attest = CarryingTx(payload, 1500000090);
+    PrivacyVNextStateEffects effects, connected;
+    BOOST_REQUIRE(ExtractPrivacyVNextPayloadEffects(attest.nVersion, payload, effects).IsValid());
+    BOOST_REQUIRE(ExtractPrivacyVNextConnectedPayloadEffects(attest.nVersion, payload, connected).IsValid());
+    BOOST_CHECK(effects.attestationKeyImages == connected.attestationKeyImages);
+    BOOST_CHECK(effects.registrationContext == connected.registrationContext);
+    CCNPayeeState state;
+    CCNPayeeUndo undo;
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, attest, 1000, &undo));
+    BOOST_REQUIRE_EQUAL(state.shielded.size(), 1U);
+    const uint256 key = AsUint256(image);
+    PrivacyVNextStateEffects spend;
+    spend.keyImages.push_back(image);
+    ApplyCNPayeeShieldedEffects(state, spend, 1000, &undo);
+    BOOST_CHECK(state.shielded.empty());
+    BOOST_CHECK_EQUAL(undo.previousShielded[key].height, -1);
+    payload.pop_back();
+    BOOST_CHECK(!ExtractPrivacyVNextConnectedPayloadEffects(attest.nVersion, payload, connected).IsValid());
+}
+
+BOOST_AUTO_TEST_CASE(icns_builder_refuses_before_fork)
+{
+    LOCK(cs_main);
+    struct Fork
+    {
+        int saved = nRegtestCNPayeeHeight;
+        Fork() { nRegtestCNPayeeHeight = nBestHeight + 2; }
+        ~Fork() { nRegtestCNPayeeHeight = saved; }
+    } fork;
+    CWallet wallet;
+    wallet.privacyVNextSeedRecord.nGeneration = PRIVACY_VNEXT_WALLET_SEED_GENERATION;
+    wallet.vchPrivacyVNextSeed.assign(32, 0x29);
+    CPrivacyVNextWalletNote note;
+    note.nAmount = kTier;
+    note.vchOwner.assign(32, 1);
+    note.vchNullifierBase.assign(32, 2);
+    note.vchCommitment.assign(32, 3);
+    note.vchSpendSecret.assign(32, 4);
+    note.vchY.assign(32, 5);
+    note.vchMask.assign(32, 6);
+    note.vchKeyImage.assign(32, 7);
+    CWalletTx tx;
+    uint256 key;
+    std::string error;
+    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note,
+        CNShieldedRegistrationContext(CKeyID(uint160(1))), false, tx, key, error));
+    BOOST_CHECK_EQUAL(error, "shielded CN registration has not activated");
+    nRegtestCNPayeeHeight = nBestHeight + 1;
+    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note,
+        CNShieldedRegistrationContext(CKeyID(uint160(1))), false, tx, key, error));
+    BOOST_CHECK_NE(error, "shielded CN registration has not activated");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

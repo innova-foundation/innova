@@ -11,8 +11,12 @@
 #include "../hooks.h"
 #include "../init.h"
 #include "../wallet.h"
+#include "../privacy_vnext_ffi.h"
+#include "../privacy_vnext/iv5_protocol.h"
 
 #include <memory>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 
 BOOST_AUTO_TEST_SUITE(cn_payee_tests)
@@ -69,6 +73,8 @@ struct Node
 struct Chain
 {
     std::vector<std::unique_ptr<CBlockIndex> > blocks;
+    unsigned int tag;
+    Chain() { static unsigned int next = 900000; tag = next; next += 100000; }
     ~Chain()
     {
         for (auto it = blocks.rbegin(); it != blocks.rend(); ++it)
@@ -77,14 +83,25 @@ struct Chain
             mapBlockIndex.erase((*it)->GetBlockHash());
         }
     }
-    CBlockIndex* Add(CBlockIndex* prev)
+    CBlockIndex* Add(CBlockIndex* prev, const CTransaction* diskTx = NULL)
     {
         CBlock block;
         block.hashPrevBlock = prev ? prev->GetBlockHash() : uint256();
         block.nTime = 1400000000;
-        block.nNonce = 900000 + blocks.size();
+        block.nNonce = tag + blocks.size();
+        unsigned int file = 0, position = 0;
+        if (diskTx)
+        {
+            block.vtx.push_back(*diskTx);
+            block.hashMerkleRoot = block.BuildMerkleTree();
+            block.nBits = bnProofOfWorkLimit.GetCompact();
+            CBigNum target;
+            target.SetCompact(block.nBits);
+            while (block.GetPoWHash() > target.getuint256()) ++block.nNonce;
+            BOOST_REQUIRE(block.WriteToDisk(file, position));
+        }
         const uint256 hash = block.GetHash();
-        std::unique_ptr<CBlockIndex> p(new CBlockIndex(0, 0, block));
+        std::unique_ptr<CBlockIndex> p(new CBlockIndex(file, position, block));
         p->pprev = prev;
         p->nHeight = prev ? prev->nHeight + 1 : 0;
         const auto inserted = mapBlockIndex.insert(std::make_pair(hash, p.get()));
@@ -197,23 +214,23 @@ BOOST_AUTO_TEST_CASE(independent_derivations_and_score_agree)
     {
         nodes.emplace_back(i);
         registrations.push_back(nodes.back().Registration());
-        ApplyCNPayeeTx(first, nodes.back().collateral, 10);
-        ApplyCNPayeeTx(first, registrations.back(), 20);
+        BOOST_REQUIRE(ApplyCNPayeeTx(first, nodes.back().collateral, 10));
+        BOOST_REQUIRE(ApplyCNPayeeTx(first, registrations.back(), 20));
     }
     for (int i = 8; i >= 0; --i)
     {
-        ApplyCNPayeeTx(second, nodes[i].collateral, 10);
-        ApplyCNPayeeTx(second, registrations[i], 20);
+        BOOST_REQUIRE(ApplyCNPayeeTx(second, nodes[i].collateral, 10));
+        BOOST_REQUIRE(ApplyCNPayeeTx(second, registrations[i], 20));
     }
     CScript a, b, expected;
-    BOOST_REQUIRE(SelectCNPayee(first, 120, a));
-    BOOST_REQUIRE(SelectCNPayee(second, 120, b));
+    BOOST_REQUIRE(SelectCNPayee(first, 120, uint256(456), a));
+    BOOST_REQUIRE(SelectCNPayee(second, 120, uint256(456), b));
     BOOST_CHECK(a == b);
     uint256 best = ~uint256(0);
     for (const auto& coin : second.coins)
     {
         CHashWriter writer(SER_GETHASH, 0);
-        writer << second.hashTip << coin.first;
+        writer << uint256(456) << coin.first;
         const uint256 score = writer.GetHash();
         if (score < best) { best = score; expected = coin.second.script; }
     }
@@ -224,25 +241,25 @@ BOOST_AUTO_TEST_CASE(registration_and_both_confirmation_depths_are_required)
 {
     Node node(1);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 50);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 50));
     CScript payee;
-    BOOST_CHECK(!SelectCNPayee(state, 1000, payee));
+    BOOST_CHECK(!SelectCNPayee(state, 1000, uint256(456), payee));
     BOOST_CHECK(CheckCNRegistrationTx(state, node.Registration()));
-    ApplyCNPayeeTx(state, node.Registration(), 70);
-    BOOST_CHECK(!SelectCNPayee(state, 149, payee));
-    BOOST_CHECK(!SelectCNPayee(state, 169, payee));
-    BOOST_REQUIRE(SelectCNPayee(state, 170, payee));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(), 70));
+    BOOST_CHECK(!SelectCNPayee(state, 149, uint256(456), payee));
+    BOOST_CHECK(!SelectCNPayee(state, 169, uint256(456), payee));
+    BOOST_REQUIRE(SelectCNPayee(state, 170, uint256(456), payee));
     BOOST_CHECK(payee == node.Script());
     state.coins[node.Point()].height = 80;
-    BOOST_CHECK(!SelectCNPayee(state, 179, payee));
-    BOOST_CHECK(SelectCNPayee(state, 180, payee));
+    BOOST_CHECK(!SelectCNPayee(state, 179, uint256(456), payee));
+    BOOST_CHECK(SelectCNPayee(state, 180, uint256(456), payee));
 }
 
 BOOST_AUTO_TEST_CASE(forgery_wrong_amount_and_malformed_records_are_refused)
 {
     Node node(2), attacker(3);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
     CCNRegistration record = node.Record(), decoded;
     BOOST_CHECK(DecodeCNRegistration(CNRegistrationScript(record), decoded) == CN_REG_VALID);
     BOOST_CHECK(VerifyCNRegistration(decoded, node.Script(), node.Funding()));
@@ -252,9 +269,9 @@ BOOST_AUTO_TEST_CASE(forgery_wrong_amount_and_malformed_records_are_refused)
     CTransaction forged = node.Registration();
     forged.vout[0].scriptPubKey = CNRegistrationScript(record);
     BOOST_CHECK(!CheckCNRegistrationTx(state, forged));
-    ApplyCNPayeeTx(state, forged, 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, forged, 20));
     CScript payee;
-    BOOST_CHECK(!SelectCNPayee(state, 1000, payee));
+    BOOST_CHECK(!SelectCNPayee(state, 1000, uint256(456), payee));
     record = node.Record();
     record.collateral.n++;
     BOOST_CHECK(!VerifyCNRegistration(record, node.Script(), node.Funding()));
@@ -273,41 +290,41 @@ BOOST_AUTO_TEST_CASE(forgery_wrong_amount_and_malformed_records_are_refused)
         std::vector<unsigned char>(shortKey.begin(), shortKey.end()), decoded) == CN_REG_INVALID);
     Node small(4);
     small.collateral.vout[0].nValue--;
-    ApplyCNPayeeTx(state, small.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, small.collateral, 10));
     BOOST_CHECK(!CheckCNRegistrationTx(state, small.Registration()));
-    ApplyCNPayeeTx(state, small.Registration(), 20);
-    BOOST_CHECK(!SelectCNPayee(state, 1000, payee));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, small.Registration(), 20));
+    BOOST_CHECK(!SelectCNPayee(state, 1000, uint256(456), payee));
 }
 
 BOOST_AUTO_TEST_CASE(latest_valid_registration_wins_and_spend_removes_eligibility)
 {
     Node node(5), replacement(6);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
-    ApplyCNPayeeTx(state, node.Registration(), 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(), 20));
     CScript payee;
-    BOOST_REQUIRE(SelectCNPayee(state, 120, payee));
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee));
     node.nodeKey = replacement.nodeKey;
     BOOST_REQUIRE(CheckCNRegistrationTx(state, node.Registration(2)));
-    ApplyCNPayeeTx(state, node.Registration(2), 121);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(2), 121));
     BOOST_CHECK(state.coins[node.Point()].pubkey == replacement.nodeKey.GetPubKey());
-    BOOST_CHECK(!SelectCNPayee(state, 220, payee));
-    BOOST_CHECK(SelectCNPayee(state, 221, payee));
+    BOOST_CHECK(!SelectCNPayee(state, 220, uint256(456), payee));
+    BOOST_CHECK(SelectCNPayee(state, 221, uint256(456), payee));
     CCNRegistration forged = node.Record(3);
     BOOST_REQUIRE(replacement.collateralKey.SignCompact(CNRegistrationHash(forged), forged.signature));
     CTransaction invalid = node.Registration(3);
     invalid.vout[0].scriptPubKey = CNRegistrationScript(forged);
-    ApplyCNPayeeTx(state, invalid, 222);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, invalid, 222));
     BOOST_CHECK_EQUAL(state.coins[node.Point()].registrationHeight, 121);
     CTransaction spend;
     spend.vin.push_back(CTxIn(node.Point()));
     spend.vout.push_back(CTxOut(COIN, Payee(2)));
     spend.vout.push_back(CTxOut(0, CNRegistrationScript(node.Record())));
     BOOST_CHECK(!CheckCNRegistrationTx(state, spend));
-    ApplyCNPayeeTx(state, spend, 223);
-    ApplyCNPayeeTx(state, node.Registration(), 224);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, spend, 223));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(), 224));
     BOOST_CHECK(state.coins.empty());
-    BOOST_CHECK(!SelectCNPayee(state, 1000, payee));
+    BOOST_CHECK(!SelectCNPayee(state, 1000, uint256(456), payee));
     BOOST_CHECK(payee.empty());
 }
 
@@ -315,19 +332,19 @@ BOOST_AUTO_TEST_CASE(replayed_payload_does_not_reset_confirmation_depth)
 {
     Node node(10);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
     const CTransaction registration = node.Registration();
     BOOST_REQUIRE(CheckCNRegistrationTx(state, registration));
-    ApplyCNPayeeTx(state, registration, 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, registration, 20));
     const CNPayeeCoins saved = state.coins;
     BOOST_CHECK_EQUAL(state.coins[node.Point()].sequence, 1U);
     BOOST_CHECK(!CheckCNRegistrationTx(state, registration));
     CCNPayeeUndo undo;
-    ApplyCNPayeeTx(state, registration, 119, &undo);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, registration, 119, &undo));
     BOOST_CHECK(state.coins == saved);
     BOOST_CHECK(undo.previous.empty());
     CScript payee;
-    BOOST_REQUIRE(SelectCNPayee(state, 120, payee));
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee));
     BOOST_CHECK(payee == node.Script());
 }
 
@@ -335,7 +352,7 @@ BOOST_AUTO_TEST_CASE(copied_payload_with_foreign_funding_is_refused)
 {
     Node node(11), attacker(12);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
     CTransaction registration = node.Registration();
     CCNRegistration record;
     BOOST_REQUIRE(DecodeCNRegistration(registration.vout[0].scriptPubKey, record) == CN_REG_VALID);
@@ -344,13 +361,13 @@ BOOST_AUTO_TEST_CASE(copied_payload_with_foreign_funding_is_refused)
     BOOST_CHECK(!VerifyCNRegistration(record, node.Script(), copied));
     BOOST_CHECK(!CheckCNRegistrationTx(state, copied));
     const CNPayeeCoins unregistered = state.coins;
-    ApplyCNPayeeTx(state, copied, 19);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, copied, 19));
     BOOST_CHECK(state.coins == unregistered);
     BOOST_REQUIRE(CheckCNRegistrationTx(state, registration));
-    ApplyCNPayeeTx(state, registration, 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, registration, 20));
     const CNPayeeCoins confirmed = state.coins;
     BOOST_CHECK(!CheckCNRegistrationTx(state, copied));
-    ApplyCNPayeeTx(state, copied, 120);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, copied, 120));
     BOOST_CHECK(state.coins == confirmed);
 
     // Rebinding needs the collateral owner's signature.
@@ -361,7 +378,7 @@ BOOST_AUTO_TEST_CASE(copied_payload_with_foreign_funding_is_refused)
     BOOST_REQUIRE(attacker.collateralKey.SignCompact(CNRegistrationHash(record), record.signature));
     copied.vout[0].scriptPubKey = CNRegistrationScript(record);
     BOOST_CHECK(!CheckCNRegistrationTx(state, copied));
-    ApplyCNPayeeTx(state, copied, 121);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, copied, 121));
     BOOST_CHECK(state.coins == confirmed);
 }
 
@@ -370,13 +387,13 @@ BOOST_AUTO_TEST_CASE(stale_sequence_with_new_funding_cannot_replace_the_active_k
     Node node(13), replacement(14);
     const CKey originalKey = node.nodeKey;
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
     const CTransaction original = node.Registration();
-    ApplyCNPayeeTx(state, original, 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, original, 20));
     node.nodeKey = replacement.nodeKey;
     const CTransaction current = node.Registration(3);
     BOOST_REQUIRE(CheckCNRegistrationTx(state, current));
-    ApplyCNPayeeTx(state, current, 30);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, current, 30));
     const CNPayeeCoins saved = state.coins;
     BOOST_CHECK_EQUAL(state.coins[node.Point()].sequence, 3U);
 
@@ -389,16 +406,16 @@ BOOST_AUTO_TEST_CASE(stale_sequence_with_new_funding_cannot_replace_the_active_k
         BOOST_REQUIRE(VerifyCNRegistration(record, node.Script(), stale));
         BOOST_CHECK(!CheckCNRegistrationTx(state, stale));
         CCNPayeeUndo undo;
-        ApplyCNPayeeTx(state, stale, 130, &undo);
+        BOOST_REQUIRE(ApplyCNPayeeTx(state, stale, 130, &undo));
         BOOST_CHECK(state.coins == saved);
         BOOST_CHECK(undo.previous.empty());
     }
     BOOST_CHECK(!CheckCNRegistrationTx(state, original));
-    ApplyCNPayeeTx(state, original, 131);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, original, 131));
     BOOST_CHECK(state.coins == saved);
     const CTransaction next = node.Registration(4);
     BOOST_REQUIRE(CheckCNRegistrationTx(state, next));
-    ApplyCNPayeeTx(state, next, 132);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, next, 132));
     BOOST_CHECK_EQUAL(state.coins[node.Point()].sequence, 4U);
     BOOST_CHECK_EQUAL(state.coins[node.Point()].registrationHeight, 132);
     BOOST_CHECK(state.coins[node.Point()].pubkey == originalKey.GetPubKey());
@@ -408,12 +425,12 @@ BOOST_AUTO_TEST_CASE(sequence_survives_serialization_without_wrapping)
 {
     Node node(15);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
     CTransaction tx = node.Funding();
     const CCNRegistration record = node.Record(tx, std::numeric_limits<uint64_t>::max());
     tx.vout.push_back(CTxOut(0, CNRegistrationScript(record)));
     BOOST_REQUIRE(CheckCNRegistrationTx(state, tx));
-    ApplyCNPayeeTx(state, tx, 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, tx, 20));
     CDataStream bytes(SER_DISK, 0);
     bytes << state;
     CCNPayeeState restored;
@@ -422,7 +439,7 @@ BOOST_AUTO_TEST_CASE(sequence_survives_serialization_without_wrapping)
     BOOST_CHECK(!CheckCNRegistrationTx(restored, tx));
     const CTransaction wrapped = node.Registration();
     BOOST_CHECK(!CheckCNRegistrationTx(restored, wrapped));
-    ApplyCNPayeeTx(restored, wrapped, 120);
+    BOOST_REQUIRE(ApplyCNPayeeTx(restored, wrapped, 120));
     BOOST_CHECK(restored.coins == state.coins);
 }
 
@@ -462,15 +479,15 @@ BOOST_AUTO_TEST_CASE(repeated_sequence_in_one_transaction_is_refused)
 {
     Node node(17);
     CCNPayeeState state;
-    ApplyCNPayeeTx(state, node.collateral, 10);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 10));
     CTransaction tx = node.Registration();
     tx.vout.push_back(tx.vout[0]);
     BOOST_CHECK(!CheckCNRegistrationTx(state, tx));
-    ApplyCNPayeeTx(state, tx, 20);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, tx, 20));
     BOOST_CHECK_EQUAL(state.coins[node.Point()].sequence, 1U);
     BOOST_CHECK_EQUAL(state.coins[node.Point()].registrationHeight, 20);
     BOOST_CHECK(!CheckCNRegistrationTx(state, tx));
-    ApplyCNPayeeTx(state, tx, 120);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, tx, 120));
     BOOST_CHECK_EQUAL(state.coins[node.Point()].registrationHeight, 20);
 }
 
@@ -493,7 +510,7 @@ BOOST_AUTO_TEST_CASE(no_cn_falls_back_to_producer_without_changing_split)
     Heights heights;
     CCNPayeeState state;
     CScript payee;
-    BOOST_CHECK(!SelectCNPayee(state, 199, payee));
+    BOOST_CHECK(!SelectCNPayee(state, 199, uint256(456), payee));
     CTransaction reward;
     reward.vout.push_back(CTxOut(COIN, Payee(5)));
     BOOST_CHECK(CheckCNPayeePayment(200, reward, payee, COIN, {}));
@@ -511,18 +528,26 @@ BOOST_AUTO_TEST_CASE(registration_state_and_undo_survive_reopening)
     CBlockIndex* child = chain.Add(parent);
     Node node(7), other(8);
     CCNPayeeState state, saved;
-    ApplyCNPayeeTx(state, node.collateral, 0);
-    ApplyCNPayeeTx(state, node.Registration(), 0);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.collateral, 0));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(), 0));
+    CCNShieldedPayee shielded;
+    shielded.height = 0;
+    shielded.script = Payee(3);
+    state.shielded[uint256(456)] = shielded;
     state.hashTip = parent->GetBlockHash();
     saved = state;
     CCNPayeeUndo undo;
+    undo.previousShielded[uint256(456)] = shielded;
+    undo.previousShielded[uint256(789)] = CCNShieldedPayee();
+    state.shielded.erase(uint256(456));
+    state.shielded[uint256(789)] = shielded;
     node.nodeKey = other.nodeKey;
-    ApplyCNPayeeTx(state, node.Registration(2), 1, &undo);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(2), 1, &undo));
     CTransaction spend;
     spend.vin.push_back(CTxIn(node.Point()));
-    ApplyCNPayeeTx(state, spend, 1, &undo);
-    ApplyCNPayeeTx(state, other.collateral, 1, &undo);
-    ApplyCNPayeeTx(state, other.Registration(), 1, &undo);
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, spend, 1, &undo));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, other.collateral, 1, &undo));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, other.Registration(), 1, &undo));
     state.hashTip = child->GetBlockHash();
     CTxDB db;
     CCNPayeeState old;
@@ -543,6 +568,7 @@ BOOST_AUTO_TEST_CASE(registration_state_and_undo_survive_reopening)
     BOOST_REQUIRE(reopened.ReadCNPayeeState(restored) == TXDB_READ_FOUND);
     BOOST_CHECK(restored.hashTip == saved.hashTip);
     BOOST_CHECK(restored.coins == saved.coins);
+    BOOST_CHECK(restored.shielded == saved.shielded);
     BOOST_CHECK_EQUAL(restored.coins[node.Point()].sequence, 1U);
     BOOST_CHECK(!CheckCNRegistrationTx(restored, node.Registration()));
     BOOST_CHECK(CheckCNRegistrationTx(restored, node.Registration(2)));
@@ -622,13 +648,292 @@ BOOST_AUTO_TEST_CASE(pre_fork_records_age_without_enforcing_old_payments)
     BOOST_CHECK_EQUAL(state.coins[node.Point()].registrationHeight, -1);
     ApplyCNPayeeTx(state, node.Registration(), 70);
     CScript payee;
-    BOOST_REQUIRE(SelectCNPayee(state, 199, payee));
+    BOOST_REQUIRE(SelectCNPayee(state, 199, uint256(456), payee));
     BOOST_CHECK(payee == node.Script());
     CTransaction reward;
     BOOST_CHECK(CheckCNPayeePayment(199, reward, payee, COIN, {}));
     BOOST_CHECK(!CheckCNPayeePayment(200, reward, payee, COIN, {}));
     reward.vout.push_back(CTxOut(COIN, payee));
     BOOST_CHECK(CheckCNPayeePayment(200, reward, payee, COIN, {}));
+}
+
+BOOST_AUTO_TEST_CASE(icns_v1_codec_is_canonical_and_legacy_is_inert)
+{
+    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(1)));
+    BOOST_CHECK_EQUAL(HexStr(context.begin(), context.end()),
+                      "49434e5301000100000000000000000000000000000000000000000000000000");
+    CKeyID key;
+    BOOST_REQUIRE(DecodeCNShieldedRegistrationContext(context, key));
+    BOOST_CHECK(key == CKeyID(uint160(1)));
+    for (size_t offset : {size_t(0), size_t(4), size_t(5), size_t(26), size_t(31)})
+    {
+        uint256 bad = context;
+        bad.begin()[offset] ^= 1;
+        BOOST_CHECK(!DecodeCNShieldedRegistrationContext(bad, key));
+    }
+    BOOST_CHECK(!DecodeCNShieldedRegistrationContext(uint256(12345), key));
+}
+
+BOOST_AUTO_TEST_CASE(shielded_insert_spend_order_and_union_depth)
+{
+    Heights heights;
+    nRegtestCNPayeeHeight = 20;
+    CCNPayeeState state;
+    state.hashTip = uint256(123);
+    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(2)));
+    PrivacyVNextStateEffects attest, spend;
+    std::copy(context.begin(), context.end(), attest.registrationContext.begin());
+    PrivacyVNextDigest image;
+    image.fill(0x43);
+    attest.attestationKeyImages.push_back(image);
+    spend.keyImages.push_back(image);
+    const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+    CCNPayeeUndo undo;
+    ApplyCNPayeeShieldedEffects(state, attest, 20, &undo);
+    BOOST_REQUIRE_EQUAL(state.shielded.size(), 1U);
+    BOOST_CHECK_EQUAL(state.shielded[key].height, 20);
+    BOOST_CHECK_EQUAL(undo.previousShielded[key].height, -1);
+    CScript payee;
+    BOOST_CHECK(!SelectCNPayee(state, 119, uint256(456), payee));
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee));
+    BOOST_CHECK(payee == Payee(2));
+
+    CCNPayeeCoin visible;
+    visible.height = visible.registrationHeight = 20;
+    visible.script = Payee(1);
+    const COutPoint point(uint256(5), 7);
+    state.coins[point] = visible;
+    CHashWriter visibleScore(SER_GETHASH, 0), shieldedScore(SER_GETHASH, 0);
+    visibleScore << uint256(456) << point;
+    const uint256 v = visibleScore.GetHash();
+    shieldedScore << uint256(456);
+    shieldedScore.write("ICNS", 4);
+    shieldedScore << key;
+    uint256 winnerKey;
+    const bool shieldedWins = shieldedScore.GetHash() < v;
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &winnerKey));
+    BOOST_CHECK(payee == (shieldedWins ? Payee(2) : Payee(1)));
+    BOOST_CHECK(winnerKey == (shieldedWins ? key : uint256()));
+
+    // Accepted merged transactions precede own transactions.
+    ApplyCNPayeeShieldedEffects(state, spend, 21, &undo);
+    BOOST_CHECK(state.shielded.empty());
+    BOOST_CHECK_EQUAL(undo.previousShielded[key].height, -1);
+    PrivacyVNextStateEffects legacy = attest;
+    legacy.registrationContext.fill(0x23);
+    ApplyCNPayeeShieldedEffects(state, legacy, 21);
+    BOOST_CHECK(state.shielded.empty());
+    ApplyCNPayeeShieldedEffects(state, attest, 22);
+    const CNShieldedPayees saved = state.shielded;
+    CCNPayeeUndo spendUndo;
+    ApplyCNPayeeShieldedEffects(state, spend, 23, &spendUndo);
+    BOOST_CHECK_EQUAL(spendUndo.previousShielded[key].height, 22);
+    CDataStream bytes(SER_DISK, 0);
+    bytes << saved << spendUndo;
+    CNShieldedPayees restored;
+    CCNPayeeUndo restoredUndo;
+    bytes >> restored >> restoredUndo;
+    BOOST_CHECK(restored == saved);
+    BOOST_CHECK(restoredUndo.previousShielded == spendUndo.previousShielded);
+}
+
+BOOST_AUTO_TEST_CASE(payee_seed_lags_parent_and_clamps_to_genesis)
+{
+    Chain chain;
+    CBlockIndex* tip = chain.Add(NULL);
+    BOOST_CHECK(GetCNPayeeSeed(NULL) == 0);
+    for (int height = 0; height <= 180; ++height)
+    {
+        if (height) tip = chain.Add(tip);
+        const int seedHeight = std::max(0, height - CN_PAYEE_SEED_LAG);
+        BOOST_CHECK(GetCNPayeeSeed(tip) == chain.blocks[seedHeight]->GetBlockHash());
+    }
+    CBlockIndex* sibling = chain.Add(tip->pprev);
+    BOOST_CHECK(GetCNPayeeSeed(sibling) == GetCNPayeeSeed(tip));
+}
+
+BOOST_AUTO_TEST_CASE(shielded_wins_against_visible_with_lagged_seed)
+{
+    CCNPayeeState state;
+    state.hashTip = uint256(123);
+    CCNPayeeCoin visible;
+    visible.height = visible.registrationHeight = 20;
+    visible.script = Payee(1);
+    state.coins[COutPoint(uint256(5), 7)] = visible;
+    CCNShieldedPayee shielded;
+    shielded.height = 20;
+    shielded.script = Payee(2);
+    state.shielded[uint256(3)] = shielded;
+    CScript payee;
+    uint256 key;
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &key));
+    BOOST_CHECK(key == uint256(3));
+    BOOST_CHECK(payee == Payee(2));
+    state.hashTip = uint256(999);
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &key));
+    BOOST_CHECK(key == uint256(3));
+    BOOST_CHECK(payee == Payee(2));
+}
+
+BOOST_AUTO_TEST_CASE(shielded_activation_and_payload_failure_contract)
+{
+    Heights heights;
+    nRegtestCNPayeeHeight = 100;
+    PrivacyVNextStateEffects effects;
+    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(9)));
+    std::copy(context.begin(), context.end(), effects.registrationContext.begin());
+    effects.attestationKeyImages.push_back(PrivacyVNextDigest());
+    CCNPayeeState state;
+    ApplyCNPayeeShieldedEffects(state, effects, 99);
+    BOOST_CHECK(state.shielded.empty());
+    ApplyCNPayeeShieldedEffects(state, effects, 100);
+    BOOST_CHECK_EQUAL(state.shielded.size(), 1U);
+    CTransaction broken;
+    broken.nVersion = SHIELDED_TX_VERSION_DSP;
+    broken.privacyVNext.vchPayload.assign(9, 0);
+    // Historical transparent outputs carried by IV5 keep their original treatment.
+    broken.vout.push_back(CTxOut(25000 * COIN, Payee(4)));
+    BOOST_CHECK(ApplyCNPayeeTx(state, broken, 99));
+    BOOST_CHECK_EQUAL(state.coins.size(), 1U);
+    CCNPayeeUndo undo;
+    const CNShieldedPayees saved = state.shielded;
+    BOOST_CHECK(!ApplyCNPayeeTx(state, broken, 100, &undo));
+    BOOST_CHECK(state.shielded == saved);
+    BOOST_CHECK(undo.previousShielded.empty());
+}
+
+BOOST_AUTO_TEST_CASE(replay_decode_failure_aborts_load)
+{
+    LOCK(cs_main);
+    Heights heights;
+    nRegtestCNPayeeHeight = 0;
+    Chain chain;
+    CTransaction broken;
+    broken.nVersion = SHIELDED_TX_VERSION_DSP;
+    broken.privacyVNext.vchPayload.assign(9, 0);
+    CBlockIndex* tip = chain.Add(NULL, &broken);
+    CTxDB db;
+    CCNPayeeState saved, result;
+    const TxDBReadStatus status = db.ReadCNPayeeState(saved);
+    BOOST_REQUIRE(status != TXDB_READ_ERROR);
+    BOOST_REQUIRE(db.EraseCNPayeeState());
+    BOOST_CHECK(!LoadCNPayeeState(db, tip, result));
+    BOOST_CHECK(result.hashTip == 0);
+    if (status == TXDB_READ_FOUND) BOOST_REQUIRE(db.WriteCNPayeeState(saved));
+}
+
+BOOST_AUTO_TEST_CASE(pre_fork_read_only_cache_can_seed_writable_replay)
+{
+    LOCK(cs_main);
+    Heights heights;
+    Chain chain;
+    Node node(90);
+    CBlockIndex* root = chain.Add(NULL);
+    CBlockIndex* first = chain.Add(root, &node.collateral);
+    const CTransaction registration = node.Registration();
+    CBlockIndex* second = chain.Add(first, &registration);
+    CTxDB db;
+    CCNPayeeState saved, initial, result;
+    const TxDBReadStatus status = db.ReadCNPayeeState(saved);
+    BOOST_REQUIRE(status != TXDB_READ_ERROR);
+    initial.hashTip = root->GetBlockHash();
+    BOOST_REQUIRE(db.WriteCNPayeeState(initial));
+    {
+        CTxDB readOnly("r");
+        BOOST_REQUIRE(LoadCNPayeeState(readOnly, first, result));
+    }
+    BOOST_REQUIRE(db.EraseCNPayeeState());
+    // The root has no body; replay can succeed only by extending the cached base.
+    BOOST_REQUIRE(LoadCNPayeeState(db, second, result));
+    BOOST_CHECK(result.hashTip == second->GetBlockHash());
+    BOOST_CHECK_EQUAL(result.coins[node.Point()].registrationHeight, 2);
+    if (status == TXDB_READ_FOUND) BOOST_REQUIRE(db.WriteCNPayeeState(saved));
+}
+
+BOOST_AUTO_TEST_CASE(startup_rejects_interior_skip_and_mergeset_holes_before_fork)
+{
+    LOCK(cs_main);
+    Heights heights;
+    struct MergeHeight
+    {
+        int saved = nRegtestMergesetHeight;
+        ~MergeHeight() { nRegtestMergesetHeight = saved; }
+    } mergeHeight;
+    nRegtestMergesetHeight = FORK_HEIGHT_DAG;
+    nRegtestCNPayeeHeight = FORK_HEIGHT_DAG + 100;
+    Chain chain;
+    CBlockIndex* tip = chain.Add(NULL);
+    struct RawDB : CTxDB { using CTxDB::Erase; } db;
+    BOOST_REQUIRE(db.TxnBegin());
+    CTransaction tx;
+    tx.vin.push_back(CTxIn(COutPoint(uint256(9090), 0)));
+    tx.vout.push_back(CTxOut(COIN, Payee(1)));
+    std::string error;
+    for (int h = 1; h <= FORK_HEIGHT_DAG + 2; ++h)
+    {
+        tx.nTime++;
+        tip = chain.Add(tip, &tx);
+        if (h < FORK_HEIGHT_DAG) continue;
+        CBlock block;
+        BOOST_REQUIRE(block.ReadFromDisk(tip));
+        BOOST_REQUIRE(db.WriteDAGSkippedTxs(block, {}, error));
+        BOOST_REQUIRE(db.WriteMergesetAccept(tip->GetBlockHash(), CMergesetAcceptRecord()));
+    }
+    struct Best
+    {
+        CBlockIndex* saved = pindexBest;
+        ~Best() { pindexBest = saved; }
+    } best;
+    pindexBest = tip;
+    BOOST_REQUIRE(db.WriteHashBestChain(tip->GetBlockHash()));
+    BOOST_REQUIRE(db.WriteDAGActiveSetBest(tip->GetBlockHash()));
+    BOOST_REQUIRE(!IsCNPayeeActiveAtHeight(tip->nHeight));
+    BOOST_REQUIRE(ValidateCNPayeeReplayRecords(db, tip, error));
+    CBlockIndex* interior = tip->pprev;
+    BOOST_REQUIRE(db.EraseMergesetAccept(interior->GetBlockHash()));
+    BOOST_CHECK(!ValidateAndRecoverDAGActiveSetPersistence(db, error));
+    BOOST_CHECK(error.find("mergeset record") != std::string::npos);
+    BOOST_REQUIRE(db.WriteMergesetAccept(interior->GetBlockHash(), CMergesetAcceptRecord()));
+    BOOST_REQUIRE(db.Erase(std::make_pair(std::string("dagactiveset"), interior->GetBlockHash())));
+    BOOST_CHECK(!ValidateAndRecoverDAGActiveSetPersistence(db, error));
+    BOOST_CHECK(error.find("skip record") != std::string::npos);
+    BOOST_REQUIRE(db.TxnAbort());
+}
+
+// File fixture used by the two-node regtest conflict case.
+BOOST_AUTO_TEST_CASE(cn_conflict_block_fixture)
+{
+    const char* input = std::getenv("CN_CONFLICT_BLOCK_INPUT");
+    if (!input) return;
+    const char* spendInput = std::getenv("CN_CONFLICT_SPEND_INPUT");
+    const char* output = std::getenv("CN_CONFLICT_BLOCK_OUTPUT");
+    BOOST_REQUIRE(spendInput && output);
+    std::string blockHex, spendHex;
+    std::ifstream blockFile(input), spendFile(spendInput);
+    BOOST_REQUIRE(bool(blockFile >> blockHex));
+    BOOST_REQUIRE(bool(spendFile >> spendHex));
+    CDataStream blockBytes(ParseHex(blockHex), SER_NETWORK, PROTOCOL_VERSION);
+    CDataStream spendBytes(ParseHex(spendHex), SER_NETWORK, PROTOCOL_VERSION);
+    CBlock block;
+    CTransaction spend;
+    blockBytes >> block;
+    spendBytes >> spend;
+    BOOST_REQUIRE(blockBytes.empty() && spendBytes.empty());
+    BOOST_REQUIRE(!block.vtx.empty() && block.vtx[0].IsCoinBase());
+    BOOST_REQUIRE(spend.IsPrivacyVNext());
+    if (std::getenv("CN_CONFLICT_SPEND_FIRST")) block.vtx.insert(block.vtx.begin() + 1, spend);
+    else block.vtx.push_back(spend);
+    block.hashMerkleRoot = block.BuildMerkleTree();
+    CBigNum target;
+    target.SetCompact(block.nBits);
+    unsigned int hashes = 0;
+    while (block.GetPoWHash() > target.getuint256() && ++hashes < 2000000U) ++block.nNonce;
+    BOOST_REQUIRE(block.GetPoWHash() <= target.getuint256());
+    CDataStream bytes(SER_NETWORK, PROTOCOL_VERSION);
+    bytes << block;
+    std::ofstream out(output);
+    out << HexStr(bytes.begin(), bytes.end()) << "\n";
+    BOOST_REQUIRE(out.good());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
