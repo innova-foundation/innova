@@ -8147,7 +8147,15 @@ int64_t CFinalityTracker::GetFinalityQuorumReference(int nEpoch, bool fCount) co
         for (int i = FINALITY_PRIVATE_QUORUM_LOOKBACK_EPOCHS; i >= 1; i--)
         {
             const int64_t e64 = (int64_t)nEpoch - i;
-            vValues.push_back(e64 < 0 ? 0 : GetFinalityCountQuorumValue((int)e64));
+            // Note units only: pre-fork transparent units would inflate the reference.
+            int64_t nValue = 0;
+            if (e64 >= 0)
+            {
+                std::map<int, int>::const_iterator itNote = mapEpochNoteVoteCounts.find((int)e64);
+                if (itNote != mapEpochNoteVoteCounts.end())
+                    nValue = (int64_t)itNote->second;
+            }
+            vValues.push_back(nValue);
         }
         std::sort(vValues.begin(), vValues.end());
         return std::min<int64_t>(vValues[FINALITY_PRIVATE_QUORUM_RANK - 1],

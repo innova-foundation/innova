@@ -449,6 +449,33 @@ BOOST_AUTO_TEST_CASE(p4_count_reference_is_the_tenth_smallest_of_thirty_clamped)
     BOOST_CHECK_EQUAL(tracker.GetFinalityQuorumReference(nEpoch, false), 0);
 }
 
+BOOST_AUTO_TEST_CASE(p4_count_reference_ignores_pre_fork_transparent_units)
+{
+    const int nFirst = BaseEpoch() + 2000;
+    PrivateFinalityAt pf(Boundary(nFirst));
+    CTxDB txdb;
+    CFinalityTracker tracker;
+    NoteVoteCorpus corpus(tracker, txdb);
+
+    // Lookback of nFirst + 2: 28 pre-fork epochs, each with 3 note and 6 transparent units.
+    const int nEpoch = nFirst + 2;
+    for (int e = nEpoch - FINALITY_PRIVATE_QUORUM_LOOKBACK_EPOCHS; e < nEpoch; e++)
+    {
+        corpus.Fill(e, 3, GetFinalityMaxBlockNoteVotes(e), 0);
+        if (e < nFirst)
+            for (int i = 0; i < 6; i++)
+                BOOST_REQUIRE(tracker.AddVote(SignedVote(NewKey(), e, uint256(0xC0u), Boundary(e)),
+                                              false, true));
+    }
+    BOOST_CHECK_GT(tracker.GetFinalityCountQuorumValue(nFirst - 1), 3);
+    BOOST_CHECK_EQUAL(tracker.GetFinalityQuorumReference(nEpoch, true), 3);
+    BOOST_CHECK_EQUAL(ApplyFinalityStakeQuorum(FINALITY_HARD, 2,
+                                               tracker.GetFinalityQuorumReference(nEpoch, true)),
+                      FINALITY_HARD);
+    // The last pre-fork epoch still counts its transparent units.
+    BOOST_CHECK_GT(tracker.GetFinalityQuorumReference(nFirst - 1, true), 3);
+}
+
 BOOST_AUTO_TEST_CASE(p4_clamp_means_64_winners_are_always_hard)
 {
     BOOST_CHECK_EQUAL(ApplyFinalityStakeQuorum(FINALITY_HARD, 64, FINALITY_MAX_EPOCH_NOTE_VOTES), FINALITY_HARD);
