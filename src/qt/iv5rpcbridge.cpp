@@ -212,7 +212,11 @@ FinalitySnapshot::FinalitySnapshot() :
     nCertificateVersion(0),
     strCertificateSource(QObject::tr("unknown")),
     strPrivatePromotionStatus(QObject::tr("unknown")),
-    strEpochStateHealth(QObject::tr("unknown"))
+    strEpochStateHealth(QObject::tr("unknown")),
+    fPrivateFinalityActive(false),
+    nNoteVotes(0),
+    nNoteVoteEpochCap(0),
+    nQuorumReference(0)
 {
 }
 
@@ -297,6 +301,10 @@ bool FetchFinality(FinalitySnapshot& out, QString& errorOut)
                 out.vSeatKeys << QString::fromStdString(arr[i].get_str());
     }
     ReadBool(obj, "private_certificate_present", out.fPrivateCertificatePresent);
+    ReadBool(obj, "private_finality_active", out.fPrivateFinalityActive);
+    ReadInt(obj, "current_epoch_note_votes", out.nNoteVotes);
+    ReadInt(obj, "note_vote_epoch_cap", out.nNoteVoteEpochCap);
+    ReadInt(obj, "quorum_reference_count", out.nQuorumReference);
     ReadBool(obj, "pending_private_certificate_present",
              out.fPendingPrivateCertificatePresent);
     ReadInt(obj, "tally_certificate_version", out.nCertificateVersion);

@@ -2905,6 +2905,52 @@ bool CTxDB::IterateFinalityConnectedNoteVoteBlocks(std::map<uint256, std::vector
     return true;
 }
 
+bool CTxDB::WriteRules5205Marker()
+{
+    return Write(string("rules5205"), (int)1);
+}
+
+bool CTxDB::HaveRules5205Marker()
+{
+    return Exists(string("rules5205"));
+}
+
+bool CTxDB::WriteFinalityLaneHistory(int nIdentityEpoch, int nSkipUntilEpoch)
+{
+    return Write(string("finalitylanehist"), make_pair(nIdentityEpoch, nSkipUntilEpoch));
+}
+
+bool CTxDB::ReadFinalityLaneHistory(int& nIdentityEpoch, int& nSkipUntilEpoch)
+{
+    std::pair<int, int> history;
+    if (!Read(string("finalitylanehist"), history))
+        return false;
+    nIdentityEpoch = history.first;
+    nSkipUntilEpoch = history.second;
+    return true;
+}
+
+bool CTxDB::WriteNoteVoteEpochCount(int nEpoch, int nCount)
+{
+    return Write(make_pair(string("finalitynvcount"), nEpoch), nCount);
+}
+
+bool CTxDB::EraseNoteVoteEpochCount(int nEpoch)
+{
+    return Erase(make_pair(string("finalitynvcount"), nEpoch));
+}
+
+bool CTxDB::IterateNoteVoteEpochCounts(std::map<int, int>& mapOut)
+{
+    if (!IterateFinalityRecords(GetInstance(), "finalitynvcount", mapOut))
+        return false;
+    for (std::map<int, int>::const_iterator it = mapOut.begin(); it != mapOut.end(); ++it)
+        if (it->first < 0 || it->second < 0 ||
+            it->second > (int)FINALITY_MAX_EPOCH_NOTE_VOTES)
+            return false;
+    return true;
+}
+
 bool CTxDB::WriteFinalityConnectedShareBlock(const uint256& hashBlock, const std::vector<uint256>& vShareHashes)
 {
     return Write(make_pair(string("finalityconnsb"), hashBlock), vShareHashes);

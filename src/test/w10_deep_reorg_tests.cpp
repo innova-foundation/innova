@@ -305,6 +305,49 @@ BOOST_AUTO_TEST_CASE(v3_finality_policy_refuses_below_but_allows_at_boundary)
     BOOST_CHECK(AllowReorgByFinalityPolicy(tip, tip->GetAncestor(boundary)));
 }
 
+// The late-upgrade reconnect from fork - 1 runs with the bypass off: the original branch
+// is still reachable and a heavier branch below the finalized height is refused.
+BOOST_AUTO_TEST_CASE(late_upgrade_bypass_covers_only_the_rewind)
+{
+    LOCK(cs_main);
+    CBlockIndex* oldTip = Tip(FORK_HEIGHT_EPOCH_STATE_V3 + 20);
+    CBlockIndex* rewound = oldTip->GetAncestor(FORK_HEIGHT_EPOCH_STATE_V3 + 10);
+    const int boundary = rewound->nHeight - 3;
+    rewound->nFinalizedHeight = boundary;
+    mapArgs["-maxreorgdepth"] = "0";
+    CBlockIndex* heavier = chain.Extend(rewound->GetAncestor(boundary - 1), 40);
+    BOOST_REQUIRE(heavier);
+    pindexBest = rewound;
+    nBestHeight = rewound->nHeight;
+
+    BOOST_REQUIRE(!fReorgGuardRepairBypass);
+    {
+        ReorgGuardRepairBypassScope bypass;
+        BOOST_CHECK(fReorgGuardRepairBypass);
+        BOOST_CHECK(AllowReorgByPolicy(oldTip, rewound));
+        BOOST_CHECK(AllowReorgByPolicy(rewound, heavier));
+    }
+    BOOST_CHECK(!fReorgGuardRepairBypass);
+    BOOST_CHECK(!AllowReorgByPolicy(rewound, heavier));
+    BOOST_CHECK(AllowReorgByPolicy(rewound, oldTip));
+}
+
+BOOST_AUTO_TEST_CASE(late_upgrade_pending_only_past_an_unmarked_fork)
+{
+    LOCK(cs_main);
+    const int nSaved = nRegtestPrivateFinalityHeight;
+    CBlockIndex* tip = Tip(FORK_HEIGHT_DAG + 20);
+    CTxDB txdb("r");
+    const bool fMarked = txdb.HaveRules5205Marker();
+    nRegtestPrivateFinalityHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
+    BOOST_CHECK(!IsRules5205LateUpgradePending(txdb));
+    nRegtestPrivateFinalityHeight = tip->nHeight + 1;
+    BOOST_CHECK(!IsRules5205LateUpgradePending(txdb));
+    nRegtestPrivateFinalityHeight = tip->nHeight;
+    BOOST_CHECK_EQUAL(IsRules5205LateUpgradePending(txdb), !fMarked);
+    nRegtestPrivateFinalityHeight = nSaved;
+}
+
 BOOST_AUTO_TEST_CASE(v3_migration_allows_unfinalized_forks_across_activation)
 {
     LOCK(cs_main);

@@ -232,15 +232,15 @@ bool AdmitPrivacyVNextNoteVote(const CTransaction& tx,
         fHavePriorNoteVotes = true;
     }
     if (!CheckPrivacyVNextNoteVoteCaps(nBlockNoteVotes + 1, nPriorNoteVotes,
-                                       strErrorOut))
+                                       strErrorOut, GetEpochForHeight(nCandidateHeight)))
         return false;
     fIsNoteVoteOut = true;
     return true;
 }
 
-// A note vote pays no fee and has no input age, so it sorts below every other candidate
-// and is dropped from a full block. Consensus caps it at FINALITY_MAX_BLOCK_NOTE_VOTES per
-// block and each costs a note at the stake floor.
+// A note vote pays no fee and has no input age, so it is given the top priority instead of
+// sorting last. Consensus caps it per block (GetFinalityMaxBlockNoteVotes) and each costs
+// a note at the stake floor.
 void ApplyPrivacyVNextNoteVoteSelectionOrder(const CTransaction& tx,
                                              double& dPriority,
                                              double& dFeePerKb)
@@ -1130,6 +1130,10 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
 
             // IDAG: Skip transactions already in DAG sibling blocks
             if (!setDAGSiblingTxids.empty() && setDAGSiblingTxids.count(tx.GetHash()))
+                continue;
+            // This node's own note vote waits out its stem phase, so the first block to
+            // carry it does not name its origin.
+            if (IsOwnNoteVoteOrigin(tx.GetHash()) && IsDandelionStemPhase(tx.GetHash()))
                 continue;
             if (TransactionSpendsAnyOutpoint(tx, setDAGSiblingSpentOutpoints))
                 continue;

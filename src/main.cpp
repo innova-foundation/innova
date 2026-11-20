@@ -167,6 +167,7 @@ int nRegtestIV5FeeNoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestIV5NoteVoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMergesetHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestCNPayeeHeight = 711;
+int nRegtestPrivateFinalityHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMigrationHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 bool fRegtestMergesetEmission = false;
 int nRegtestIDNSResetHeight = 0;
@@ -2696,7 +2697,8 @@ bool CheckPrivacyVNextSpendAnchor(CTxDB& txdb, int nContextHeight,
 // otherwise a miner keeps selecting a transaction its own ConnectBlock rejects.
 bool CheckPrivacyVNextFinalizedAnchor(CTxDB& txdb, const CBlockIndex* pindexAnchorTip,
                                       int nHeight, const CTransaction& tx,
-                                      std::string& strError)
+                                      std::string& strError,
+                                      bool fHoldBeforeCarryStart)
 {
     strError.clear();
     if (!tx.IsPrivacyVNext())
@@ -2715,6 +2717,8 @@ bool CheckPrivacyVNextFinalizedAnchor(CTxDB& txdb, const CBlockIndex* pindexAnch
 
     bool fLocalFailure = false;
     bool fUnavailable = false;
+    if (fHoldBeforeCarryStart)
+        nHeight = GetNoteVoteMempoolContextHeight(effects, nHeight);
     return ValidatePrivacyVNextFinalizedContext(txdb, pindexAnchorTip, nHeight, effects,
                                                 fLocalFailure, fUnavailable, strError);
 }
@@ -2757,8 +2761,11 @@ bool ValidatePrivacyVNextNoteVoteContext(CTxDB& txdb,
         return false;
     }
     // R1 of the note lane: an epoch-E note vote connects only in E's own first
-    // FINALITY_NOTE_VOTE_INCLUSION_WINDOW blocks.
-    if (nContextHeight < nBoundaryHeight ||
+    // FINALITY_NOTE_VOTE_INCLUSION_WINDOW blocks; a private epoch's after its carry start.
+    const int nCarryStart = IsPrivateFinalityActiveAtBoundary(nBoundaryHeight)
+        ? nBoundaryHeight + FINALITY_PRIVATE_VOTE_CARRY_START
+        : nBoundaryHeight;
+    if (nContextHeight < nCarryStart ||
         nContextHeight >= nBoundaryHeight + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
     {
         strError = strprintf("IV5 note finality vote for boundary %d is outside its "
@@ -2883,6 +2890,20 @@ bool ValidatePrivacyVNextNoteVoteContext(CTxDB& txdb,
                                             strError);
 }
 
+int GetNoteVoteMempoolContextHeight(const PrivacyVNextStateEffects& effects, int nNextHeight)
+{
+    if (!effects.HasVoteBoundary() ||
+        effects.nVoteBoundaryHeight > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+        return nNextHeight;
+    const int nBoundary = static_cast<int>(effects.nVoteBoundaryHeight);
+    if (!IsPrivateFinalityActiveAtBoundary(nBoundary))
+        return nNextHeight;
+    // Held, not refused, until the carry start.
+    if (nNextHeight >= nBoundary && nNextHeight < nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START)
+        return nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START;
+    return nNextHeight;
+}
+
 bool CheckPrivacyVNextNoteVoteCarrier(const CTransaction& tx,
                                       const PrivacyVNextStateEffects& effects,
                                       std::string& strError)
@@ -2894,6 +2915,14 @@ bool CheckPrivacyVNextNoteVoteCarrier(const CTransaction& tx,
     if (!tx.vin.empty() || !tx.vout.empty())
     {
         strError = "IV5 note finality vote carries a transparent side";
+        return false;
+    }
+    // Fields outside the proof binding are pinned, so a relay cannot re-stamp a vote.
+    if (effects.nVoteBoundaryHeight <= (uint64_t)std::numeric_limits<int>::max() &&
+        IsPrivateFinalityActiveForEpoch(GetEpochForHeight((int)effects.nVoteBoundaryHeight)) &&
+        (tx.nVersion != SHIELDED_TX_VERSION_DSP || tx.nTime != 0 || tx.nLockTime != 0))
+    {
+        strError = "IV5 note finality vote is not in canonical form (version, nTime, nLockTime)";
         return false;
     }
     return true;
@@ -2923,6 +2952,30 @@ unsigned int CountPrivacyVNextNoteVoteShapes(const CBlock& block)
     return nCount;
 }
 
+// Raw note-vote shape count per block hash: a pure function of the block bytes, so a hit
+// and a disk read always agree.
+static CCriticalSection cs_noteVoteShapeMemo;
+static std::map<uint256, unsigned int> mapNoteVoteShapeMemo;
+static const size_t NOTE_VOTE_SHAPE_MEMO_MAX = 100000;
+
+void MemoPrivacyVNextNoteVoteShapes(const uint256& hashBlock, unsigned int nShapes)
+{
+    LOCK(cs_noteVoteShapeMemo);
+    if (mapNoteVoteShapeMemo.size() >= NOTE_VOTE_SHAPE_MEMO_MAX)
+        mapNoteVoteShapeMemo.clear();
+    mapNoteVoteShapeMemo[hashBlock] = nShapes;
+}
+
+static bool LookupPrivacyVNextNoteVoteShapes(const uint256& hashBlock, unsigned int& nShapesOut)
+{
+    LOCK(cs_noteVoteShapeMemo);
+    std::map<uint256, unsigned int>::const_iterator it = mapNoteVoteShapeMemo.find(hashBlock);
+    if (it == mapNoteVoteShapeMemo.end())
+        return false;
+    nShapesOut = it->second;
+    return true;
+}
+
 bool CountConnectedPrivacyVNextNoteVotes(const CBlockIndex* pindexFrom,
                                          int nBoundaryHeight,
                                          unsigned int nStopAfter,
@@ -2939,31 +2992,229 @@ bool CountConnectedPrivacyVNextNoteVotes(const CBlockIndex* pindexFrom,
          nSteps < FINALITY_NOTE_VOTE_INCLUSION_WINDOW;
          p = p->pprev, ++nSteps)
     {
-        CBlock block;
-        if (!block.ReadFromDisk(p))
+        const uint256 hashBlock = p->GetBlockHash();
+        unsigned int nShapes = 0;
+        if (!LookupPrivacyVNextNoteVoteShapes(hashBlock, nShapes))
         {
-            strError = strprintf("block %s at height %d cannot be read for the IV5 "
-                                 "note-vote count",
-                                 p->GetBlockHash().ToString().substr(0,10).c_str(),
-                                 p->nHeight);
-            return false;
+            CBlock block;
+            if (!block.ReadFromDisk(p))
+            {
+                strError = strprintf("block %s at height %d cannot be read for the IV5 "
+                                     "note-vote count",
+                                     hashBlock.ToString().substr(0,10).c_str(),
+                                     p->nHeight);
+                return false;
+            }
+            nShapes = CountPrivacyVNextNoteVoteShapes(block);
+            MemoPrivacyVNextNoteVoteShapes(hashBlock, nShapes);
         }
-        nCountOut += CountPrivacyVNextNoteVoteShapes(block);
+        nCountOut += nShapes;
         if (nCountOut > nStopAfter)
             return true;
     }
     return true;
 }
 
-bool CheckPrivacyVNextNoteVoteCaps(unsigned int nBlockVotes,
-                                   unsigned int nPriorWindowVotes,
-                                   std::string& strError)
+// Mempool note votes per epoch. Entries whose tx left the pool are dropped on count.
+static CCriticalSection cs_mempoolNoteVoteEpochs;
+static std::map<uint256, int> mapMempoolNoteVoteEpoch;
+
+static unsigned int CountMempoolNoteVotesForEpoch(int nEpoch, int nTipEpoch)
+{
+    std::vector<uint256> vTxids;
+    {
+        LOCK(cs_mempoolNoteVoteEpochs);
+        for (const auto& pair : mapMempoolNoteVoteEpoch)
+            vTxids.push_back(pair.first);
+    }
+    std::set<uint256> setGone;
+    for (const uint256& txid : vTxids)
+        if (!mempool.exists(txid))
+            setGone.insert(txid);
+    LOCK(cs_mempoolNoteVoteEpochs);
+    unsigned int nCount = 0;
+    for (std::map<uint256, int>::iterator it = mapMempoolNoteVoteEpoch.begin();
+         it != mapMempoolNoteVoteEpoch.end(); )
+    {
+        if (setGone.count(it->first) || it->second < nTipEpoch - 1)
+        {
+            mapMempoolNoteVoteEpoch.erase(it++);
+            continue;
+        }
+        if (it->second == nEpoch)
+            nCount++;
+        ++it;
+    }
+    return nCount;
+}
+
+void RecordMempoolNoteVoteEpoch(const uint256& txid, int nEpoch)
+{
+    LOCK(cs_mempoolNoteVoteEpochs);
+    mapMempoolNoteVoteEpoch[txid] = nEpoch;
+}
+
+static CCriticalSection cs_ownNoteVoteOrigins;
+static std::set<uint256> setOwnNoteVoteOrigins;
+
+void MarkOwnNoteVoteOrigin(const uint256& txid)
+{
+    LOCK(cs_ownNoteVoteOrigins);
+    if (setOwnNoteVoteOrigins.size() > 1024)
+        setOwnNoteVoteOrigins.clear();
+    setOwnNoteVoteOrigins.insert(txid);
+}
+
+bool IsOwnNoteVoteOrigin(const uint256& txid)
+{
+    LOCK(cs_ownNoteVoteOrigins);
+    return setOwnNoteVoteOrigins.count(txid) != 0;
+}
+
+bool IsDandelionStemPhase(const uint256& txid)
+{
+    if (!dandelionState.IsEnabled())
+        return false;
+    CDandelionTxState state;
+    return dandelionState.GetTxState(txid, state) && state.phase == DANDELION_STEM;
+}
+
+NoteVoteGateResult CheckNoteVotePreProofGate(CTxDB& txdb, const CTransaction& tx,
+                                             int nNextHeight, int* pnEpochOut,
+                                             std::string& strError)
 {
     strError.clear();
-    if (nBlockVotes > static_cast<unsigned int>(FINALITY_MAX_BLOCK_NOTE_VOTES))
+    if (pnEpochOut)
+        *pnEpochOut = -1;
+    if (!IsPrivacyVNextNoteVoteShape(tx))
+        return NOTE_VOTE_GATE_NOT_A_VOTE;
+
+    // Structure only: this read never accepts, it only refuses before the proof runs.
+    PrivacyVNextStateEffects effects;
+    const PrivacyVNextPayloadValidation decoded =
+        ExtractPrivacyVNextPayloadEffectsAssumeValid(
+            static_cast<uint32_t>(tx.nVersion), tx.privacyVNext.vchPayload, effects);
+    if (!decoded.IsValid() || !effects.HasVoteBoundary())
     {
-        strError = strprintf("more than %d IV5 note finality votes in one block",
-                             FINALITY_MAX_BLOCK_NOTE_VOTES);
+        strError = "note vote payload does not decode";
+        return NOTE_VOTE_GATE_REFUSED;
+    }
+    if (effects.nVoteBoundaryHeight > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    {
+        strError = "note vote boundary out of range";
+        return NOTE_VOTE_GATE_REFUSED;
+    }
+    const int nBoundary = static_cast<int>(effects.nVoteBoundaryHeight);
+    if (nBoundary < FORK_HEIGHT_DAG || !IsEpochBoundaryHeight(nBoundary))
+    {
+        strError = "note vote names no epoch boundary";
+        return NOTE_VOTE_GATE_REFUSED;
+    }
+    const int nEpoch = GetEpochForHeight(nBoundary);
+    if (pnEpochOut)
+        *pnEpochOut = nEpoch;
+    const int nContext = GetNoteVoteMempoolContextHeight(effects, nNextHeight);
+    const int nCarryStart = IsPrivateFinalityActiveForEpoch(nEpoch)
+        ? nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START : nBoundary;
+    if (nContext < nCarryStart || nContext >= nBoundary + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
+    {
+        strError = "note vote is outside its inclusion window";
+        return NOTE_VOTE_GATE_REFUSED;
+    }
+    std::string strCarrier;
+    if (!CheckPrivacyVNextNoteVoteCarrier(tx, effects, strCarrier))
+    {
+        strError = strCarrier;
+        return NOTE_VOTE_GATE_INVALID;
+    }
+    // Same refusals, and the same words, as the full path below: a private-epoch vote's
+    // key image is never replaceable, so a re-stamped copy cannot displace the first.
+    const bool fPrivateVote = IsPrivateFinalityActiveForEpoch(nEpoch);
+    for (size_t i = 0; i < effects.keyImages.size(); ++i)
+    {
+        uint256 keyImage;
+        memcpy(keyImage.begin(), effects.keyImages[i].data(), effects.keyImages[i].size());
+        if (fPrivateVote)
+        {
+            LOCK(mempool.cs);
+            std::map<uint256, CShieldedNullifierSpent>::const_iterator it =
+                mempool.mapPrivacyVNextNullifier.find(keyImage);
+            if (it != mempool.mapPrivacyVNextNullifier.end())
+            {
+                strError = strprintf("IV5 spent key %s is reserved by %s",
+                                     keyImage.ToString().substr(0,10).c_str(),
+                                     it->second.txnHash.ToString().substr(0,10).c_str());
+                return NOTE_VOTE_GATE_REFUSED;
+            }
+        }
+        CPrivacyVNextNullifierSpent spent;
+        const TxDBReadStatus status = txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent);
+        if (status == TXDB_READ_FOUND)
+        {
+            strError = strprintf("IV5 spent key %s was already consumed by %s",
+                                 keyImage.ToString().substr(0,10).c_str(),
+                                 spent.txnHash.ToString().substr(0,10).c_str());
+            return NOTE_VOTE_GATE_REFUSED;
+        }
+        // An unreadable index is not this vote's fault; the full path reports it.
+        if (status != TXDB_READ_NOT_FOUND)
+            break;
+    }
+    const int nTipEpoch = pindexBest ? GetEpochForHeight(pindexBest->nHeight) : nEpoch;
+    if (pindexBest)
+    {
+        unsigned int nConnected = 0;
+        std::string strCount;
+        if (CountConnectedPrivacyVNextNoteVotes(pindexBest, nBoundary,
+                                                FINALITY_MAX_EPOCH_NOTE_VOTES, nConnected, strCount) &&
+            nConnected >= FINALITY_MAX_EPOCH_NOTE_VOTES)
+        {
+            strError = "the epoch's note votes are already connected in full";
+            return NOTE_VOTE_GATE_REFUSED;
+        }
+    }
+    if (CountMempoolNoteVotesForEpoch(nEpoch, nTipEpoch) >= FINALITY_PRIVATE_MEMPOOL_EPOCH_VOTES)
+    {
+        strError = "the mempool holds the epoch's note-vote limit";
+        return NOTE_VOTE_GATE_REFUSED;
+    }
+    return NOTE_VOTE_GATE_PASSED;
+}
+
+void CPeerNoteVoteRefusals::Roll(int nTipEpoch)
+{
+    if (nTipEpoch != nEpoch || mapCount.size() > 4096)
+    {
+        nEpoch = nTipEpoch;
+        mapCount.clear();
+    }
+}
+
+bool CPeerNoteVoteRefusals::AtCap(const CAddress& addr, int nTipEpoch)
+{
+    LOCK(cs);
+    Roll(nTipEpoch);
+    std::map<CAddress, int>::const_iterator it = mapCount.find(addr);
+    return it != mapCount.end() && it->second >= FINALITY_PRIVATE_PEER_EPOCH_VOTES;
+}
+
+void CPeerNoteVoteRefusals::Record(const CAddress& addr, int nTipEpoch)
+{
+    LOCK(cs);
+    Roll(nTipEpoch);
+    ++mapCount[addr];
+}
+
+bool CheckPrivacyVNextNoteVoteCaps(unsigned int nBlockVotes,
+                                   unsigned int nPriorWindowVotes,
+                                   std::string& strError,
+                                   int nEpoch)
+{
+    strError.clear();
+    const int nBlockCap = GetFinalityMaxBlockNoteVotes(nEpoch);
+    if (nBlockVotes > static_cast<unsigned int>(nBlockCap))
+    {
+        strError = strprintf("more than %d IV5 note finality votes in one block", nBlockCap);
         return false;
     }
     if (nPriorWindowVotes > FINALITY_MAX_EPOCH_NOTE_VOTES ||
@@ -3905,8 +4156,29 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
     if (DeclaresPrivacyVNextMemberRegistration(tx))
         return error("CTxMemPool::accept() : %s", IV5_MEMBER_REGISTRATION_REFUSED);
 
+    // Note votes: cheap refusals before any proof is verified.
+    int nNoteVoteEpoch = -1;
+    bool fNoteVoteGated = false;
+    {
+        std::string strGateError;
+        const NoteVoteGateResult gate = CheckNoteVotePreProofGate(
+            txdb, tx, nEffectiveMempoolHeight, &nNoteVoteEpoch, strGateError);
+        if (gate == NOTE_VOTE_GATE_INVALID)
+            return tx.DoS(100, error("CTxMemPool::accept() : %s", strGateError.c_str()));
+        if (gate == NOTE_VOTE_GATE_REFUSED)
+            return error("CTxMemPool::accept() : note vote refused: %s", strGateError.c_str());
+        fNoteVoteGated = gate == NOTE_VOTE_GATE_PASSED;
+    }
+
+    // A private-epoch vote that passed the cheap checks and then fails its proof is the
+    // sender's doing.
+    const bool fScoreNoteVote = fNoteVoteGated && IsPrivateFinalityActiveForEpoch(nNoteVoteEpoch);
     if (!tx.CheckTransaction())
+    {
+        if (fScoreNoteVote)
+            return tx.DoS(100, error("CTxMemPool::accept() : note vote failed verification"));
         return error("CTxMemPool::accept() : CheckTransaction failed");
+    }
 
     // Cheap migration checks before any proof is verified.
     if (MigrationDeclaresZeroFee(tx))
@@ -3945,8 +4217,13 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
                          validation.strError.c_str());
         }
         if (!validation.IsValid())
+        {
+            if (fScoreNoteVote)
+                return tx.DoS(100, error("CTxMemPool::accept() : invalid IV5 note vote: %s",
+                                         validation.strError.c_str()));
             return error("CTxMemPool::accept() : invalid IV5 payload effects: %s",
                          validation.strError.c_str());
+        }
 
         std::string strMemberError;
         if (!CheckPrivacyVNextNoMemberRegistration(effects, strMemberError))
@@ -3969,7 +4246,8 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         bool fContextUnavailable = false;
         std::string strContextError;
         if (!ValidatePrivacyVNextFinalizedContext(
-                txdb, pindexBest, nEffectiveMempoolHeight, effects,
+                txdb, pindexBest,
+                GetNoteVoteMempoolContextHeight(effects, nEffectiveMempoolHeight), effects,
                 fContextLocalFailure, fContextUnavailable, strContextError))
         {
             if (fContextLocalFailure)
@@ -4575,7 +4853,8 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             // Continuously rate-limit free transactions
             // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
             // be annoying or make others' transactions take longer to confirm.
-            if (nFees < MIN_RELAY_TX_FEE && !fMigrationExempt)
+            // A gated note vote is bounded per epoch by the gate instead.
+            if (nFees < MIN_RELAY_TX_FEE && !fMigrationExempt && !fNoteVoteGated)
             {
                 static CCriticalSection cs;
                 static double dFreeCount;
@@ -4645,6 +4924,8 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             addUnchecked(hash, tx, nAcceptedFee, fReplaceableClass);
             if (fMigrationExempt)
                 TrackMigrationExempt(hash, nAcceptedSize);
+            if (fNoteVoteGated)
+                RecordMempoolNoteVoteEpoch(hash, nNoteVoteEpoch);
 
             if (tx.IsPrivacyVNext())
             {
@@ -12683,6 +12964,14 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
         return DoS(100, error("ConnectBlock() : note finality votes are only valid in proof-of-work blocks"));
     if (vNoteFinalityVotes.size() > (size_t)FINALITY_MAX_BLOCK_NOTE_VOTES)
         return DoS(100, error("ConnectBlock() : too many note finality votes in block"));
+    {
+        std::map<int, int> mapBlockEpochVotes;
+        for (const CNoteFinalityVote& noteVote : vNoteFinalityVotes)
+            if (++mapBlockEpochVotes[noteVote.nEpoch] > GetFinalityMaxBlockNoteVotes(noteVote.nEpoch))
+                return DoS(100, error("ConnectBlock() : too many note finality votes in block"));
+    }
+    if (IsIV5NoteVoteActiveAtHeight(pindex->nHeight))
+        MemoPrivacyVNextNoteVoteShapes(pindex->GetBlockHash(), CountPrivacyVNextNoteVoteShapes(*this));
     std::vector<CFinalityTallyShare> vFinalityShares;
     if (pindex->nHeight >= FORK_HEIGHT_DAG)
         vFinalityShares = ExtractFinalityTallySharesFromBlock(activeBlock);
@@ -14176,8 +14465,9 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                                                       strVoteError.c_str()));
                     fHavePriorNoteVotes = true;
                 }
-                if (!CheckPrivacyVNextNoteVoteCaps(nBlockNoteVotes, nPriorNoteVotes,
-                                                   strVoteError))
+                if (!CheckPrivacyVNextNoteVoteCaps(
+                        nBlockNoteVotes, nPriorNoteVotes, strVoteError,
+                        GetEpochForHeight(static_cast<int>(effects.nVoteBoundaryHeight))))
                     return DoS(100, error("ConnectBlock() : %s", strVoteError.c_str()));
             }
 
@@ -14525,6 +14815,12 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
 
     if (!txdb.WriteBlockIndex(CDiskBlockIndex(pindex)))
         return TransientFailure(error("Connect() : WriteBlockIndex for pindex failed"));
+
+    // Records, in the block's own batch, that these rules connected the post-fork chain.
+    if (!fJustCheck && GetRules5205Height() != PRIVACY_VNEXT_HEIGHT_UNSET &&
+        pindex->nHeight >= GetRules5205Height() && !txdb.HaveRules5205Marker() &&
+        !txdb.WriteRules5205Marker())
+        return TransientFailure(error("Connect() : rules5205 marker write failed"));
 
     if (fJustCheck)
     {
@@ -15685,7 +15981,7 @@ ReorgFinalityVerdict CheckReorgAgainstFinality(const CDAGManager& dag,
     if (phashFinalLatchOut)
         *phashFinalLatchOut = 0;
 
-    if (nBestHeight < FORK_HEIGHT_FINALITY)
+    if (nBestHeight < FORK_HEIGHT_FINALITY || fReorgGuardRepairBypass)
         return REORG_FINALITY_ALLOW;
 
     // One expression for the latch epoch, so the two lookup paths cannot drift apart.
@@ -16789,7 +17085,7 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                     std::string strAnchorError;
                     if (!CheckPrivacyVNextFinalizedAnchor(
                             txdb, pindexBest, nBestHeight + 1, it->second,
-                            strAnchorError))
+                            strAnchorError, true))
                         vStaleAnchors.push_back(it->second);
                 }
             }
@@ -17156,6 +17452,8 @@ bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCan
 
 bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
 {
+    if (fReorgGuardRepairBypass)
+        return true;
     return AllowReorgByFinalityPolicy(pTip, pCandidate) &&
            AllowReorgByDepthPolicy(pTip, pCandidate);
 }
@@ -17266,6 +17564,65 @@ bool InvalidateBlock(CTxDB& txdb, CBlockIndex* pindex, std::string& strError)
 
     if (!ReselectBestValidChain(txdb))
         { strError = "reselection of best valid chain failed"; return false; }
+    return true;
+}
+
+bool fReorgGuardRepairBypass = false;
+
+bool IsRules5205LateUpgradePending(CTxDB& txdb)
+{
+    const int nFork = GetRules5205Height();
+    return nFork != PRIVACY_VNEXT_HEIGHT_UNSET && nFork >= 1 && pindexBest &&
+           pindexBest->nHeight >= nFork && !txdb.HaveRules5205Marker();
+}
+
+bool ApplyRules5205LateUpgrade(std::string& strError)
+{
+    strError.clear();
+    LOCK(cs_main);
+    CTxDB txdb;
+    if (!IsRules5205LateUpgradePending(txdb))
+        return true;
+    const int nFork = GetRules5205Height();
+
+    CBlockIndex* pTarget = pindexBest;
+    while (pTarget && pTarget->nHeight > nFork - 1)
+        pTarget = pTarget->pprev;
+    if (!pTarget)
+    {
+        strError = "no block below the 5.2.0.5 fork on the best chain";
+        return false;
+    }
+    printf("Late upgrade: tip %d is past the 5.2.0.5 fork %d but was connected by an older "
+           "binary; rewinding to %d and reconnecting from disk\n",
+           pindexBest->nHeight, nFork, pTarget->nHeight);
+
+    bool fOK = true;
+    {
+        // Only the rewind bypasses the guards; the reconnect runs under the normal reorg policy.
+        ReorgGuardRepairBypassScope bypass;
+        CBlock block;
+        if (!block.ReadFromDisk(pTarget) || !block.SetBestChain(txdb, pTarget))
+        {
+            strError = "the rewind below the fork failed";
+            fOK = false;
+        }
+    }
+    if (fOK && !g_finalityTracker.RestoreCommittedStateAfterAbort())
+    {
+        strError = "finality state could not be reloaded after the rewind";
+        fOK = false;
+    }
+    if (fOK && !ReselectBestValidChain(txdb))
+    {
+        strError = "reconnecting the chain past the fork failed";
+        fOK = false;
+    }
+    if (!fOK)
+        return false;
+    if (!txdb.HaveRules5205Marker())
+        txdb.WriteRules5205Marker();
+    printf("Late upgrade: reconnected to height %d\n", pindexBest ? pindexBest->nHeight : -1);
     return true;
 }
 
@@ -19861,6 +20218,12 @@ void static ProcessGetData(CNode* pfrom)
                        inv.hash.ToString().substr(0,10).c_str(), pfrom->addr.ToString().c_str());
             const char* pszSource = "notfound";
             const char* pszCommand = inv.GetCommand();
+            // A stem-phase tx is served only to its stem peer.
+            const bool fStemWithheld = inv.type == MSG_TX && IsDandelionStemPhase(inv.hash) &&
+                                       !dandelionRouter.IsStemPeer(pfrom->GetId());
+            if (fStemWithheld)
+                fFound = false;
+            else
             {
                 LOCK(cs_mapRelay);
                 map<CInv, CDataStream>::const_iterator mi = mapRelay.find(inv);
@@ -19871,7 +20234,7 @@ void static ProcessGetData(CNode* pfrom)
                     pszSource = "serve-relay";
                 }
             }
-            if (!fFound && inv.type == MSG_TX)
+            if (!fFound && !fStemWithheld && inv.type == MSG_TX)
             {
                 CTransaction tx;
                 if (mempool.lookup(inv.hash, tx))
@@ -21005,8 +21368,36 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             ++pfrom->nMigrationInWindow;
         }
 
+        // Per-peer bound on private-epoch note votes the mempool refused, checked before
+        // any proof runs.
+        static CPeerNoteVoteRefusals peerNoteVoteRefusals;
+        const int nNoteVoteTipEpoch = GetEpochForHeight(std::max(0, nBestHeight));
+        const bool fPeerNoteVote =
+            IsPrivateFinalityActiveForEpoch(GetEpochForHeight(std::max(0, nBestHeight) + 1)) &&
+            IsPrivacyVNextNoteVoteShape(tx);
+        if (fPeerNoteVote && peerNoteVoteRefusals.AtCap(pfrom->addr, nNoteVoteTipEpoch))
+        {
+            if (fTxRelayDebug)
+                printf("TXRELAY note-vote peer limit tx=%s peer=%s\n",
+                       inv.hash.ToString().substr(0,10).c_str(),
+                       pfrom->addr.ToString().c_str());
+            // Forget it so another announcer can still deliver it.
+            {
+                LOCK(pfrom->cs_inventory);
+                pfrom->setInventoryKnown.erase(inv);
+            }
+            {
+                LOCK(cs_mapAlreadyAskedFor);
+                mapAlreadyAskedFor.erase(inv);
+            }
+            return true;
+        }
+
         bool fMissingInputs = false;
-        if (tx.AcceptToMemoryPool(txdb, true, &fMissingInputs))
+        const bool fTxAccepted = tx.AcceptToMemoryPool(txdb, true, &fMissingInputs);
+        if (fPeerNoteVote && !fTxAccepted)
+            peerNoteVoteRefusals.Record(pfrom->addr, nNoteVoteTipEpoch);
+        if (fTxAccepted)
         {
             if (fTxRelayDebug)
                 printf("TXRELAY accept tx=%s peer=%s\n",
@@ -21180,9 +21571,12 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         mempool.queryHashes(vtxid);
         vector<CInv> vInv;
         for (unsigned int i = 0; i < vtxid.size(); i++) {
+            // A stem-phase tx is not announced: that would name this node as a hop.
+            if (IsDandelionStemPhase(vtxid[i]))
+                continue;
             CInv inv(MSG_TX, vtxid[i]);
             vInv.push_back(inv);
-            if (i == (MAX_INV_SZ - 1))
+            if (vInv.size() >= MAX_INV_SZ)
                     break;
         }
         if (vInv.size() > 0)

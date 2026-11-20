@@ -141,7 +141,8 @@ Value getstakinginfo(const Array& params, bool fHelp)
     obj.push_back(Pair("enabled", GetBoolArg("-staking", true)));
     obj.push_back(Pair("staking", staking));
     obj.push_back(Pair("pos_block_production", fPoSBlockProduction));
-    obj.push_back(Pair("finality_voting", nBestHeight >= FORK_HEIGHT_DAG && !GetBoolArg("-nofinalityvoting", false)));
+    obj.push_back(Pair("finality_voting", nBestHeight >= FORK_HEIGHT_DAG && !GetBoolArg("-nofinalityvoting", false) &&
+                       GetConfiguredFinalityVoteLane() != FINALITY_VOTE_LANE_NONE));
     obj.push_back(Pair("errors", GetWarnings("statusbar")));
 
     obj.push_back(Pair("currentblocksize", (uint64_t)nLastBlockSize));
@@ -164,7 +165,10 @@ Value getfinalitystakinginfo(const Array& params, bool fHelp)
     if (fHelp || params.size() != 0)
         throw runtime_error(
             "getfinalitystakinginfo\n"
-            "Returns transparent finality staking status for the post-DAG finality voter.\n");
+            "Returns finality voting status for the post-DAG finality voter. From the\n"
+            "private-finality fork transparent voting is retired (transparent_retired);\n"
+            "rewards are the flat note-vote reward and the note fields report this\n"
+            "wallet's designated vote notes (counts only) and provisioning state.\n");
 
     int nHeight = 0;
     int nEpoch = 0;
@@ -258,15 +262,56 @@ Value getfinalitystakinginfo(const Array& params, bool fHelp)
     obj.push_back(Pair("eligible_utxos", nEligibleUtxos));
     obj.push_back(Pair("eligible_keys", (int)setVoterKeys.size()));
     obj.push_back(Pair("pending_votes", g_finalityTracker.GetPendingVoteCount()));
-    obj.push_back(Pair("pending_rewards", FormatMoney(g_finalityTracker.GetPendingRewardTotal())));
-    obj.push_back(Pair("expected_epoch_reward", FormatMoney(GetFinalityVoteRewardAtHeight(nEligibleWeight, nHeight))));
+    const bool fPrivateEpoch = IsPrivateFinalityActiveForEpoch(nEpoch);
+    obj.push_back(Pair("transparent_retired", fPrivateEpoch));
+    obj.push_back(Pair("pending_rewards", FormatMoney(fPrivateEpoch
+                       ? GetFinalityNoteVoteReward(nEpoch)
+                       : g_finalityTracker.GetPendingRewardTotal())));
+    obj.push_back(Pair("expected_epoch_reward", FormatMoney(fPrivateEpoch
+                       ? GetFinalityNoteVoteReward(nEpoch)
+                       : GetFinalityVoteRewardAtHeight(nEligibleWeight, nHeight))));
+    {
+        const int64_t nFloor = GetFinalityMinVoteWeight(nHeight + 1);
+        obj.push_back(Pair("note_vote_floor", FormatMoney(nFloor)));
+        int nDesignated = 0;
+        int nEligibleNow = 0;
+        int nDelayRemaining = 0;
+        CVoteProvisionState provision;
+        bool fLocked = false;
+        if (pwalletMain)
+        {
+            LOCK2(cs_main, pwalletMain->cs_wallet);
+            nDesignated = pwalletMain->CountOwnedDesignatedVoteNotes(nFloor, nHeight, nEligibleNow,
+                                                                     nDelayRemaining);
+            provision = pwalletMain->GetVoteProvisionState();
+            fLocked = pwalletMain->IsLocked();
+        }
+        obj.push_back(Pair("designated_vote_notes", nDesignated));
+        obj.push_back(Pair("eligible_now", nEligibleNow));
+        obj.push_back(Pair("delay_remaining_blocks", nDelayRemaining));
+        obj.push_back(Pair("last_note_vote_epoch", GetOwnNoteVoteEpoch()));
+        obj.push_back(Pair("wallet_locked", fLocked));
+        obj.push_back(Pair("unlock_staking_only", fWalletUnlockStakingOnly));
+        Object prov;
+        prov.push_back(Pair("consent", provision.fConsent));
+        prov.push_back(Pair("state", std::string(
+                                provision.nStatus == VOTE_PROVISION_IN_PROGRESS ? "in_progress"
+                                : (provision.nStatus == VOTE_PROVISION_DISABLED ? "disabled" : "idle"))));
+        prov.push_back(Pair("next_attempt_height", provision.nLastAttemptEpoch >= 0
+                            ? (int64_t)GetEpochBoundaryHeight64(provision.nLastAttemptEpoch +
+                                                                VOTE_PROVISION_EPOCH_SPACING)
+                            : (int64_t)(nHeight + 1)));
+        prov.push_back(Pair("failures", provision.nFailures));
+        obj.push_back(Pair("provisioning", prov));
+    }
     obj.push_back(Pair("finality_tier", MiningFinalityTierName(g_finalityTracker.GetFinalityTier())));
     obj.push_back(Pair("consecutive_hard_epochs", g_finalityTracker.GetConsecutiveHardEpochCount()));
     obj.push_back(Pair("finalized_epoch", GetEpochForHeight(g_finalityTracker.GetFinalizedHeight())));
     obj.push_back(Pair("finalized_hash", g_finalityTracker.GetFinalizedHash().GetHex()));
     obj.push_back(Pair("finality_active", IsFinalityActiveForDisplay(nHeight, g_finalityTracker.GetFinalizedHeight())));
     obj.push_back(Pair("finality_stalled_blocks", FinalityStalledBlocks(nHeight, g_finalityTracker.GetFinalizedHeight())));
-    obj.push_back(Pair("finality_model", std::string("active-epoch-committed-weight")));
+    obj.push_back(Pair("finality_model", fPrivateEpoch ? std::string("note-count")
+                                                       : std::string("active-epoch-committed-weight")));
     obj.push_back(Pair("absolute_stake_floor", false));
     const bool fBoundaryBActive = IsBoundaryBActiveAtHeight(nHeight);
     obj.push_back(Pair("private_finality_mode", fBoundaryBActive
@@ -778,7 +823,10 @@ Value getblocktemplate(const Array& params, bool fHelp)
             "  \"coinbasevalue\" : maximum allowable input to coinbase transaction, including the generation award and transaction fees\n"
             "  \"coinbase_required_outputs\" : [{\"script\" : hex, \"value\" : n}, ...] outputs the coinbase must carry\n"
             "      unchanged besides the payout and the payee: the IMTS and IDAG commitments, finality votes,\n"
-            "      shares and certificates, and settlement payouts; their values are part of coinbasevalue\n"
+            "      shares and certificates, and settlement payouts; their values are part of coinbasevalue.\n"
+            "      From the private-finality fork there are no transparent votes or settlement payouts:\n"
+            "      the required outputs carry the epoch's note certificate, which must be copied for the\n"
+            "      epoch to get a tier\n"
             "  \"coinbase_dag\" : the IDAG commitment script among coinbase_required_outputs (empty before the DAG fork)\n"
             "  \"target\" : hash target\n"
             "  \"mintime\" : minimum timestamp appropriate for next block\n"
@@ -1122,5 +1170,93 @@ Value submitblock(const Array& params, bool fHelp)
     if (!fAccepted)
         return "rejected";
 
+    return Value::null;
+}
+
+Value finalityprovision(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 3)
+        throw runtime_error(
+            "finalityprovision <true|false> [fromaddress] [amount]\n"
+            "Consent (true) or withdraw consent (false) to provisioning a note designated\n"
+            "for finality voting. Shielding is one-way: a minimal set of coins from ONE\n"
+            "transparent address becomes a vote note of floor x (1 + 5..50%) plus a\n"
+            "shielded remainder, with no transparent change. [amount] caps the total input\n"
+            "(default 2 x floor + fee). Needs a full unlock. With consent, one attempt runs\n"
+            "now; later attempts run on the provisioning timer.\n");
+    if (!pwalletMain)
+        throw JSONRPCError(RPC_WALLET_ERROR, "no wallet");
+    const bool fConsent = params[0].get_bool();
+    const std::string strFrom = params.size() > 1 ? params[1].get_str() : std::string();
+    const int64_t nAmount = params.size() > 2 ? AmountFromValue(params[2]) : 0;
+    std::string strError;
+    if (!pwalletMain->SetVoteProvisionConsent(fConsent, strFrom, nAmount, strError))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strError);
+    Object result;
+    result.push_back(Pair("consent", fConsent));
+    if (fConsent)
+    {
+        std::string strStatus;
+        const bool fBroadcast = pwalletMain->MaybeProvisionVoteNote(true, strStatus);
+        result.push_back(Pair("broadcast", fBroadcast));
+        result.push_back(Pair("status", strStatus));
+    }
+    const CVoteProvisionState state = pwalletMain->GetVoteProvisionState();
+    result.push_back(Pair("failures", state.nFailures));
+    if (state.txidInProgress != 0)
+        result.push_back(Pair("txid", state.txidInProgress.GetHex()));
+    return result;
+}
+
+Value finalityvotenote(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 2)
+        throw runtime_error(
+            "finalityvotenote <designate|undesignate|list> [txid:index]\n"
+            "Mark or unmark an IV5 note as designated for finality voting. Under\n"
+            "-finalityvotemode=auto a private-finality epoch votes only with designated\n"
+            "notes; each vote spends and reissues its note every epoch with a hot key.\n"
+            "list returns counts only.\n");
+    if (!pwalletMain)
+        throw JSONRPCError(RPC_WALLET_ERROR, "no wallet");
+    const std::string strAction = params[0].get_str();
+    if (strAction == "list")
+    {
+        int nHeight = 0;
+        {
+            LOCK(cs_main);
+            nHeight = nBestHeight;
+        }
+        const int64_t nFloor = GetFinalityMinVoteWeight(nHeight + 1);
+        int nEligible = 0;
+        int nDelay = 0;
+        int nOwned = 0;
+        {
+            LOCK2(cs_main, pwalletMain->cs_wallet);
+            nOwned = pwalletMain->CountOwnedDesignatedVoteNotes(nFloor, nHeight, nEligible, nDelay);
+        }
+        Object result;
+        result.push_back(Pair("designated", nOwned));
+        result.push_back(Pair("eligible_now", nEligible));
+        result.push_back(Pair("delay_remaining_blocks", nDelay));
+        result.push_back(Pair("any_note", GetBoolArg("-finalityvoteanynote", false)));
+        return result;
+    }
+    if (strAction != "designate" && strAction != "undesignate")
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "action must be designate, undesignate or list");
+    if (params.size() < 2)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "an outpoint txid:index is required");
+    const std::string strOutpoint = params[1].get_str();
+    const size_t nColon = strOutpoint.find(':');
+    if (nColon == std::string::npos || nColon != 64)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "outpoint must be txid:index");
+    const uint256 txhash(strOutpoint.substr(0, nColon));
+    const int nIndex = atoi(strOutpoint.substr(nColon + 1).c_str());
+    if (nIndex < 0)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "bad output index");
+    std::string strError;
+    if (!pwalletMain->SetVoteNoteDesignation(txhash, (uint32_t)nIndex,
+                                             strAction == "designate", strError))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strError);
     return Value::null;
 }

@@ -56,6 +56,12 @@ struct FinalitySnapshot
     QString strPrivatePromotionStatus;
     QString strEpochStateHealth;
 
+    // Private finality (note-count epochs).
+    bool fPrivateFinalityActive;
+    int nNoteVotes;
+    int nNoteVoteEpochCap;
+    int nQuorumReference;
+
     // Derived, not a reply field: which lane produced what is on chain now.
     QString LaneDescription() const;
 };

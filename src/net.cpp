@@ -3442,7 +3442,9 @@ void RelayTransaction(const CTransaction& tx, const uint256& hash, const CDataSt
         return;
     }
 
-    bool fShielded = tx.IsShielded();
+    bool fShielded = tx.IsShielded() || tx.IsPrivacyVNext();
+    // This node's own note vote always stems from the origin.
+    const bool fOwnNoteVote = IsOwnNoteVoteOrigin(hash);
     if (dandelionState.IsEnabled())
     {
         if (dandelionState.AddTransaction(hash, fShielded, false))
@@ -3460,7 +3462,7 @@ void RelayTransaction(const CTransaction& tx, const uint256& hash, const CDataSt
             {
                 txState.fShielded = fShielded;
             }
-            if (!dandelionRouter.ShouldFluff(txState))
+            if (fOwnNoteVote || !dandelionRouter.ShouldFluff(txState))
             {
                 int nStemPeerId = dandelionRouter.GetStemPeer(hash);
                 if (nStemPeerId >= 0)

@@ -35,8 +35,10 @@ private slots:
     void onRevokeDelegation();
     void onRefreshDelegations();
     void onNullColdDelegateClicked();
+    void onPrepareVoteNoteClicked();
 
 private:
+    void updateFinalityVoteStatus();
     void setupTransparentPanel();
     void setupNullStakePanel();
     void setupColdStakingPanel();
@@ -48,6 +50,8 @@ private:
 
     QLabel *labelStakingMode;
     QLabel *labelStakingStatus;
+    QLabel *labelFinalityVote;
+    QPushButton *btnPrepareVoteNote;
     QLabel *labelStakingBalance;
     QLabel *labelPrivateModeStatus;
 

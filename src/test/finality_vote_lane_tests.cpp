@@ -5,6 +5,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include "../finality.h"
+#include "../main.h"
+#include "../txdb.h"
 #include "../util.h"
 
 #include <map>
@@ -40,6 +42,29 @@ struct VoteLaneGuard
     void ClearMode() { mapArgs.erase("-finalityvotemode"); }
 };
 
+// Regtest private finality from a given epoch's boundary; note votes and hardening on.
+struct PrivateFinalityAt
+{
+    int nSavedPF, nSavedNote, nSavedMergeset;
+    int nFirstPrivate;
+    explicit PrivateFinalityAt(int nEpochOffset)
+        : nSavedPF(nRegtestPrivateFinalityHeight), nSavedNote(nRegtestIV5NoteVoteHeight),
+          nSavedMergeset(nRegtestMergesetHeight)
+    {
+        const int nBase = GetEpochForHeight(GetForkHeightDAG());
+        nFirstPrivate = nBase + nEpochOffset;
+        nRegtestIV5NoteVoteHeight = GetEpochBoundaryHeight(nBase + 1, GetForkHeightDAG());
+        nRegtestMergesetHeight = GetEpochBoundaryHeight(nBase + 1, GetForkHeightDAG());
+        nRegtestPrivateFinalityHeight = GetEpochBoundaryHeight(nFirstPrivate, GetForkHeightDAG());
+    }
+    ~PrivateFinalityAt()
+    {
+        nRegtestPrivateFinalityHeight = nSavedPF;
+        nRegtestIV5NoteVoteHeight = nSavedNote;
+        nRegtestMergesetHeight = nSavedMergeset;
+    }
+};
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(finality_vote_lane_tests)
@@ -68,18 +93,23 @@ BOOST_AUTO_TEST_CASE(every_mode_selects_exactly_one_lane)
     BOOST_CHECK(GetFinalityVoteLaneForMode("banana") == FINALITY_VOTE_LANE_IDENTITY);
 }
 
-// auto is the default, so this is what an unconfigured node does. It must be the
-// identity lane only: the deterministic tally counts transparent voters, so an
-// auto node that also cast an anonymous vote would be leaking for no liveness gain.
+// auto is the default. Before the private-finality fork it is the identity lane only;
+// from the first private epoch it is the anonymous lane only.
 BOOST_AUTO_TEST_CASE(auto_is_the_identity_lane_and_never_the_anonymous_one)
 {
     VoteLaneGuard guard;
     guard.ClearMode();
+    PrivateFinalityAt pf(6);
+    const int nPre = pf.nFirstPrivate - 1;
+    const int nPrivate = pf.nFirstPrivate;
 
     BOOST_CHECK(GetFinalityVoteLaneForMode("auto") == FINALITY_VOTE_LANE_IDENTITY);
-    BOOST_CHECK(GetConfiguredFinalityVoteLane() == FINALITY_VOTE_LANE_IDENTITY);
-    BOOST_CHECK(FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY));
-    BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS));
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("auto", nPre) == FINALITY_VOTE_LANE_IDENTITY);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("auto", nPrivate) == FINALITY_VOTE_LANE_ANONYMOUS);
+    BOOST_CHECK(FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY, nPre));
+    BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS, nPre));
+    BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY, nPrivate));
+    BOOST_CHECK(FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS, nPrivate));
 
     // The legacy private selector agrees: auto never enters private proof generation.
     BOOST_CHECK(!FinalityVoteModeAllowsPrivateNote("auto"));
@@ -215,6 +245,141 @@ BOOST_AUTO_TEST_CASE(the_none_lane_never_emits)
     BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_NONE));
     BOOST_CHECK(!RecordFinalityVoteEmission(FINALITY_VOTE_LANE_NONE, 4));
     BOOST_CHECK(GetEmittedFinalityVoteLane() == FINALITY_VOTE_LANE_NONE);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(finality_vote_lane_fork_tests)
+
+// Each mode on both sides of the private-finality fork.
+BOOST_AUTO_TEST_CASE(lane_per_mode_on_both_sides_of_the_fork)
+{
+    PrivateFinalityAt pf(6);
+    const int nPre = pf.nFirstPrivate - 1;
+    const int nPrivate = pf.nFirstPrivate;
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("transparent", nPre) == FINALITY_VOTE_LANE_IDENTITY);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("transparent", nPrivate) == FINALITY_VOTE_LANE_NONE);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("note", nPre) == FINALITY_VOTE_LANE_ANONYMOUS);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("note", nPrivate) == FINALITY_VOTE_LANE_ANONYMOUS);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("nullstake", nPrivate) == FINALITY_VOTE_LANE_ANONYMOUS);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("nullstakecold", nPrivate) == FINALITY_VOTE_LANE_ANONYMOUS);
+    BOOST_CHECK(GetFinalityVoteLaneForEpoch("auto", nPrivate + 1000) == FINALITY_VOTE_LANE_ANONYMOUS);
+}
+
+// The identity lane never emits in a private epoch, whatever the mode or latch.
+BOOST_AUTO_TEST_CASE(identity_never_emits_in_a_private_epoch)
+{
+    PrivateFinalityAt pf(6);
+    const char* pszModes[] = { "auto", "transparent", "note", "nullstake", "nullstakecold" };
+    for (size_t i = 0; i < sizeof(pszModes) / sizeof(pszModes[0]); i++)
+    {
+        VoteLaneGuard guard;
+        guard.SetMode(pszModes[i]);
+        BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY, pf.nFirstPrivate));
+        BOOST_CHECK(!RecordFinalityVoteEmission(FINALITY_VOTE_LANE_IDENTITY, pf.nFirstPrivate));
+    }
+}
+
+// identity -> anonymous happens once, at the fork, and never back.
+BOOST_AUTO_TEST_CASE(identity_to_anonymous_once_at_the_fork)
+{
+    VoteLaneGuard guard;
+    guard.SetMode("auto");
+    PrivateFinalityAt pf(6);
+    const int nPre = pf.nFirstPrivate - 1;
+    const int nPrivate = pf.nFirstPrivate;
+
+    BOOST_REQUIRE(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_IDENTITY, nPre - 2));
+    BOOST_CHECK(!RecordFinalityVoteEmission(FINALITY_VOTE_LANE_ANONYMOUS, nPre));
+    BOOST_CHECK(GetEmittedFinalityVoteLane() == FINALITY_VOTE_LANE_IDENTITY);
+
+    BOOST_REQUIRE(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_ANONYMOUS, nPrivate));
+    BOOST_CHECK(GetEmittedFinalityVoteLane() == FINALITY_VOTE_LANE_ANONYMOUS);
+    BOOST_CHECK_EQUAL(GetEmittedFinalityVoteEpoch(), nPrivate);
+
+    // A reorg that reopens the last pre-fork epoch does not reopen the identity lane.
+    BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY, nPre));
+    BOOST_CHECK(!RecordFinalityVoteEmission(FINALITY_VOTE_LANE_IDENTITY, nPre));
+    BOOST_CHECK(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_ANONYMOUS, nPrivate + 1));
+    BOOST_CHECK_EQUAL(GetEmittedFinalityVoteEpoch(), nPrivate);
+}
+
+// A node that never emitted latches anonymous directly; transparent mode has no lane.
+BOOST_AUTO_TEST_CASE(private_epoch_lanes_without_history)
+{
+    PrivateFinalityAt pf(6);
+    {
+        VoteLaneGuard guard;
+        guard.SetMode("transparent");
+        BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS, pf.nFirstPrivate));
+        BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_NONE, pf.nFirstPrivate));
+    }
+    {
+        VoteLaneGuard guard;
+        guard.SetMode("auto");
+        BOOST_CHECK(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_ANONYMOUS, pf.nFirstPrivate));
+        BOOST_CHECK(!FinalityForkTransitionSkipActive(pf.nFirstPrivate));
+    }
+}
+
+// The deferral after an identity history is 0-6 epochs, drawn once.
+BOOST_AUTO_TEST_CASE(fork_transition_skip_is_bounded)
+{
+    for (int i = 0; i < 20; i++)
+    {
+        VoteLaneGuard guard;
+        guard.SetMode("auto");
+        PrivateFinalityAt pf(6);
+        BOOST_REQUIRE(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_IDENTITY, pf.nFirstPrivate - 1));
+        BOOST_CHECK(!FinalityForkTransitionSkipActive(pf.nFirstPrivate - 1));
+        int nSkipped = 0;
+        for (int e = pf.nFirstPrivate; e < pf.nFirstPrivate + 10; e++)
+            if (FinalityForkTransitionSkipActive(e))
+                nSkipped++;
+            else
+                break;
+        BOOST_CHECK_LE(nSkipped, 6);
+        BOOST_CHECK(!FinalityForkTransitionSkipActive(pf.nFirstPrivate + 6));
+    }
+}
+
+// The deferral survives a restart: the identity history and the drawn epoch persist.
+BOOST_AUTO_TEST_CASE(fork_transition_skip_survives_restart)
+{
+    bool fEverDeferred = false;
+    for (int i = 0; i < 20; i++)
+    {
+        VoteLaneGuard guard;
+        guard.SetMode("auto");
+        PrivateFinalityAt pf(6);
+        {
+            CTxDB txdb("r+");
+            BOOST_REQUIRE(txdb.WriteFinalityLaneHistory(-1, -1));
+        }
+        BOOST_REQUIRE(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_IDENTITY, pf.nFirstPrivate - 1));
+
+        // Restart before the fork: no in-memory latch, the deferral still applies.
+        ResetFinalityVoteEmissionLane();
+        LoadFinalityVoteLaneHistory();
+        BOOST_CHECK(GetEmittedFinalityVoteLane() == FINALITY_VOTE_LANE_NONE);
+        int nUntil = pf.nFirstPrivate;
+        while (nUntil < pf.nFirstPrivate + 7 && FinalityForkTransitionSkipActive(nUntil))
+            nUntil++;
+        BOOST_CHECK_LE(nUntil - pf.nFirstPrivate, 6);
+        if (nUntil > pf.nFirstPrivate)
+            fEverDeferred = true;
+
+        // Restart inside the deferral keeps the epoch drawn before it.
+        ResetFinalityVoteEmissionLane();
+        LoadFinalityVoteLaneHistory();
+        for (int e = pf.nFirstPrivate; e < pf.nFirstPrivate + 7; e++)
+            BOOST_CHECK_EQUAL(FinalityForkTransitionSkipActive(e), e < nUntil);
+        BOOST_CHECK(RecordFinalityVoteEmission(FINALITY_VOTE_LANE_ANONYMOUS, nUntil));
+        BOOST_CHECK(!FinalityForkTransitionSkipActive(nUntil + 1));
+    }
+    BOOST_CHECK(fEverDeferred);
+    CTxDB txdb("r+");
+    txdb.WriteFinalityLaneHistory(-1, -1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

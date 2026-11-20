@@ -755,6 +755,10 @@ BOOST_AUTO_TEST_CASE(a_wallet_votes_once_per_note_and_refuses_the_second)
     BOOST_CHECK(wtx.vin.empty());
     BOOST_CHECK(wtx.vout.empty());
     BOOST_CHECK(IsPrivacyVNextNoteVoteShape(wtx));
+    // Canonical form: no wallet clock, one serialization per payload.
+    BOOST_CHECK_EQUAL(wtx.nTime, 0u);
+    BOOST_CHECK_EQUAL(wtx.nLockTime, 0u);
+    BOOST_CHECK_EQUAL(wtx.nVersion, SHIELDED_TX_VERSION_DSP);
 
     // What the wallet built is what the connect rules accept.
     PrivacyVNextStateEffects effects;

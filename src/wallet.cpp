@@ -31,6 +31,7 @@
 #include "coincontrol.h"
 #include "collateral.h"
 #include "collateralnode.h"
+#include "collateralnodeconfig.h"
 #include "bloom.h"
 #include "namecoin.h"
 #include "silentpayments.h"
@@ -3033,6 +3034,7 @@ void CWallet::ResendWalletTransactions(bool fForce)
     // Rebroadcast any of our txes that aren't in a block yet
     printf("ResendWalletTransactions(force=%d)\n", fForce);
     CTxDB txdb("r");
+    std::vector<uint256> vClosedVotes;
     {
         LOCK(cs_wallet);
         // Sort them in chronological order
@@ -3042,6 +3044,23 @@ void CWallet::ResendWalletTransactions(bool fForce)
             CWalletTx& wtx = item.second;
             if (wtx.isAbandoned())
                 continue;
+            // A note vote is never re-broadcast; the voter re-proves instead, and a vote
+            // whose window has closed is abandoned so its note is free again.
+            if (IsPrivacyVNextNoteVoteShape(wtx))
+            {
+                if (wtx.GetDepthInMainChain() <= 0 && !mempool.exists(item.first))
+                {
+                    PrivacyVNextStateEffects effects;
+                    const PrivacyVNextPayloadValidation decoded =
+                        ExtractPrivacyVNextPayloadEffectsAssumeValid(
+                            (uint32_t)wtx.nVersion, wtx.privacyVNext.vchPayload, effects);
+                    if (!decoded.IsValid() || !effects.HasVoteBoundary() ||
+                        (int64_t)effects.nVoteBoundaryHeight + FINALITY_NOTE_VOTE_INCLUSION_WINDOW <=
+                            (int64_t)nBestHeight + 1)
+                        vClosedVotes.push_back(item.first);
+                }
+                continue;
+            }
             // Don't rebroadcast until it's had plenty of time that
             // it should have gotten in already by now.
             if (fForce || nTimeBestReceived - (int64_t)wtx.nTimeReceived > 5 * 60)
@@ -3055,6 +3074,14 @@ void CWallet::ResendWalletTransactions(bool fForce)
             else
                 printf("ResendWalletTransactions() : CheckTransaction failed for transaction %s\n", wtx.GetHash().ToString().c_str());
         }
+    }
+    if (!vClosedVotes.empty())
+    {
+        LOCK2(cs_main, cs_wallet);
+        for (size_t i = 0; i < vClosedVotes.size(); ++i)
+            printf("ResendWalletTransactions: note vote %s window closed, abandon=%d\n",
+                   vClosedVotes[i].ToString().substr(0,10).c_str(),
+                   AbandonTransaction(vClosedVotes[i]));
     }
 }
 
@@ -11759,6 +11786,8 @@ bool CWallet::CreatePrivacyVNextShield(
     if (fCommit)
     {
         CReserveKey reservekey(this);
+        // A self-shield's notes wait before they may vote.
+        RecordSelfShieldVoteDelay(wtxNew.GetHash());
         if (!CommitTransaction(wtxNew, reservekey))
         {
             strErrorOut = "the shield was built but could not be committed";
@@ -12449,7 +12478,9 @@ bool CWallet::SelectPrivacyVNextVoteNote(
     CPrivacyVNextWalletNote& noteOut,
     std::vector<unsigned char>& vchWitnessRecordOut,
     std::string& strErrorOut,
-    CPrivacyVNextSpendClaim* pClaim) const
+    CPrivacyVNextSpendClaim* pClaim,
+    bool fDesignatedOnly,
+    bool fApplyVoteDelay) const
 {
     noteOut = CPrivacyVNextWalletNote();
     vchWitnessRecordOut.clear();
@@ -12486,6 +12517,15 @@ bool CWallet::SelectPrivacyVNextVoteNote(
         // A vote spends and reissues its note. Voting and CN collateral are exclusive.
         if (IsPrivacyVNextCollateralLocked(keyImage))
             continue;
+        // Consent: under auto only a note designated for voting is used.
+        if (fDesignatedOnly && !IsVoteNoteDesignated(note))
+            continue;
+        if (fApplyVoteDelay)
+        {
+            const int nEarliest = GetVoteNoteEarliestHeight(note);
+            if (nEarliest > 0 && nSpendHeight + 1 < nEarliest)
+                continue;
+        }
         // The chain's spent-key index, not the local flag, decides what is still ours.
         CPrivacyVNextNullifierSpent spent;
         if (txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent) == TXDB_READ_FOUND)
@@ -14245,7 +14285,8 @@ bool CWallet::CreatePrivacyVNextNoteVote(
     bool fCommit,
     CWalletTx& wtxNew,
     uint256& keyImageOut,
-    std::string& strErrorOut)
+    std::string& strErrorOut,
+    bool fDesignatedOnly)
 {
     wtxNew.SetNull();
     keyImageOut = 0;
@@ -14285,11 +14326,16 @@ bool CWallet::CreatePrivacyVNextNoteVote(
     // The vote names no transparent input or output at all, and the payload commits to
     // exactly that. Settled first: the reissue's self-pay index is drawn from this
     // binding as well as from the key image.
+    // nTime and nLockTime sit outside the proof binding; both are fixed at 0 so the vote
+    // has one serialization and carries no wallet clock.
     CTransaction txNew;
     txNew.nVersion = SHIELDED_TX_VERSION_DSP;
+    txNew.nTime = 0;
+    txNew.nLockTime = 0;
     PrivacyVNextDigest transparentBinding;
     PrivacyVNextBindingOf(txNew, transparentBinding);
 
+    const bool fPrivateEpoch = IsPrivateFinalityActiveAtBoundary(nBoundaryHeight);
     CPrivacyVNextWalletNote note;
     std::vector<unsigned char> vchWitnessRecord;
     CPrivacyVNextSpendClaim claim(this);
@@ -14297,8 +14343,10 @@ bool CWallet::CreatePrivacyVNextNoteVote(
                                     anchor.vchVNextRoot, anchor.nVNextTreeSize,
                                     nSpendHeight, nMinVoteWeight,
                                     std::set<uint256>(), note, vchWitnessRecord,
-                                    strErrorOut, &claim))
+                                    strErrorOut, &claim,
+                                    fDesignatedOnly && fPrivateEpoch, fPrivateEpoch))
         return false;
+    const bool fNoteDesignated = IsVoteNoteDesignated(note);
     if (!note.IsComplete() || vchWitnessRecord.empty())
     {
         strErrorOut = "the selected IV5 vote note is incomplete";
@@ -14375,9 +14423,6 @@ bool CWallet::CreatePrivacyVNextNoteVote(
     }
 
     txNew.privacyVNext.vchPayload = vchPayload;
-    // Stamped after proving, not before: proving takes seconds and a build-time stamp
-    // would date the wallet pipeline rather than the broadcast.
-    txNew.nTime = GetAdjustedTime();
 
     if (!PrivacyVNextBindingHolds(txNew, transparentBinding, strErrorOut))
         return false;
@@ -14386,10 +14431,15 @@ bool CWallet::CreatePrivacyVNextNoteVote(
 
     *static_cast<CTransaction*>(&wtxNew) = txNew;
     wtxNew.BindWallet(this);
-    wtxNew.fTimeReceivedIsTxTime = true;
+    wtxNew.fTimeReceivedIsTxTime = false;
 
     if (fCommit)
     {
+        // A designated note's reissue stays designated.
+        if (fNoteDesignated)
+            RecordDesignatedVoteReissue(wtxNew.GetHash());
+        if (fPrivateEpoch)
+            MarkOwnNoteVoteOrigin(wtxNew.GetHash());
         CReserveKey reservekey(this);
         if (!CommitTransaction(wtxNew, reservekey))
         {
@@ -14446,7 +14496,8 @@ bool ProducePrivacyVNextNoteVote(CTxDB& txdb,
                                  const CBlockIndex* pEpochBlock,
                                  int nIncludingHeight,
                                  uint256& keyImageOut,
-                                 std::string& strErrorOut)
+                                 std::string& strErrorOut,
+                                 bool fDesignatedOnly)
 {
     keyImageOut = 0;
     strErrorOut.clear();
@@ -14512,13 +14563,679 @@ bool ProducePrivacyVNextNoteVote(CTxDB& txdb,
     if (!pwalletMain->CreatePrivacyVNextNoteVote(
             txdb, anchor, pEpochBlock->GetBlockHash(), nBoundaryHeight,
             nIncludingHeight - 1, GetFinalityMinVoteWeight(nBoundaryHeight),
-            true /* commit */, wtx, keyImageOut, strErrorOut))
+            true /* commit */, wtx, keyImageOut, strErrorOut, fDesignatedOnly))
         return false;
 
     printf("ProducePrivacyVNextNoteVote: epoch=%d boundary=%d height=%d txid=%s\n",
            nEpoch, nBoundaryHeight, nIncludingHeight,
            wtx.GetHash().ToString().substr(0, 10).c_str());
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Finality vote-note policy: designation, self-shield delay, opt-in provisioning
+// ---------------------------------------------------------------------------
+
+bool CWallet::IsVoteNoteDesignated(const CPrivacyVNextWalletNote& note) const
+{
+    if (GetBoolArg("-finalityvoteanynote", false))
+        return true;
+    LOCK(cs_shielded);
+    if (setVoteNoteDesignated.count(std::make_pair(note.txhash, note.nOutputIndex)))
+        return true;
+    if (setVoteNoteDesignatedVoteTxs.count(note.txhash))
+        return true;
+    std::map<uint256, int64_t>::const_iterator it = mapVoteProvisionShields.find(note.txhash);
+    return it != mapVoteProvisionShields.end() && (uint64_t)it->second == note.nAmount;
+}
+
+int CWallet::GetVoteNoteEarliestHeight(const CPrivacyVNextWalletNote& note) const
+{
+    LOCK(cs_shielded);
+    std::map<uint256, int>::const_iterator it = mapVoteNoteDelayEpochs.find(note.txhash);
+    if (it == mapVoteNoteDelayEpochs.end())
+        return 0;
+    if (note.nHeight <= 0)
+        return std::numeric_limits<int>::max();
+    const int64_t nEarliest = (int64_t)note.nHeight +
+                              (int64_t)it->second * FINALITY_EPOCH_INTERVAL_POST_DAG;
+    return nEarliest > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max()
+                                                        : (int)nEarliest;
+}
+
+bool CWallet::SetVoteNoteDesignation(const uint256& txhash, uint32_t nIndex, bool fDesignate,
+                                     std::string& strErrorOut)
+{
+    strErrorOut.clear();
+    LOCK(cs_shielded);
+    bool fOwned = false;
+    for (size_t i = 0; i < vPrivacyVNextNotes.size() && !fOwned; ++i)
+        fOwned = vPrivacyVNextNotes[i].txhash == txhash &&
+                 vPrivacyVNextNotes[i].nOutputIndex == nIndex;
+    if (fDesignate && !fOwned)
+    {
+        strErrorOut = "this wallet holds no IV5 note at that outpoint";
+        return false;
+    }
+    const std::pair<uint256, uint32_t> outpoint(txhash, nIndex);
+    CWalletDB walletdb(strWalletFile);
+    if (fDesignate)
+    {
+        if (!walletdb.WriteVoteNoteDesignation(txhash, nIndex))
+        {
+            strErrorOut = "the designation could not be written to the wallet";
+            return false;
+        }
+        setVoteNoteDesignated.insert(outpoint);
+    }
+    else
+    {
+        walletdb.EraseVoteNoteDesignation(txhash, nIndex);
+        setVoteNoteDesignated.erase(outpoint);
+    }
+    return true;
+}
+
+static int DrawVoteNoteDelayEpochs()
+{
+    extern bool fRegTest;
+    if (fRegTest && mapArgs.count("-regtestvotenotedelay"))
+        return std::max(0, (int)GetArg("-regtestvotenotedelay", 0));
+    return VOTE_NOTE_DELAY_MIN_EPOCHS +
+           GetRandInt(VOTE_NOTE_DELAY_MAX_EPOCHS - VOTE_NOTE_DELAY_MIN_EPOCHS + 1);
+}
+
+void CWallet::RecordSelfShieldVoteDelay(const uint256& txid)
+{
+    const int nEpochs = DrawVoteNoteDelayEpochs();
+    {
+        LOCK(cs_shielded);
+        mapVoteNoteDelayEpochs[txid] = nEpochs;
+    }
+    CWalletDB(strWalletFile).WriteVoteNoteDelay(txid, nEpochs);
+}
+
+void CWallet::RecordDesignatedVoteReissue(const uint256& txidVote)
+{
+    {
+        LOCK(cs_shielded);
+        setVoteNoteDesignatedVoteTxs.insert(txidVote);
+    }
+    CWalletDB(strWalletFile).WriteVoteNoteDesignatedVoteTx(txidVote);
+}
+
+int CWallet::CountOwnedDesignatedVoteNotes(int64_t nFloor, int nHeight, int& nEligibleNow,
+                                           int& nDelayRemaining) const
+{
+    nEligibleNow = 0;
+    nDelayRemaining = 0;
+    int nOwned = 0;
+    std::set<uint256> setNoteTxs;
+    {
+        LOCK(cs_shielded);
+        for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
+        {
+            const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
+            if (note.fSpent || (int64_t)note.nAmount < nFloor || !IsVoteNoteDesignated(note))
+                continue;
+            uint256 keyImage;
+            if (PrivacyVNextNoteKeyImage(note, keyImage) && mapPrivacyVNextCollateral.count(keyImage))
+                continue;
+            nOwned++;
+            setNoteTxs.insert(note.txhash);
+            const int nEarliest = GetVoteNoteEarliestHeight(note);
+            if (nEarliest > 0 && nHeight + 1 < nEarliest)
+            {
+                const int nLeft = nEarliest == std::numeric_limits<int>::max()
+                                      ? std::numeric_limits<int>::max()
+                                      : nEarliest - (nHeight + 1);
+                if (nDelayRemaining == 0 || nLeft < nDelayRemaining)
+                    nDelayRemaining = nLeft;
+                continue;
+            }
+            if (PrivacyVNextNoteIsSpendable(note, nHeight + 1))
+                nEligibleNow++;
+        }
+        // In flight: a designated vote or a provisioning shield not yet scanned back.
+        for (std::set<uint256>::const_iterator it = setVoteNoteDesignatedVoteTxs.begin();
+             it != setVoteNoteDesignatedVoteTxs.end(); ++it)
+            if (!setNoteTxs.count(*it) && mempool.exists(*it))
+                nOwned++;
+        for (std::map<uint256, int64_t>::const_iterator it = mapVoteProvisionShields.begin();
+             it != mapVoteProvisionShields.end(); ++it)
+            if (!setNoteTxs.count(it->first) && it->second >= nFloor && mempool.exists(it->first))
+                nOwned++;
+    }
+    return nOwned;
+}
+
+CVoteProvisionState CWallet::GetVoteProvisionState() const
+{
+    LOCK(cs_shielded);
+    return voteProvision;
+}
+
+bool CWallet::SetVoteProvisionConsent(bool fConsent, const std::string& strFromAddress,
+                                      int64_t nAmount, std::string& strErrorOut)
+{
+    strErrorOut.clear();
+    if (!strFromAddress.empty() && !CBitcoinAddress(strFromAddress).IsValid())
+    {
+        strErrorOut = "invalid transparent address to provision from";
+        return false;
+    }
+    if (nAmount < 0 || nAmount > MAX_MONEY)
+    {
+        strErrorOut = "amount out of range";
+        return false;
+    }
+    CVoteProvisionState state;
+    {
+        LOCK(cs_shielded);
+        voteProvision.fConsent = fConsent;
+        voteProvision.strFromAddress = strFromAddress;
+        voteProvision.nAmount = nAmount;
+        // A fresh consent re-arms a provisioner disabled by failures.
+        if (fConsent && voteProvision.nStatus == VOTE_PROVISION_DISABLED)
+        {
+            voteProvision.nStatus = VOTE_PROVISION_IDLE;
+            voteProvision.nFailures = 0;
+        }
+        state = voteProvision;
+    }
+    if (!CWalletDB(strWalletFile).WriteVoteProvisionState(state))
+    {
+        strErrorOut = "the provisioning consent could not be written to the wallet";
+        return false;
+    }
+    return true;
+}
+
+// Addresses whose identity is already public: a transparent finality voter, a staker, or a
+// collateralnode. Shielding from one ties the vote note to it.
+static void GetPublicIdentityScripts(const CWallet& wallet, std::set<CScript>& setOut)
+{
+    std::set<CKeyID> setVoteKeys;
+    g_finalityTracker.GetConnectedVoteKeyIDs(setVoteKeys);
+    for (std::set<CKeyID>::const_iterator it = setVoteKeys.begin(); it != setVoteKeys.end(); ++it)
+    {
+        CScript script;
+        script.SetDestination(*it);
+        setOut.insert(script);
+    }
+    for (std::map<uint256, CWalletTx>::const_iterator it = wallet.mapWallet.begin();
+         it != wallet.mapWallet.end(); ++it)
+    {
+        const CWalletTx& wtx = it->second;
+        const bool fStake = wtx.IsCoinStake();
+        for (unsigned int i = 0; i < wtx.vout.size(); ++i)
+        {
+            if (!fStake && !wallet.IsLockedCoin(it->first, i))
+                continue;
+            CScript scriptOwner;
+            if (PoolMigrationOwnerScript(wtx.vout[i].scriptPubKey, scriptOwner))
+                setOut.insert(scriptOwner);
+        }
+    }
+    std::vector<CCollateralnodeConfig::CCollateralnodeEntry> vEntries = collateralnodeConfig.getEntries();
+    for (size_t i = 0; i < vEntries.size(); ++i)
+    {
+        const uint256 hash(vEntries[i].getTxHash());
+        const int nIndex = atoi(vEntries[i].getOutputIndex().c_str());
+        std::map<uint256, CWalletTx>::const_iterator it = wallet.mapWallet.find(hash);
+        if (it == wallet.mapWallet.end() || nIndex < 0 || (size_t)nIndex >= it->second.vout.size())
+            continue;
+        CScript scriptOwner;
+        if (PoolMigrationOwnerScript(it->second.vout[nIndex].scriptPubKey, scriptOwner))
+            setOut.insert(scriptOwner);
+    }
+}
+
+// Smallest single coin covering nTarget, else largest-first until covered.
+static bool SelectMinimalVoteProvisionCoins(std::vector<const COutput*> vCoins, int64_t nTarget,
+                                            std::vector<const COutput*>& vSelectedOut,
+                                            int64_t& nTotalOut)
+{
+    vSelectedOut.clear();
+    nTotalOut = 0;
+    std::sort(vCoins.begin(), vCoins.end(), [](const COutput* a, const COutput* b) {
+        return a->tx->vout[a->i].nValue < b->tx->vout[b->i].nValue;
+    });
+    for (size_t i = 0; i < vCoins.size(); ++i)
+    {
+        const int64_t nValue = vCoins[i]->tx->vout[vCoins[i]->i].nValue;
+        if (nValue >= nTarget)
+        {
+            vSelectedOut.push_back(vCoins[i]);
+            nTotalOut = nValue;
+            return true;
+        }
+    }
+    for (size_t i = vCoins.size(); i-- > 0; )
+    {
+        vSelectedOut.push_back(vCoins[i]);
+        nTotalOut += vCoins[i]->tx->vout[vCoins[i]->i].nValue;
+        if (nTotalOut >= nTarget)
+            return true;
+        if (vSelectedOut.size() >= PRIVACY_VNEXT_SHIELD_MAX_INPUTS)
+            break;
+    }
+    vSelectedOut.clear();
+    nTotalOut = 0;
+    return false;
+}
+
+bool CWallet::BuildVoteProvisionShield(const std::string& strFromAddress, int64_t nInputCap,
+                                       bool fCommit, CWalletTx& wtxNew, int64_t& nVoteNoteOut,
+                                       std::string& strWarningOut, std::string& strErrorOut)
+{
+    extern uint8_t PrivacyVNextNetworkIdForWallet();
+    wtxNew.SetNull();
+    nVoteNoteOut = 0;
+    strWarningOut.clear();
+    strErrorOut.clear();
+
+    if (IsLocked() || fWalletUnlockStakingOnly)
+    {
+        strErrorOut = "provisioning needs a full wallet unlock (not unlocked for staking only)";
+        return false;
+    }
+    if (vchPrivacyVNextSeed.size() != 32 || !IsPrivacyVNextSeedUnlocked())
+    {
+        strErrorOut = "the wallet has no unlocked IV5 seed; run z_createiv5seed first";
+        return false;
+    }
+
+    int nNextHeight = 0;
+    std::vector<unsigned char> vchRoot;
+    std::vector<unsigned char> vchParameterDigest;
+    uint64_t nTreeSize = 0;
+    {
+        LOCK(cs_main);
+        nNextHeight = nBestHeight + 1;
+        CTxDB txdb("r");
+        CEpochState finalized;
+        if (g_dagManager.GetFinalizedEpochStateAsOf(txdb, nBestHeight, finalized) &&
+            finalized.nSerVersion >= EPOCHSTATE_SER_VERSION_V4 &&
+            finalized.vchVNextRoot.size() == EPOCHSTATE_VNEXT_DIGEST_SIZE)
+        {
+            vchRoot = finalized.vchVNextRoot;
+            nTreeSize = finalized.nVNextTreeSize;
+            vchParameterDigest = finalized.vchVNextParameterDigest;
+        }
+        else
+        {
+            PrivacyVNextEpochSeed seed;
+            if (!LoadPrivacyVNextEpochSeed(seed, strErrorOut))
+                return false;
+            vchRoot = seed.vchRoot;
+            nTreeSize = seed.nTreeSize;
+            vchParameterDigest = seed.vchParameterDigest;
+        }
+    }
+    if (vchRoot.size() != 32)
+    {
+        strErrorOut = "IV5 finalized root is unavailable";
+        return false;
+    }
+
+    const int64_t nFloor = GetFinalityMinVoteWeight(nNextHeight);
+    if (nFloor <= 0)
+    {
+        strErrorOut = "no note-vote floor is defined at this height";
+        return false;
+    }
+    // Never exactly the floor: a round value marks the note as a vote note.
+    const int64_t nVoteNote = nFloor + (nFloor / 10000) * (500 + GetRandInt(4501));
+    const int64_t nFee = MIN_TX_FEE_SHIELDED;
+    const int64_t nTarget = nVoteNote + nFee + 1;
+    const int64_t nCap = nInputCap > 0 ? nInputCap : 2 * nFloor + nFee;
+    if (nCap < nTarget)
+    {
+        strErrorOut = strprintf("the input cap %s is below the %s a vote note needs",
+                                FormatMoney(nCap).c_str(), FormatMoney(nTarget).c_str());
+        return false;
+    }
+
+    std::set<CScript> setPublic;
+    GetPublicIdentityScripts(*this, setPublic);
+
+    std::vector<COutput> vCoins;
+    AvailableCoins(vCoins, true);
+    std::map<CScript, std::vector<const COutput*> > mapByOwner;
+    for (size_t i = 0; i < vCoins.size(); ++i)
+    {
+        if (!vCoins[i].fSpendable || vCoins[i].nDepth <= 0)
+            continue;
+        CScript scriptOwner;
+        if (!PoolMigrationOwnerScript(vCoins[i].tx->vout[vCoins[i].i].scriptPubKey, scriptOwner))
+            continue;
+        mapByOwner[scriptOwner].push_back(&vCoins[i]);
+    }
+
+    CScript scriptChosen;
+    std::vector<const COutput*> vSelected;
+    int64_t nSelected = 0;
+    if (!strFromAddress.empty())
+    {
+        CBitcoinAddress fromAddress(strFromAddress);
+        if (!fromAddress.IsValid())
+        {
+            strErrorOut = "invalid transparent address to provision from";
+            return false;
+        }
+        scriptChosen.SetDestination(fromAddress.Get());
+        if (setPublic.count(scriptChosen))
+            strWarningOut = "the source address is already public as a voter, staker or "
+                            "collateralnode; the vote note is linked to it";
+        std::map<CScript, std::vector<const COutput*> >::const_iterator it =
+            mapByOwner.find(scriptChosen);
+        if (it == mapByOwner.end() ||
+            !SelectMinimalVoteProvisionCoins(it->second, nTarget, vSelected, nSelected))
+        {
+            strErrorOut = "that address cannot fund a vote note";
+            return false;
+        }
+        if (nSelected > nCap)
+        {
+            strErrorOut = strprintf("the smallest funding set of that address is %s, above the "
+                                    "%s cap; pass an amount", FormatMoney(nSelected).c_str(),
+                                    FormatMoney(nCap).c_str());
+            return false;
+        }
+    }
+    else
+    {
+        // The address whose minimal funding set is smallest, among the private ones.
+        for (std::map<CScript, std::vector<const COutput*> >::const_iterator it = mapByOwner.begin();
+             it != mapByOwner.end(); ++it)
+        {
+            if (setPublic.count(it->first))
+                continue;
+            std::vector<const COutput*> vTry;
+            int64_t nTry = 0;
+            if (!SelectMinimalVoteProvisionCoins(it->second, nTarget, vTry, nTry) || nTry > nCap)
+                continue;
+            if (vSelected.empty() || nTry < nSelected)
+            {
+                scriptChosen = it->first;
+                vSelected = vTry;
+                nSelected = nTry;
+            }
+        }
+        if (vSelected.empty())
+        {
+            strErrorOut = strprintf("no single private transparent address can fund a %s vote "
+                                    "note within the %s cap", FormatMoney(nVoteNote).c_str(),
+                                    FormatMoney(nCap).c_str());
+            return false;
+        }
+    }
+
+    const int64_t nShielded = nSelected - nFee;
+    PrivacyVNextDigest seedDigest;
+    std::memcpy(seedDigest.data(), &vchPrivacyVNextSeed[0], 32);
+    PrivacyVNextDigest genesis;
+    const uint256 hashGenesis = GetGenesisBlockHash();
+    std::memcpy(genesis.data(), hashGenesis.begin(), 32);
+    const uint8_t nNetwork = PrivacyVNextNetworkIdForWallet();
+
+    CTransaction txNew;
+    txNew.nVersion = SHIELDED_TX_VERSION_DSP;
+    for (size_t i = 0; i < vSelected.size(); ++i)
+        txNew.vin.push_back(CTxIn(vSelected[i]->tx->GetHash(), vSelected[i]->i));
+    PrivacyVNextDigest transparentBinding;
+    PrivacyVNextBindingOf(txNew, transparentBinding);
+
+    PrivacyVNextDerivedKeys keys;
+    const uint32_t nChangeIndex = PrivacyVNextChangeIndexFor(
+        genesis, nNetwork, transparentBinding, std::vector<PrivacyVNextDigest>());
+    if (!DerivePrivacyVNextChangeKeys(seedDigest, genesis, nNetwork, nChangeIndex,
+                                      keys, strErrorOut))
+        return false;
+
+    std::vector<PrivacyVNextNewOutput> vOutputs(2);
+    for (size_t i = 0; i < vOutputs.size(); ++i)
+    {
+        vOutputs[i].recipient.nNetwork = nNetwork;
+        vOutputs[i].recipient.nAddressType = 0;
+        vOutputs[i].recipient.spendPublic = keys.spendPublic;
+        vOutputs[i].recipient.viewPublic = keys.viewPublic;
+    }
+    vOutputs[0].nAmount = (uint64_t)nVoteNote;
+    vOutputs[1].nAmount = (uint64_t)(nShielded - nVoteNote);
+
+    PrivacyVNextDigest finalizedRoot;
+    std::memcpy(finalizedRoot.data(), &vchRoot[0], 32);
+    std::vector<unsigned char> vchPayload;
+    if (!BuildPrivacyVNextShieldPayload(nNetwork, iv5::WALLET_DEFAULT_DISCLOSURE_MASK, genesis,
+                                        keys.outgoingViewSecret, finalizedRoot, nTreeSize,
+                                        transparentBinding, (uint64_t)nSelected, (uint64_t)nFee,
+                                        vOutputs, vchPayload, strErrorOut, &vchParameterDigest))
+        return false;
+    txNew.privacyVNext.vchPayload = vchPayload;
+    txNew.nTime = GetAdjustedTime();
+    if (!PrivacyVNextBindingHolds(txNew, transparentBinding, strErrorOut))
+        return false;
+
+    int nIn = 0;
+    for (size_t i = 0; i < vSelected.size(); ++i)
+    {
+        if (!SignSignature(*this, vSelected[i]->tx->vout[vSelected[i]->i].scriptPubKey,
+                           txNew, nIn++))
+        {
+            strErrorOut = "failed to sign a transparent input of the provisioning shield";
+            return false;
+        }
+    }
+    std::string strReason;
+    if (!IsStandardTx(txNew, strReason))
+    {
+        strErrorOut = "the built provisioning shield is nonstandard: " + strReason;
+        return false;
+    }
+
+    *static_cast<CTransaction*>(&wtxNew) = txNew;
+    wtxNew.BindWallet(this);
+    wtxNew.fTimeReceivedIsTxTime = true;
+    nVoteNoteOut = nVoteNote;
+
+    // Ordinary relay: never the zero-fee migration path or its forced resend.
+    if (fCommit && !CommitVoteProvisionShield(wtxNew, nVoteNote, strErrorOut))
+        return false;
+    return true;
+}
+
+bool CWallet::MaybeProvisionVoteNote(bool fIgnoreSpacing, std::string& strStatusOut)
+{
+    strStatusOut.clear();
+    LOCK2(cs_main, cs_wallet);
+    CVoteProvisionState state = GetVoteProvisionState();
+    if (!state.fConsent)
+    {
+        strStatusOut = "no consent";
+        return false;
+    }
+    if (state.nStatus == VOTE_PROVISION_DISABLED)
+    {
+        strStatusOut = "disabled after repeated failures";
+        return false;
+    }
+    const int nNextHeight = nBestHeight + 1;
+    if (!IsIV5NoteVoteActiveAtHeight(nNextHeight))
+    {
+        strStatusOut = "note votes are not active";
+        return false;
+    }
+    if (IsLocked() || fWalletUnlockStakingOnly || !IsPrivacyVNextSeedUnlocked())
+    {
+        strStatusOut = "waiting for a full wallet unlock";
+        return false;
+    }
+    const int nEpoch = GetEpochForHeight(nNextHeight);
+    if (GetOwnNoteVoteEpoch() == nEpoch)
+    {
+        strStatusOut = "this wallet voted in the current epoch";
+        return false;
+    }
+
+    auto persist = [&]() {
+        {
+            LOCK(cs_shielded);
+            voteProvision = state;
+        }
+        CWalletDB(strWalletFile).WriteVoteProvisionState(state);
+    };
+    auto fail = [&](const std::string& strReason) -> bool {
+        state.nFailures++;
+        state.nLastAttemptEpoch = nEpoch;
+        if (state.nFailures >= VOTE_PROVISION_MAX_FAILURES)
+        {
+            state.nStatus = VOTE_PROVISION_DISABLED;
+            strMiscWarning = _("Finality vote-note provisioning disabled after repeated failures");
+        }
+        persist();
+        strStatusOut = strReason;
+        printf("MaybeProvisionVoteNote: %s (failures %d)\n", strReason.c_str(), state.nFailures);
+        return false;
+    };
+
+    const int64_t nFloor = GetFinalityMinVoteWeight(nNextHeight);
+    int nEligible = 0;
+    int nDelay = 0;
+    const int nOwned = CountOwnedDesignatedVoteNotes(nFloor, nBestHeight, nEligible, nDelay);
+
+    if (state.nStatus == VOTE_PROVISION_IN_PROGRESS && state.txidInProgress != 0)
+    {
+        std::map<uint256, CWalletTx>::const_iterator it = mapWallet.find(state.txidInProgress);
+        const bool fConfirmed = it != mapWallet.end() && it->second.GetDepthInMainChain() > 0;
+        const bool fPending = mempool.exists(state.txidInProgress);
+        if (fConfirmed && nOwned > 0)
+        {
+            state.nStatus = VOTE_PROVISION_IDLE;
+            state.txidInProgress = 0;
+            state.nInProgressSinceEpoch = -1;
+            state.nFailures = 0;
+            persist();
+        }
+        else if (!fConfirmed && !fPending &&
+                 nEpoch >= state.nInProgressSinceEpoch + VOTE_PROVISION_EPOCH_SPACING)
+        {
+            state.nStatus = VOTE_PROVISION_IDLE;
+            state.txidInProgress = 0;
+            state.nInProgressSinceEpoch = -1;
+            return fail("the provisioning shield left the pool unconfirmed");
+        }
+        else
+        {
+            strStatusOut = "a provisioning shield is in flight";
+            return false;
+        }
+    }
+    if (nOwned > 0)
+    {
+        strStatusOut = "a designated vote note is already held";
+        return false;
+    }
+    if (!fIgnoreSpacing && state.nLastAttemptEpoch >= 0 &&
+        nEpoch < state.nLastAttemptEpoch + VOTE_PROVISION_EPOCH_SPACING)
+    {
+        strStatusOut = "waiting for the next attempt window";
+        return false;
+    }
+
+    CWalletTx wtx;
+    int64_t nVoteNote = 0;
+    std::string strWarning;
+    std::string strError;
+    if (!BuildVoteProvisionShield(state.strFromAddress, state.nAmount, false, wtx, nVoteNote,
+                                  strWarning, strError))
+        return fail(strError);
+
+    const uint256 txid = wtx.GetHash();
+    state.nLastAttemptEpoch = nEpoch;
+    persist();
+    if (!CommitVoteProvisionShield(wtx, nVoteNote, strError))
+    {
+        state = GetVoteProvisionState();
+        return fail(strError);
+    }
+    strStatusOut = strprintf("provisioning shield %s broadcast for a %s vote note%s%s",
+                             txid.ToString().substr(0, 16).c_str(),
+                             FormatMoney(nVoteNote).c_str(),
+                             strWarning.empty() ? "" : "; warning: ", strWarning.c_str());
+    printf("MaybeProvisionVoteNote: %s\n", strStatusOut.c_str());
+    return true;
+}
+
+bool CWallet::CommitVoteProvisionShield(CWalletTx& wtx, int64_t nVoteNote, std::string& strErrorOut)
+{
+    strErrorOut.clear();
+    LOCK2(cs_main, cs_wallet);
+    const uint256 txid = wtx.GetHash();
+    const int nEpoch = GetEpochForHeight(nBestHeight + 1);
+    // Records are durable before the broadcast; a one-off shield grants no standing consent.
+    const CVoteProvisionState prior = GetVoteProvisionState();
+    CVoteProvisionState state = prior;
+    const bool fTracked = MarkVoteProvisionInProgress(state, txid, nEpoch);
+    {
+        LOCK(cs_shielded);
+        if (fTracked)
+            voteProvision = state;
+        mapVoteProvisionShields[txid] = nVoteNote;
+    }
+    CWalletDB walletdb(strWalletFile);
+    if ((fTracked && !walletdb.WriteVoteProvisionState(state)) ||
+        !walletdb.WriteVoteProvisionShield(txid, nVoteNote))
+    {
+        strErrorOut = "the provisioning record could not be written to the wallet";
+        return false;
+    }
+    RecordSelfShieldVoteDelay(txid);
+    CReserveKey reservekey(this);
+    if (!CommitTransaction(wtx, reservekey))
+    {
+        if (fTracked)
+        {
+            {
+                LOCK(cs_shielded);
+                voteProvision = prior;
+            }
+            CWalletDB(strWalletFile).WriteVoteProvisionState(prior);
+        }
+        strErrorOut = "the provisioning shield could not be committed";
+        return false;
+    }
+    return true;
+}
+
+void ThreadVoteProvisioner(void* parg)
+{
+    (void)parg;
+    RenameThread("innova-voteprov");
+    // A random phase and period, so attempts line up with nothing this node emits.
+    while (!fShutdown)
+    {
+        const int nSleep = 120 + GetRandInt(481);
+        for (int i = 0; i < nSleep && !fShutdown; ++i)
+            MilliSleep(1000);
+        if (fShutdown)
+            break;
+        if (!pwalletMain || IsInitialBlockDownload())
+            continue;
+        int nNextHeight = 0;
+        {
+            LOCK(cs_main);
+            nNextHeight = nBestHeight + 1;
+        }
+        // Clear of the vote window, where this node's own votes are emitted.
+        const int nEpoch = GetEpochForHeight(nNextHeight);
+        const int nOffset = nNextHeight - GetEpochBoundaryHeight(nEpoch, nNextHeight);
+        if (nOffset < FINALITY_NOTE_VOTE_INCLUSION_WINDOW + 30)
+            continue;
+        std::string strStatus;
+        pwalletMain->MaybeProvisionVoteNote(false, strStatus);
+    }
 }
 
 bool CWallet::CreatePrivacyVNextUnshield(

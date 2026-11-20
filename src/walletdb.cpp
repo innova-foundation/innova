@@ -1545,6 +1545,45 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             ssKey >> key;
             pwallet->setCNPayeeKeys.insert(key);
         }
+        else if (strType == "iv5vdesig")
+        {
+            std::pair<uint256, uint32_t> outpoint;
+            ssKey >> outpoint;
+            LOCK(pwallet->cs_shielded);
+            pwallet->setVoteNoteDesignated.insert(outpoint);
+        }
+        else if (strType == "iv5vdvtx")
+        {
+            uint256 txid;
+            ssKey >> txid;
+            LOCK(pwallet->cs_shielded);
+            pwallet->setVoteNoteDesignatedVoteTxs.insert(txid);
+        }
+        else if (strType == "iv5vprovtx")
+        {
+            uint256 txid;
+            int64_t nVoteNote = 0;
+            ssKey >> txid;
+            ssValue >> nVoteNote;
+            LOCK(pwallet->cs_shielded);
+            pwallet->mapVoteProvisionShields[txid] = nVoteNote;
+        }
+        else if (strType == "iv5vdelay")
+        {
+            uint256 txid;
+            int nEpochs = 0;
+            ssKey >> txid;
+            ssValue >> nEpochs;
+            LOCK(pwallet->cs_shielded);
+            pwallet->mapVoteNoteDelayEpochs[txid] = nEpochs;
+        }
+        else if (strType == "iv5vprov")
+        {
+            CVoteProvisionState state;
+            ssValue >> state;
+            LOCK(pwallet->cs_shielded);
+            pwallet->voteProvision = state;
+        }
         else if (strType == "iv5coll" || strType == "iv5coll2")
         {
             uint256 keyImage;

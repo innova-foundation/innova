@@ -87,7 +87,8 @@ QString TransactionDesc::toHTMLLocked(CWallet *wallet, CWalletTx &wtx)
         if (wtx.IsCoinBase())
         {
             std::map<uint256, CBlockIndex*>::const_iterator bi = mapBlockIndex.find(wtx.hashBlock);
-            if (bi != mapBlockIndex.end() && bi->second && IsFinalitySettlementHeight(bi->second->nHeight))
+            if (bi != mapBlockIndex.end() && bi->second && IsFinalitySettlementHeight(bi->second->nHeight) &&
+                !IsPrivateFinalityActiveForEpoch(GetEpochForHeight(bi->second->nHeight)))
                 for (unsigned int i = 1; i < wtx.vout.size(); i++)
                     if (wallet->IsMine(wtx.vout[i]))
                         fFinalityReward = true;

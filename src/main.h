@@ -719,6 +719,47 @@ inline bool IsCNPayeeActiveAtHeight(int nHeight)
            nHeight >= FORK_HEIGHT_CN_PAYEE;
 }
 
+// Private finality: epochs whose boundary is at or above this height count note votes only.
+extern int nRegtestPrivateFinalityHeight;
+
+inline int GetForkHeightPrivateFinality()
+{
+    extern bool fRegTest;
+    extern bool fTestNet;
+    if (fRegTest) return nRegtestPrivateFinalityHeight;
+    return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT;
+}
+#define FORK_HEIGHT_PRIVATE_FINALITY (GetForkHeightPrivateFinality())
+
+inline bool IsPrivateFinalityConfigured()
+{
+    return FORK_HEIGHT_PRIVATE_FINALITY != PRIVACY_VNEXT_HEIGHT_UNSET;
+}
+
+// Height from which a datadir must have been connected by 5.2.0.5 rules (late-upgrade check).
+inline int GetRules5205Height()
+{
+    extern bool fRegTest;
+    extern bool fTestNet;
+    if (fRegTest) return nRegtestPrivateFinalityHeight;
+    return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT;
+}
+
+/** Set only while the late-upgrade repair rewinds below the fork. */
+extern bool fReorgGuardRepairBypass;
+struct ReorgGuardRepairBypassScope
+{
+    const bool fPrev;
+    ReorgGuardRepairBypassScope() : fPrev(fReorgGuardRepairBypass) { fReorgGuardRepairBypass = true; }
+    ~ReorgGuardRepairBypassScope() { fReorgGuardRepairBypass = fPrev; }
+};
+class CTxDB;
+/** The best chain is past the fork and no 5.2.0.5 binary connected it. */
+bool IsRules5205LateUpgradePending(CTxDB& txdb);
+/** A datadir past the fork that no 5.2.0.5 binary connected is rewound to fork - 1 and
+ *  reconnected from disk under these rules. False with strError on failure. */
+bool ApplyRules5205LateUpgrade(std::string& strError);
+
 inline bool IsMergesetConfigured()
 {
     return FORK_HEIGHT_MERGESET != PRIVACY_VNEXT_HEIGHT_UNSET;
@@ -1760,7 +1801,8 @@ bool CheckPrivacyVNextUnshieldRetired(int64_t nDeclaredBalance, int nHeight,
  *  must apply this: a mempool tx can age out before selection. */
 bool CheckPrivacyVNextFinalizedAnchor(CTxDB& txdb, const CBlockIndex* pindexAnchorTip,
                                       int nHeight, const CTransaction& tx,
-                                      std::string& strError);
+                                      std::string& strError,
+                                      bool fHoldBeforeCarryStart = false);
 
 /** Whether consensus accepts a spend anchored to this root and tree size at
  *  nContextHeight, judged by the code a connecting transaction is. nAnchorEpochOut is the
@@ -1789,14 +1831,53 @@ bool CheckPrivacyVNextNoteVoteCarrier(const CTransaction& tx,
                                       const PrivacyVNextStateEffects& effects,
                                       std::string& strError);
 
+/** Context height the mempool judges a note vote at: a private-epoch vote received
+ *  before its carry start is judged at the carry start. */
+int GetNoteVoteMempoolContextHeight(const PrivacyVNextStateEffects& effects, int nNextHeight);
+
 /** The per-block and per-window caps on note finality votes, given the votes this
  *  block carries so far and the votes already connected in the window before it. */
 bool CheckPrivacyVNextNoteVoteCaps(unsigned int nBlockVotes,
                                    unsigned int nPriorWindowVotes,
-                                   std::string& strError);
+                                   std::string& strError,
+                                   int nEpoch = -1);
 
 /** Declared note finality votes in one block. */
 unsigned int CountPrivacyVNextNoteVoteShapes(const CBlock& block);
+/** Record a block's raw note-vote shape count (memo for the window walk). */
+void MemoPrivacyVNextNoteVoteShapes(const uint256& hashBlock, unsigned int nShapes);
+
+/** Cheap checks a note vote passes before its proof is verified. They only refuse. */
+enum NoteVoteGateResult
+{
+    NOTE_VOTE_GATE_NOT_A_VOTE = 0,
+    NOTE_VOTE_GATE_PASSED,
+    NOTE_VOTE_GATE_REFUSED,     // policy or chain state: no score
+    NOTE_VOTE_GATE_INVALID      // a rule every node applies: the sender is scored
+};
+NoteVoteGateResult CheckNoteVotePreProofGate(CTxDB& txdb, const CTransaction& tx,
+                                             int nNextHeight, int* pnEpochOut,
+                                             std::string& strError);
+/** Private-epoch note votes from each peer that the mempool did not accept, per tip
+ *  epoch. Accepted votes are not counted. */
+class CPeerNoteVoteRefusals
+{
+    CCriticalSection cs;
+    int nEpoch;
+    std::map<CAddress, int> mapCount;
+    void Roll(int nTipEpoch);
+public:
+    CPeerNoteVoteRefusals() : nEpoch(-1) {}
+    bool AtCap(const CAddress& addr, int nTipEpoch);
+    void Record(const CAddress& addr, int nTipEpoch);
+};
+void RecordMempoolNoteVoteEpoch(const uint256& txid, int nEpoch);
+/** Note votes this node built: they always stem and stay out of its own template until
+ *  they leave the stem phase. */
+void MarkOwnNoteVoteOrigin(const uint256& txid);
+bool IsOwnNoteVoteOrigin(const uint256& txid);
+/** True while txid is in the Dandelion stem phase on this node. */
+bool IsDandelionStemPhase(const uint256& txid);
 
 /** Note finality votes on pindexFrom's chain at heights >= nBoundaryHeight, walking at most
  *  one inclusion window. False when a block cannot be read (local state, not a verdict). */

@@ -10,6 +10,7 @@
 #include "privacyuipolicy.h"
 #include "stakinguipolicy.h"
 #include "iv5rpcbridge.h"
+#include "finality.h"
 
 #include <QLabel>
 #include <QComboBox>
@@ -57,6 +58,15 @@ StakingPage::StakingPage(QWidget *parent) :
     labelPrivateModeStatus = new QLabel();
     labelPrivateModeStatus->setWordWrap(true);
     statusLayout->addWidget(labelPrivateModeStatus);
+
+    labelFinalityVote = new QLabel();
+    labelFinalityVote->setWordWrap(true);
+    statusLayout->addWidget(labelFinalityVote);
+    btnPrepareVoteNote = new QPushButton(tr("Prepare voting note..."));
+    btnPrepareVoteNote->setToolTip(tr("Shield coins from one transparent address into a note "
+                                      "designated for private finality voting"));
+    statusLayout->addWidget(btnPrepareVoteNote);
+    connect(btnPrepareVoteNote, SIGNAL(clicked()), this, SLOT(onPrepareVoteNoteClicked()));
 
     mainLayout->addWidget(statusGroup);
 
@@ -520,10 +530,126 @@ void StakingPage::updateStakingStatus()
     else
         labelStakingStatus->setText(tr("Status: Staking active"));
 
+    updateFinalityVoteStatus();
+
     // A refresh skipped on lock contention catches up here; the balance getters walk
     // the whole wallet, so only while the page is shown.
     if (isVisible())
         updateBalances();
+}
+
+void StakingPage::updateFinalityVoteStatus()
+{
+    if (!pwalletMain)
+        return;
+    TRY_LOCK(cs_main, lockMain);
+    if (!lockMain)
+        return;
+    TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
+    if (!lockWallet)
+        return;
+    const int nHeight = nBestHeight;
+    const int nNextEpoch = GetEpochForHeight(nHeight + 1);
+    const bool fPrivate = IsPrivateFinalityActiveForEpoch(nNextEpoch);
+    const int nFirst = GetFirstPrivateFinalityEpoch();
+    btnPrepareVoteNote->setVisible(IsIV5NoteVoteConfigured());
+    if (!IsPrivateFinalityConfigured() || nFirst < 0)
+    {
+        labelFinalityVote->clear();
+        return;
+    }
+    const QString strRetired = tr("Transparent finality voting retired at block %1.")
+        .arg((qlonglong)GetEpochBoundaryHeight64(nFirst));
+    const std::string strMode = GetConfiguredFinalityVoteMode();
+    const FinalityVoteLane lane = GetFinalityVoteLaneForEpoch(strMode, nNextEpoch);
+    QString strLane = lane == FINALITY_VOTE_LANE_ANONYMOUS ? tr("Private (note)")
+                    : (lane == FINALITY_VOTE_LANE_IDENTITY ? tr("Transparent") : tr("None"));
+    const int64_t nFloor = GetFinalityMinVoteWeight(nHeight + 1);
+    int nEligible = 0;
+    int nDelay = 0;
+    const int nDesignated = pwalletMain->CountOwnedDesignatedVoteNotes(nFloor, nHeight, nEligible, nDelay);
+    QString strStatus;
+    if (pwalletMain->IsLocked())
+        strStatus = tr("wallet locked");
+    else if (fWalletUnlockStakingOnly)
+        strStatus = tr("unlocked for staking only; provisioning needs a full unlock");
+    else if (strMode == "auto" && nDesignated == 0 && !GetBoolArg("-finalityvoteanynote", false))
+        strStatus = tr("no designated voting note");
+    else if (nEligible == 0 && nDelay > 0)
+        strStatus = tr("voting note delay: %1 blocks remaining").arg(nDelay);
+    else if (nEligible > 0)
+        strStatus = tr("ready to vote");
+    else
+        strStatus = tr("no eligible note yet");
+    labelFinalityVote->setText((fPrivate ? strRetired + " " : QString()) +
+                               tr("Finality lane: %1 (%2).").arg(strLane, strStatus));
+}
+
+void StakingPage::onPrepareVoteNoteClicked()
+{
+    if (!pwalletMain)
+        return;
+    if (pwalletMain->IsLocked() || fWalletUnlockStakingOnly)
+    {
+        QMessageBox::warning(this, tr("Prepare voting note"),
+                             tr("Unlock the wallet fully (not for staking only) first."));
+        return;
+    }
+    CWalletTx wtx;
+    int64_t nVoteNote = 0;
+    std::string strWarning;
+    std::string strError;
+    bool fBuilt = false;
+    {
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        const CVoteProvisionState state = pwalletMain->GetVoteProvisionState();
+        fBuilt = pwalletMain->BuildVoteProvisionShield(state.strFromAddress, state.nAmount, false,
+                                                       wtx, nVoteNote, strWarning, strError);
+    }
+    if (!fBuilt)
+    {
+        QMessageBox::warning(this, tr("Prepare voting note"), QString::fromStdString(strError));
+        return;
+    }
+    QString strSource = tr("unknown");
+    int64_t nInput = 0;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        for (size_t i = 0; i < wtx.vin.size(); ++i)
+        {
+            std::map<uint256, CWalletTx>::const_iterator it =
+                pwalletMain->mapWallet.find(wtx.vin[i].prevout.hash);
+            if (it == pwalletMain->mapWallet.end() || wtx.vin[i].prevout.n >= it->second.vout.size())
+                continue;
+            const CTxOut& out = it->second.vout[wtx.vin[i].prevout.n];
+            nInput += out.nValue;
+            CTxDestination dest;
+            if (i == 0 && ExtractDestination(out.scriptPubKey, dest))
+                strSource = QString::fromStdString(CBitcoinAddress(dest).ToString());
+        }
+    }
+    int unit = BitcoinUnits::BTC;
+    if (model && model->getOptionsModel())
+        unit = model->getOptionsModel()->getDisplayUnit();
+    QString strText = tr("This shields %1 from address %2 into a voting note of %3 and a "
+                         "private remainder. Shielding is one-way: the coins cannot return to "
+                         "the transparent address. The note votes in private finality and is "
+                         "re-issued every epoch.")
+        .arg(BitcoinUnits::formatWithUnit(unit, nInput), strSource,
+             BitcoinUnits::formatWithUnit(unit, nVoteNote));
+    if (!strWarning.empty())
+        strText += "\n\n" + QString::fromStdString(strWarning);
+    if (QMessageBox::question(this, tr("Prepare voting note"), strText,
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)
+        != QMessageBox::Yes)
+        return;
+    if (!pwalletMain->CommitVoteProvisionShield(wtx, nVoteNote, strError))
+        QMessageBox::warning(this, tr("Prepare voting note"), QString::fromStdString(strError));
+    else
+        QMessageBox::information(this, tr("Prepare voting note"),
+                                 tr("The voting note is being created. It may vote after its "
+                                    "first-vote delay."));
+    updateFinalityVoteStatus();
 }
 
 void StakingPage::updateBalances()

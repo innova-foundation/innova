@@ -347,6 +347,8 @@ static const CRPCCommand vRPCCommands[] =
     { "getmininginfo",          &getmininginfo,          true,   false },
     { "getstakinginfo",         &getstakinginfo,         true,   false },
     { "getfinalitystakinginfo", &getfinalitystakinginfo, true,   false },
+    { "finalityprovision",      &finalityprovision,      false,  true },
+    { "finalityvotenote",       &finalityvotenote,       false,  true },
     { "getnewaddress",          &getnewaddress,          true,   false },
     { "getnewpubkey",           &getnewpubkey,           true,   false },
     { "getaccountaddress",      &getaccountaddress,      true,   false },
@@ -1664,6 +1666,8 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     //
     if (strMethod == "stop"                   && n > 0) ConvertTo<bool>(params[0]);
     if (strMethod == "setgenerate"            && n > 0) ConvertTo<bool>(params[0]);
+    if (strMethod == "finalityprovision"      && n > 0) ConvertTo<bool>(params[0]);
+    if (strMethod == "finalityprovision"      && n > 2) ConvertTo<double>(params[2]);
     if (strMethod == "getblockprofile"        && n > 0) ConvertTo<bool>(params[0]);
     if (strMethod == "proofofdata"            && n > 1) ConvertTo<bool>(params[1]);
     if (strMethod == "proofofdata"            && n > 2) ConvertTo<bool>(params[2]);

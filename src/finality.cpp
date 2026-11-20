@@ -1807,6 +1807,56 @@ bool IsFinalityHardeningActiveForEpoch(int nEpoch)
     return IsFinalityHardeningActiveAtBoundary((int)nBoundary);
 }
 
+bool IsPrivateFinalityActiveForEpoch(int nEpoch)
+{
+    if (nEpoch < 0 || !IsPrivateFinalityConfigured() || !IsIV5NoteVoteConfigured())
+        return false;
+    return GetEpochBoundaryHeight64(nEpoch) >= (int64_t)FORK_HEIGHT_PRIVATE_FINALITY;
+}
+
+bool IsPrivateFinalityActiveAtBoundary(int nBoundaryHeight)
+{
+    if (!IsEpochBoundaryHeight(nBoundaryHeight))
+        return false;
+    return IsPrivateFinalityActiveForEpoch(GetEpochForHeight(nBoundaryHeight));
+}
+
+int GetFirstPrivateFinalityEpoch()
+{
+    if (!IsPrivateFinalityConfigured() || !IsIV5NoteVoteConfigured())
+        return -1;
+    int nEpoch = GetEpochForHeight(FORK_HEIGHT_PRIVATE_FINALITY);
+    if (nEpoch < 0)
+        nEpoch = 0;
+    while (!IsPrivateFinalityActiveForEpoch(nEpoch))
+        nEpoch++;
+    return nEpoch;
+}
+
+std::string CheckPrivateFinalityForkConfig()
+{
+    if (!IsPrivateFinalityConfigured())
+        return std::string();
+    const int nFork = FORK_HEIGHT_PRIVATE_FINALITY;
+    if (!IsIV5NoteVoteConfigured() || nFork < FORK_HEIGHT_IV5_NOTE_VOTE)
+        return strprintf("private finality height %d is below the note-vote height", nFork);
+    if (nFork < FORK_HEIGHT_DAG)
+        return strprintf("private finality height %d is below the DAG height %d", nFork, FORK_HEIGHT_DAG);
+    const int64_t nFirst = GetEpochBoundaryHeight64(GetFirstPrivateFinalityEpoch());
+    if (nFirst > std::numeric_limits<int>::max() ||
+        !IsFinalityHardeningActiveAtBoundary((int)nFirst))
+        return strprintf("finality hardening (mergeset) is not active at the first private boundary %d",
+                         (int)std::min<int64_t>(nFirst, std::numeric_limits<int>::max()));
+    return std::string();
+}
+
+int GetFinalityMaxBlockNoteVotes(int nEpoch)
+{
+    return IsPrivateFinalityActiveForEpoch(nEpoch)
+        ? FINALITY_PRIVATE_MAX_BLOCK_NOTE_VOTES
+        : FINALITY_MAX_BLOCK_NOTE_VOTES;
+}
+
 int GetFinalityVoteInclusionWindow(int nBoundaryHeight)
 {
     if (IsFinalityHardeningActiveAtBoundary(nBoundaryHeight))
@@ -1981,6 +2031,8 @@ bool CheckFinalityEquivocationEvidenceForBlock(
         const int nEpoch = ev.GetEpoch();
         if (!IsFinalityHardeningActiveForEpoch(nEpoch))
             return reject("equivocation evidence epoch predates the hardening fork");
+        if (IsPrivateFinalityActiveForEpoch(nEpoch))
+            return reject("equivocation evidence is retired for private-finality epochs");
         const int64_t nBoundary = GetEpochBoundaryHeight64(nEpoch);
         if (nHeight < nBoundary ||
             nHeight >= nBoundary + GetFinalityVoteSetCloseOffset((int)nBoundary))
@@ -2010,6 +2062,8 @@ bool GatherFinalitySettlementVotes(const CBlockIndex* pindexPrev, int nEpoch,
     const int nWindowTop = nBoundary + GetFinalityVoteSetCloseOffset(nBoundary) - 1;
     if (pindexPrev->nHeight != nWindowTop)
         return reject("settlement parent is not the top of the epoch vote-inclusion window");
+    if (IsPrivateFinalityActiveForEpoch(nEpoch))
+        return true;
 
     // Walk the settlement block's selected-parent chain down to the epoch boundary. Transparent
     // votes connect only in the first GetFinalityVoteInclusionWindow blocks.
@@ -4924,6 +4978,8 @@ bool CFinalityTracker::CheckVote(const CFinalityVote& vote, CTxDB& txdb,
     if (pResult)
         *pResult = FINALITY_RESULT_INVALID;
 
+    if (IsPrivateFinalityActiveForEpoch(vote.nEpoch))
+        return reject("transparent finality votes are retired for this epoch");
     if (!vote.IsValid())
         return reject("invalid vote structure or signature");
     if (vote.nVoteWeight > MAX_MONEY)
@@ -5114,6 +5170,14 @@ bool CFinalityTracker::CheckTallyCertificate(
     if (GetEpochForHeight(cert.nHeight) != cert.nEpoch ||
         GetEpochBoundaryHeight(cert.nEpoch, cert.nHeight) != cert.nHeight)
         return reject("tally certificate height is not this epoch boundary");
+    const bool fPrivateEpoch = IsPrivateFinalityActiveForEpoch(cert.nEpoch);
+    if (fPrivateEpoch &&
+        (cert.nVersion < FINALITY_NOTE_CERT_VERSION || !cert.HasNoteWeight() ||
+         cert.HasPrivateWeight() || !cert.vVoteNullifiers.empty() ||
+         cert.nTransparentActiveWeight != 0 || cert.nTransparentWinningWeight != 0 ||
+         cert.nTransparentRewardBudget != 0 || cert.hashCurveRoot != 0 ||
+         cert.hashNullifierRoot != 0 || cert.nConsecutiveHardCount != 0))
+        return reject("private-epoch tally certificate must be note-only");
 
     // From the governance fork, a private tally certificate must carry the committee's
     // M-of-N signatures, gated on the cert's epoch-boundary height; inert while no
@@ -5154,6 +5218,8 @@ bool CFinalityTracker::CheckTallyCertificate(
         // the prune horizon (current-10), so R3's mapEpochVotes is still present.
         if (cert.nEpoch + FINALITY_CONFIRMATION_EPOCHS < nContextEpoch)
             return reject("tally certificate finalizes a stale epoch");
+        if (fPrivateEpoch && cert.nEpoch != nContextEpoch)
+            return reject("private-epoch certificate carried outside its epoch");
     }
 
     std::map<uint256, CBlockIndex*>::iterator miEpoch = mapBlockIndex.find(cert.hashBlock);
@@ -5488,8 +5554,11 @@ bool CFinalityTracker::CheckTallyCertificate(
         // The COUNTED view, not the raw carried votes. An equivocated tag appears twice
         // among the carried votes and counts for neither instance, so the committed set
         // has to be the one the chain actually counted.
+        bool fMissingBody = false;
         const std::vector<CNoteFinalityVote> vCounted =
-            GetCountedEpochNoteVotes(cert.nEpoch);
+            GetCountedEpochNoteVotes(cert.nEpoch, &fMissingBody);
+        if (fMissingBody)
+            return localState("counted note-vote body is missing from local state");
 
         // Coverage equality by commitment, against this node's connected counted view.
         switch (CheckNoteVoteSetCommitment(vCounted, cert.hashNoteVoteRoot,
@@ -6414,6 +6483,17 @@ std::vector<CFinalityVote> CFinalityTracker::GetPendingVotes(int nEpoch) const
     return vOut;
 }
 
+void CFinalityTracker::GetConnectedVoteKeyIDs(std::set<CKeyID>& setOut) const
+{
+    LOCK(cs_finality);
+    for (const auto& pair : mapConnectedVotes)
+    {
+        if (pair.second.IsPrivate() || pair.second.vchPubKey.empty())
+            continue;
+        setOut.insert(CPubKey(pair.second.vchPubKey).GetID());
+    }
+}
+
 std::vector<CFinalityVote> CFinalityTracker::GetEpochVotes(int nEpoch) const
 {
     LOCK(cs_finality);
@@ -6674,6 +6754,8 @@ static bool TallyCertificateOfferableAt(const CFinalityTallyCertificate& cert, i
     // Staleness bound aligned with the connect-time R2 rule (and the HARD
     // streak depth) so the miner offers exactly the certs a block can embed.
     if (cert.nEpoch + FINALITY_CONFIRMATION_EPOCHS < nBlockEpoch)
+        return false;
+    if (IsPrivateFinalityActiveForEpoch(cert.nEpoch) && cert.nEpoch != nBlockEpoch)
         return false;
     // R2: only offer a cert at/after its vote-inclusion window close, matching
     // connect-time CheckTallyCertificate so the produced block validates
@@ -7199,37 +7281,93 @@ bool CFinalityTracker::CheckNoteVoteForContext(const CNoteFinalityVote& vote, CT
     return ReturnFinalityResult(pResult, FINALITY_RESULT_OK, true);
 }
 
-void CFinalityTracker::RecomputeNoteVoteCounting()
+void CFinalityTracker::IndexNoteVoteCompact(const uint256& hashVote, const CNoteFinalityVote& vote)
 {
+    CNoteVoteCompact rec;
+    rec.nEpoch = vote.nEpoch;
+    rec.tag = vote.GetVoteTag();
+    rec.identity = GetNoteVoteSemanticIdentity(vote);
+    rec.hashBoundary = vote.hashBlock;
+    mapNoteVoteCompact[hashVote] = rec;
+}
+
+// Same resolution as ResolveNoteVoteCounting, over compact records in carrier-hash order.
+void CFinalityTracker::RecomputeNoteVoteCountingForEpoch(int nEpoch)
+{
+    mapEpochCountedNoteVotes.erase(nEpoch);
+    mapEpochEquivocatedNoteVotes.erase(nEpoch);
+
+    std::map<uint256, uint256> mapCounted;      // tag -> vote hash
+    std::map<uint256, uint256> mapIdentityByTag;
+    std::set<uint256> setEquivocated;
+    std::map<int, std::set<uint256> >::const_iterator itCarriers = mapEpochNoteCarriers.find(nEpoch);
+    if (itCarriers != mapEpochNoteCarriers.end())
+    {
+        for (const uint256& hashCarrier : itCarriers->second)
+        {
+            std::map<uint256, std::vector<uint256> >::const_iterator itBlock =
+                mapBlockConnectedNoteVotes.find(hashCarrier);
+            if (itBlock == mapBlockConnectedNoteVotes.end())
+                continue;
+            for (const uint256& hashVote : itBlock->second)
+            {
+                std::map<uint256, CNoteVoteCompact>::const_iterator it =
+                    mapNoteVoteCompact.find(hashVote);
+                if (it == mapNoteVoteCompact.end() || it->second.nEpoch != nEpoch)
+                    continue;
+                const uint256& tag = it->second.tag;
+                if (tag == 0)
+                    continue;
+                std::map<uint256, uint256>::iterator itSeen = mapIdentityByTag.find(tag);
+                if (itSeen == mapIdentityByTag.end())
+                {
+                    mapIdentityByTag.insert(std::make_pair(tag, it->second.identity));
+                    mapCounted[tag] = hashVote;
+                    continue;
+                }
+                if (itSeen->second == it->second.identity)
+                    continue;
+                setEquivocated.insert(tag);
+                mapCounted.erase(tag);
+            }
+        }
+    }
+
+    if (!mapCounted.empty())
+        mapEpochCountedNoteVotes[nEpoch] = mapCounted;
+    if (!setEquivocated.empty())
+        mapEpochEquivocatedNoteVotes[nEpoch] = setEquivocated;
+    if (nEpoch >= nNoteVotePruneFloor)
+    {
+        if (mapCounted.empty())
+            mapEpochNoteVoteCounts.erase(nEpoch);
+        else
+            mapEpochNoteVoteCounts[nEpoch] = (int)mapCounted.size();
+    }
+}
+
+void CFinalityTracker::RecomputeNoteVoteCountingAll()
+{
+    mapNoteVoteCompact.clear();
+    mapEpochNoteCarriers.clear();
     mapEpochCountedNoteVotes.clear();
     mapEpochEquivocatedNoteVotes.clear();
-
-    std::map<int, std::vector<const CNoteFinalityVote*> > mapEpochCarried;
+    for (const auto& pair : mapNoteVotesByHash)
+        IndexNoteVoteCompact(pair.first, pair.second);
+    std::set<int> setEpochs;
     for (const auto& pair : mapBlockConnectedNoteVotes)
     {
         for (const uint256& hashVote : pair.second)
         {
-            std::map<uint256, CNoteFinalityVote>::const_iterator it =
-                mapNoteVotesByHash.find(hashVote);
-            if (it == mapNoteVotesByHash.end())
+            std::map<uint256, CNoteVoteCompact>::const_iterator it = mapNoteVoteCompact.find(hashVote);
+            if (it == mapNoteVoteCompact.end())
                 continue;
-            mapEpochCarried[it->second.nEpoch].push_back(&it->second);
+            mapEpochNoteCarriers[it->second.nEpoch].insert(pair.first);
+            setEpochs.insert(it->second.nEpoch);
         }
     }
-
-    for (const auto& pair : mapEpochCarried)
-    {
-        std::map<uint256, const CNoteFinalityVote*> mapCounted;
-        std::set<uint256> setEquivocated;
-        ResolveNoteVoteCounting(pair.second, mapCounted, setEquivocated);
-        std::map<uint256, uint256>& mapEpoch = mapEpochCountedNoteVotes[pair.first];
-        for (const auto& counted : mapCounted)
-            mapEpoch[counted.first] = counted.second->GetHash();
-        if (!setEquivocated.empty())
-            mapEpochEquivocatedNoteVotes[pair.first] = setEquivocated;
-        if (mapEpoch.empty())
-            mapEpochCountedNoteVotes.erase(pair.first);
-    }
+    for (int nEpoch : setEpochs)
+        RecomputeNoteVoteCountingForEpoch(nEpoch);
 }
 
 bool CFinalityTracker::ConnectBlockNoteVotes(CTxDB& txdb, const uint256& hashBlock,
@@ -7245,6 +7383,9 @@ bool CFinalityTracker::ConnectBlockNoteVotes(CTxDB& txdb, const uint256& hashBlo
 
     if (vVotes.size() > (size_t)FINALITY_MAX_BLOCK_NOTE_VOTES)
         return ReturnFinalityResult(pResult, FINALITY_RESULT_INVALID, false);
+    for (const CNoteFinalityVote& vote : vVotes)
+        if (vVotes.size() > (size_t)GetFinalityMaxBlockNoteVotes(vote.nEpoch))
+            return ReturnFinalityResult(pResult, FINALITY_RESULT_INVALID, false);
 
     // In-block tag uniqueness. Unlike a cross-block conflict this is entirely the
     // producer's doing, so it stays block-invalidating.
@@ -7276,19 +7417,33 @@ bool CFinalityTracker::ConnectBlockNoteVotes(CTxDB& txdb, const uint256& hashBlo
 
     // Epoch capacity is measured over distinct tags the epoch has seen at all, counted or
     // dropped: an equivocator must not be able to buy extra slots by conflicting itself.
+    std::set<int> setTouched;
+    for (const CNoteFinalityVote& vote : vVotes)
+        setTouched.insert(vote.nEpoch);
     {
         std::map<int, std::set<uint256> > mapEpochTags;
-        for (const auto& pair : mapBlockConnectedNoteVotes)
+        for (int nEpoch : setTouched)
         {
-            if (pair.first == hashBlock)
+            std::map<int, std::set<uint256> >::const_iterator itCarriers =
+                mapEpochNoteCarriers.find(nEpoch);
+            if (itCarriers == mapEpochNoteCarriers.end())
                 continue;
-            for (const uint256& hashVote : pair.second)
+            std::set<uint256>& setEpoch = mapEpochTags[nEpoch];
+            for (const uint256& hashCarrier : itCarriers->second)
             {
-                std::map<uint256, CNoteFinalityVote>::const_iterator it =
-                    mapNoteVotesByHash.find(hashVote);
-                if (it == mapNoteVotesByHash.end())
+                if (hashCarrier == hashBlock)
                     continue;
-                mapEpochTags[it->second.nEpoch].insert(it->second.GetVoteTag());
+                std::map<uint256, std::vector<uint256> >::const_iterator itBlock =
+                    mapBlockConnectedNoteVotes.find(hashCarrier);
+                if (itBlock == mapBlockConnectedNoteVotes.end())
+                    continue;
+                for (const uint256& hashVote : itBlock->second)
+                {
+                    std::map<uint256, CNoteVoteCompact>::const_iterator it =
+                        mapNoteVoteCompact.find(hashVote);
+                    if (it != mapNoteVoteCompact.end() && it->second.nEpoch == nEpoch)
+                        setEpoch.insert(it->second.tag);
+                }
             }
         }
         for (const CNoteFinalityVote& vote : vVotes)
@@ -7308,18 +7463,40 @@ bool CFinalityTracker::ConnectBlockNoteVotes(CTxDB& txdb, const uint256& hashBlo
         if (!txdb.WriteNoteFinalityVote(hashVote, vote))
             return ReturnFinalityResult(pResult, FINALITY_RESULT_LOCAL_STATE, false);
         mapNoteVotesByHash[hashVote] = vote;
+        IndexNoteVoteCompact(hashVote, vote);
         vHashes.push_back(hashVote);
     }
+
+    // A stale entry for this carrier (reconnect) leaves its epochs too.
+    std::map<uint256, std::vector<uint256> >::const_iterator itOld =
+        mapBlockConnectedNoteVotes.find(hashBlock);
+    if (itOld != mapBlockConnectedNoteVotes.end())
+        for (const uint256& hashVote : itOld->second)
+        {
+            std::map<uint256, CNoteVoteCompact>::const_iterator it = mapNoteVoteCompact.find(hashVote);
+            if (it != mapNoteVoteCompact.end())
+                setTouched.insert(it->second.nEpoch);
+        }
 
     std::vector<uint256>& vCarried = mapBlockConnectedNoteVotes[hashBlock];
     vCarried = vHashes;   // idempotent: never append to a stale/reloaded entry
     if (!txdb.WriteFinalityConnectedNoteVoteBlock(hashBlock, vCarried))
     {
         mapBlockConnectedNoteVotes.erase(hashBlock);
+        for (int nEpoch : setTouched)
+        {
+            mapEpochNoteCarriers[nEpoch].erase(hashBlock);
+            RecomputeNoteVoteCountingForEpoch(nEpoch);
+        }
         return ReturnFinalityResult(pResult, FINALITY_RESULT_LOCAL_STATE, false);
     }
 
-    RecomputeNoteVoteCounting();
+    for (int nEpoch : setTouched)
+        mapEpochNoteCarriers[nEpoch].erase(hashBlock);
+    for (const CNoteFinalityVote& vote : vVotes)
+        mapEpochNoteCarriers[vote.nEpoch].insert(hashBlock);
+    for (int nEpoch : setTouched)
+        RecomputeNoteVoteCountingForEpoch(nEpoch);
     return ReturnFinalityResult(pResult, FINALITY_RESULT_OK, true);
 }
 
@@ -7328,20 +7505,43 @@ bool CFinalityTracker::DisconnectBlockNoteVotes(CTxDB& txdb, const uint256& hash
 {
     LOCK(cs_finality);
     // Remove the carrier index entry the block recorded, even when re-derivation yields
-    // an empty list, so RecomputeNoteVoteCounting never counts a disconnected block.
-    const bool fHadEntry = mapBlockConnectedNoteVotes.count(hashBlock) != 0;
+    // an empty list, so a disconnected block is never counted.
+    std::set<int> setTouched;
+    std::vector<uint256> vRecorded;
+    std::map<uint256, std::vector<uint256> >::const_iterator itEntry =
+        mapBlockConnectedNoteVotes.find(hashBlock);
+    const bool fHadEntry = itEntry != mapBlockConnectedNoteVotes.end();
     if (fHadEntry)
     {
         fPendingCertsNeedRecheck = true;
         nPendingCertsDisconnects++;
+        vRecorded = itEntry->second;
+        for (const uint256& hashVote : vRecorded)
+        {
+            std::map<uint256, CNoteVoteCompact>::const_iterator it = mapNoteVoteCompact.find(hashVote);
+            if (it != mapNoteVoteCompact.end())
+                setTouched.insert(it->second.nEpoch);
+        }
     }
+    for (const CNoteFinalityVote& vote : vVotes)
+        setTouched.insert(vote.nEpoch);
     mapBlockConnectedNoteVotes.erase(hashBlock);
+    for (int nEpoch : setTouched)
+    {
+        std::map<int, std::set<uint256> >::iterator itCarriers = mapEpochNoteCarriers.find(nEpoch);
+        if (itCarriers == mapEpochNoteCarriers.end())
+            continue;
+        itCarriers->second.erase(hashBlock);
+        if (itCarriers->second.empty())
+            mapEpochNoteCarriers.erase(itCarriers);
+    }
     if (fHadEntry && !txdb.EraseFinalityConnectedNoteVoteBlock(hashBlock))
         return false;
     if (vVotes.empty())
     {
         if (fHadEntry)
-            RecomputeNoteVoteCounting();
+            for (int nEpoch : setTouched)
+                RecomputeNoteVoteCountingForEpoch(nEpoch);
         return true;
     }
 
@@ -7352,13 +7552,21 @@ bool CFinalityTracker::DisconnectBlockNoteVotes(CTxDB& txdb, const uint256& hash
         // only when the last of them is gone, or a partial reorg would lose a vote a
         // surviving block still legitimately carries.
         bool fStillConnected = false;
-        for (const auto& pair : mapBlockConnectedNoteVotes)
+        std::map<int, std::set<uint256> >::const_iterator itCarriers =
+            mapEpochNoteCarriers.find(vote.nEpoch);
+        if (itCarriers != mapEpochNoteCarriers.end())
         {
-            if (std::find(pair.second.begin(), pair.second.end(), hashVote) !=
-                pair.second.end())
+            for (const uint256& hashCarrier : itCarriers->second)
             {
-                fStillConnected = true;
-                break;
+                std::map<uint256, std::vector<uint256> >::const_iterator itBlock =
+                    mapBlockConnectedNoteVotes.find(hashCarrier);
+                if (itBlock != mapBlockConnectedNoteVotes.end() &&
+                    std::find(itBlock->second.begin(), itBlock->second.end(), hashVote) !=
+                        itBlock->second.end())
+                {
+                    fStillConnected = true;
+                    break;
+                }
             }
         }
         if (fStillConnected)
@@ -7366,9 +7574,11 @@ bool CFinalityTracker::DisconnectBlockNoteVotes(CTxDB& txdb, const uint256& hash
         if (!txdb.EraseNoteFinalityVote(hashVote))
             return false;
         mapNoteVotesByHash.erase(hashVote);
+        mapNoteVoteCompact.erase(hashVote);
     }
 
-    RecomputeNoteVoteCounting();
+    for (int nEpoch : setTouched)
+        RecomputeNoteVoteCountingForEpoch(nEpoch);
     return true;
 }
 
@@ -7377,38 +7587,152 @@ bool CFinalityTracker::LoadNoteVotes(CTxDB& txdb)
     LOCK(cs_finality);
     mapNoteVotesByHash.clear();
     mapBlockConnectedNoteVotes.clear();
+    mapEpochNoteVoteCounts.clear();
+    nNoteVotePruneFloor = -1;
+    if (!txdb.IterateNoteVoteEpochCounts(mapEpochNoteVoteCounts))
+        return false;
+    if (!mapEpochNoteVoteCounts.empty())
+        nNoteVotePruneFloor = mapEpochNoteVoteCounts.rbegin()->first + 1;
     if (!txdb.IterateNoteFinalityVotes(mapNoteVotesByHash))
         return false;
     if (!txdb.IterateFinalityConnectedNoteVoteBlocks(mapBlockConnectedNoteVotes))
         return false;
-    RecomputeNoteVoteCounting();
+    // Below the floor the persisted count stands; leftovers of an interrupted prune go
+    // with the next one.
+    RecomputeNoteVoteCountingAll();
     return true;
 }
 
-std::vector<CNoteFinalityVote> CFinalityTracker::GetCountedEpochNoteVotes(int nEpoch) const
+std::vector<CNoteFinalityVote> CFinalityTracker::GetCountedEpochNoteVotes(int nEpoch,
+                                                                          bool* pfMissingBody) const
 {
     LOCK(cs_finality);
+    if (pfMissingBody)
+        *pfMissingBody = false;
     std::vector<CNoteFinalityVote> vVotes;
     std::map<int, std::map<uint256, uint256> >::const_iterator it =
         mapEpochCountedNoteVotes.find(nEpoch);
     if (it == mapEpochCountedNoteVotes.end())
+    {
+        // Pruned below the floor: the count survives, the bodies do not.
+        std::map<int, int>::const_iterator itCount = mapEpochNoteVoteCounts.find(nEpoch);
+        if (pfMissingBody && itCount != mapEpochNoteVoteCounts.end() && itCount->second > 0)
+            *pfMissingBody = true;
         return vVotes;
+    }
     for (const auto& pair : it->second)
     {
         std::map<uint256, CNoteFinalityVote>::const_iterator itVote =
             mapNoteVotesByHash.find(pair.second);
         if (itVote != mapNoteVotesByHash.end())
             vVotes.push_back(itVote->second);
+        else if (pfMissingBody)
+            *pfMissingBody = true;
     }
     return vVotes;
+}
+
+std::map<uint256, uint256> CFinalityTracker::GetCountedEpochNoteVoteView(int nEpoch) const
+{
+    LOCK(cs_finality);
+    std::map<int, std::map<uint256, uint256> >::const_iterator it =
+        mapEpochCountedNoteVotes.find(nEpoch);
+    return it == mapEpochCountedNoteVotes.end() ? std::map<uint256, uint256>() : it->second;
 }
 
 int CFinalityTracker::GetEpochNoteVoteCount(int nEpoch) const
 {
     LOCK(cs_finality);
-    std::map<int, std::map<uint256, uint256> >::const_iterator it =
-        mapEpochCountedNoteVotes.find(nEpoch);
-    return it == mapEpochCountedNoteVotes.end() ? 0 : (int)it->second.size();
+    std::map<int, int>::const_iterator it = mapEpochNoteVoteCounts.find(nEpoch);
+    return it == mapEpochNoteVoteCounts.end() ? 0 : it->second;
+}
+
+int CFinalityTracker::GetNoteVotePruneFloor(CTxDB& txdb, int nTipHeight)
+{
+    if (nTipHeight < 0)
+        return -1;
+    const int nTipEpoch = GetEpochForHeight(nTipHeight);
+    if (nTipEpoch <= 0)
+        return -1;
+    CEpochState state;
+    if (!txdb.ReadEpochState(nTipEpoch - 1, state) || state.nEpoch != nTipEpoch - 1 ||
+        state.nFinalizedHeightAsOf <= 0)
+        return -1;
+    const int nFinalizedEpoch = GetEpochForHeight(state.nFinalizedHeightAsOf);
+    return std::min(nFinalizedEpoch, nTipEpoch - FINALITY_PRIVATE_QUORUM_LOOKBACK_EPOCHS) - 1;
+}
+
+int CFinalityTracker::GetNoteVotePruneFloorApplied() const
+{
+    LOCK(cs_finality);
+    return nNoteVotePruneFloor;
+}
+
+int CFinalityTracker::PruneConnectedNoteVotes(CTxDB& txdb, int nFloorEpoch)
+{
+    LOCK(cs_finality);
+    if (nFloorEpoch <= 0 || nFloorEpoch <= nNoteVotePruneFloor)
+        return 0;
+    std::set<int> setEpochs;
+    for (const auto& pair : mapNoteVoteCompact)
+        if (pair.second.nEpoch < nFloorEpoch)
+            setEpochs.insert(pair.second.nEpoch);
+    for (const auto& pair : mapEpochNoteCarriers)
+        if (pair.first < nFloorEpoch)
+            setEpochs.insert(pair.first);
+
+    // Counts first, so a crash part-way leaves the record a reload keeps.
+    for (int nEpoch : setEpochs)
+    {
+        std::map<int, int>::const_iterator itCount = mapEpochNoteVoteCounts.find(nEpoch);
+        if (!txdb.WriteNoteVoteEpochCount(nEpoch,
+                                          itCount == mapEpochNoteVoteCounts.end() ? 0 : itCount->second))
+            return 0;
+    }
+
+    for (int nEpoch : setEpochs)
+    {
+        std::map<int, std::set<uint256> >::iterator itCarriers = mapEpochNoteCarriers.find(nEpoch);
+        if (itCarriers != mapEpochNoteCarriers.end())
+        {
+            for (const uint256& hashCarrier : itCarriers->second)
+            {
+                std::map<uint256, std::vector<uint256> >::iterator itBlock =
+                    mapBlockConnectedNoteVotes.find(hashCarrier);
+                if (itBlock == mapBlockConnectedNoteVotes.end())
+                    continue;
+                bool fAllBelow = true;
+                for (const uint256& hashVote : itBlock->second)
+                {
+                    std::map<uint256, CNoteVoteCompact>::const_iterator it =
+                        mapNoteVoteCompact.find(hashVote);
+                    if (it != mapNoteVoteCompact.end() && it->second.nEpoch >= nFloorEpoch)
+                        fAllBelow = false;
+                }
+                if (!fAllBelow)
+                    continue;
+                txdb.EraseFinalityConnectedNoteVoteBlock(hashCarrier);
+                mapBlockConnectedNoteVotes.erase(itBlock);
+            }
+            mapEpochNoteCarriers.erase(itCarriers);
+        }
+        mapEpochCountedNoteVotes.erase(nEpoch);
+        mapEpochEquivocatedNoteVotes.erase(nEpoch);
+    }
+    for (std::map<uint256, CNoteVoteCompact>::iterator it = mapNoteVoteCompact.begin();
+         it != mapNoteVoteCompact.end(); )
+    {
+        if (it->second.nEpoch < nFloorEpoch)
+        {
+            txdb.EraseNoteFinalityVote(it->first);
+            mapNoteVotesByHash.erase(it->first);
+            mapNoteVoteCompact.erase(it++);
+        }
+        else
+            ++it;
+    }
+    nNoteVotePruneFloor = nFloorEpoch;
+    return (int)setEpochs.size();
 }
 
 int CFinalityTracker::GetEpochEquivocatedNoteVoteCount(int nEpoch) const
@@ -7795,25 +8119,46 @@ int CFinalityTracker::GetTransparentVoterUnits(int nEpoch, const std::vector<CFi
     return CountFinalityVoterClusters(vEpoch, mapVoteControlKeys, pWinner, pnWinnersOut);
 }
 
+int64_t CFinalityTracker::GetFinalityCountQuorumValue(int nEpoch) const
+{
+    LOCK(cs_finality);
+    int64_t nValue = 0;
+    if (!IsPrivateFinalityActiveForEpoch(nEpoch))
+    {
+        std::map<int, std::vector<CFinalityVote> >::const_iterator it = mapEpochVotes.find(nEpoch);
+        if (it != mapEpochVotes.end())
+            nValue = GetTransparentVoterUnits(nEpoch, it->second);
+    }
+    std::map<int, int>::const_iterator itNote = mapEpochNoteVoteCounts.find(nEpoch);
+    if (itNote != mapEpochNoteVoteCounts.end())
+        nValue += (int64_t)itNote->second;
+    return nValue;
+}
+
 int64_t CFinalityTracker::GetFinalityQuorumReference(int nEpoch, bool fCount) const
 {
     LOCK(cs_finality);
     if (!IsFinalityHardeningActiveForEpoch(nEpoch))
         return 0;
+    if (fCount && IsPrivateFinalityActiveForEpoch(nEpoch))
+    {
+        std::vector<int64_t> vValues;
+        vValues.reserve(FINALITY_PRIVATE_QUORUM_LOOKBACK_EPOCHS);
+        for (int i = FINALITY_PRIVATE_QUORUM_LOOKBACK_EPOCHS; i >= 1; i--)
+        {
+            const int64_t e64 = (int64_t)nEpoch - i;
+            vValues.push_back(e64 < 0 ? 0 : GetFinalityCountQuorumValue((int)e64));
+        }
+        std::sort(vValues.begin(), vValues.end());
+        return std::min<int64_t>(vValues[FINALITY_PRIVATE_QUORUM_RANK - 1],
+                                 (int64_t)FINALITY_MAX_EPOCH_NOTE_VOTES);
+    }
     int64_t nReference = 0;
     for (int e = std::max(0, nEpoch - FINALITY_QUORUM_LOOKBACK_EPOCHS); e < nEpoch; e++)
     {
         int64_t nValue = 0;
         if (fCount)
-        {
-            std::map<int, std::vector<CFinalityVote> >::const_iterator it = mapEpochVotes.find(e);
-            if (it != mapEpochVotes.end())
-                nValue = GetTransparentVoterUnits(e, it->second);
-            std::map<int, std::map<uint256, uint256> >::const_iterator itNote =
-                mapEpochCountedNoteVotes.find(e);
-            if (itNote != mapEpochCountedNoteVotes.end())
-                nValue += (int64_t)itNote->second.size();
-        }
+            nValue = GetFinalityCountQuorumValue(e);
         else
         {
             std::map<int, int64_t>::const_iterator it = mapEpochVoteWeight.find(e);
@@ -7829,6 +8174,8 @@ void CFinalityTracker::AddPendingEquivocationEvidence(const CFinalityEquivocatio
 {
     LOCK(cs_finality);
     CKeyID keyID;
+    if (IsPrivateFinalityActiveForEpoch(ev.GetEpoch()))
+        return;
     if (!ev.GetKeyID(keyID) || !IsFinalityHardeningActiveForEpoch(ev.GetEpoch()) || !ev.IsValid())
         return;
     const std::pair<int, CKeyID> key(ev.GetEpoch(), keyID);
@@ -8403,6 +8750,10 @@ bool CFinalityTracker::RestoreCommittedStateAfterAbort()
         mapBlockConnectedNoteVotes.clear();
         mapEpochCountedNoteVotes.clear();
         mapEpochEquivocatedNoteVotes.clear();
+        mapNoteVoteCompact.clear();
+        mapEpochNoteCarriers.clear();
+        mapEpochNoteVoteCounts.clear();
+        nNoteVotePruneFloor = -1;
         mapEpochEquivocatedVoteNullifiers.clear();
         mapEpochVoters.clear();
         mapEpochTransparentVoteCount.clear();
@@ -8504,6 +8855,39 @@ void CFinalityTracker::PruneOldEpochs(int nCurrentEpoch)
 // P2P Message Processing
 // ---------------------------------------------------------------------------
 
+// Retired-vote drops per peer for the tip's epoch. No misbehaviour score: a 5.2.0.4 peer
+// still follows the same chain.
+static CCriticalSection cs_retiredVoteDrops;
+static int g_nRetiredVoteDropEpoch = -1;
+static std::map<CAddress, int> g_mapRetiredVoteDrops;
+
+static int CurrentTipEpochForRelay()
+{
+    CBlockIndex* pBest = pindexBest;
+    return pBest ? GetEpochForHeight(pBest->nHeight) : 0;
+}
+
+static bool PeerRetiredVoteDropsExhausted(const CNode* pfrom)
+{
+    LOCK(cs_retiredVoteDrops);
+    const int nEpoch = CurrentTipEpochForRelay();
+    if (nEpoch != g_nRetiredVoteDropEpoch)
+    {
+        g_nRetiredVoteDropEpoch = nEpoch;
+        g_mapRetiredVoteDrops.clear();
+    }
+    std::map<CAddress, int>::const_iterator it = g_mapRetiredVoteDrops.find(pfrom->addr);
+    return it != g_mapRetiredVoteDrops.end() && it->second >= FINALITY_PRIVATE_FVOTE_DROP_LIMIT;
+}
+
+static void RecordPeerRetiredVoteDrop(const CNode* pfrom)
+{
+    LOCK(cs_retiredVoteDrops);
+    if (g_mapRetiredVoteDrops.size() > 4096)
+        g_mapRetiredVoteDrops.clear();
+    g_mapRetiredVoteDrops[pfrom->addr]++;
+}
+
 bool ProcessMessageFinality(CNode* pfrom, const std::string& strCommand, CDataStream& vRecv)
 {
     if (strCommand == "fvote" || strCommand == FINALITY_CANONICAL_VOTE_COMMAND)
@@ -8511,6 +8895,8 @@ bool ProcessMessageFinality(CNode* pfrom, const std::string& strCommand, CDataSt
         const bool fCanonicalCommand =
             strCommand == FINALITY_CANONICAL_VOTE_COMMAND;
         if (fCanonicalCommand != CanonicalFinalityTrafficAtTip())
+            return false;
+        if (PeerRetiredVoteDropsExhausted(pfrom))
             return false;
 
         CFinalityVote vote;
@@ -8529,6 +8915,12 @@ bool ProcessMessageFinality(CNode* pfrom, const std::string& strCommand, CDataSt
         {
             vRecv >> vote;
             vote.fCanonicalEnvelope = false;
+        }
+
+        if (IsPrivateFinalityActiveForEpoch(vote.nEpoch))
+        {
+            RecordPeerRetiredVoteDrop(pfrom);
+            return false;
         }
 
         if (vote.IsPrivate() &&
@@ -8719,6 +9111,8 @@ bool ProcessMessageFinality(CNode* pfrom, const std::string& strCommand, CDataSt
         }
         if (nEpoch < 0 || nEpoch > nCurrentEpoch + 1)
             return false;
+        if (IsPrivateFinalityActiveForEpoch(nEpoch))
+            return true;
 
         // Rate limit: max 1 fvreq per 5 seconds per peer
         static std::map<CAddress, int64_t> mapLastFvreq;
@@ -9258,6 +9652,8 @@ static void RebroadcastOwnVoteIfUncarried(int nCurrentHeight)
         vote = voteOwnLast;
         nLastRelayMs = nOwnVoteLastRelayMs;
     }
+    if (IsPrivateFinalityActiveForEpoch(vote.nEpoch))
+        return;
     bool fConnected = false;
     const std::vector<CFinalityVote> vConnected = g_finalityTracker.GetEpochVotes(vote.nEpoch);
     for (size_t i = 0; i < vConnected.size() && !fConnected; i++)
@@ -9277,16 +9673,91 @@ static void RebroadcastOwnVoteIfUncarried(int nCurrentHeight)
            vote.nEpoch, nCurrentHeight);
 }
 
+// This node's latest note vote, for one re-prove when its boundary leaves the active
+// chain or the vote is evicted while the window is still open.
+static CCriticalSection cs_ownNoteVote;
+static int g_nOwnNoteVoteEpoch = -1;
+static uint256 g_hashOwnNoteVoteBoundary = 0;
+static uint256 g_ownNoteVoteKeyImage = 0;
+static bool g_fOwnNoteVoteReproved = false;
+
+void RecordOwnNoteVote(int nEpoch, const uint256& hashBoundary, const uint256& keyImage)
+{
+    LOCK(cs_ownNoteVote);
+    if (g_nOwnNoteVoteEpoch != nEpoch)
+        g_fOwnNoteVoteReproved = false;
+    g_nOwnNoteVoteEpoch = nEpoch;
+    g_hashOwnNoteVoteBoundary = hashBoundary;
+    g_ownNoteVoteKeyImage = keyImage;
+}
+
+int GetOwnNoteVoteEpoch()
+{
+    LOCK(cs_ownNoteVote);
+    return g_nOwnNoteVoteEpoch;
+}
+
+uint256 GetOwnNoteVoteKeyImage()
+{
+    LOCK(cs_ownNoteVote);
+    return g_ownNoteVoteKeyImage;
+}
+
+static bool OwnNoteVoteNeedsReprove(int nTipHeight)
+{
+    int nEpoch;
+    uint256 hashBoundary, keyImage;
+    {
+        LOCK(cs_ownNoteVote);
+        if (g_nOwnNoteVoteEpoch < 0 || g_fOwnNoteVoteReproved)
+            return false;
+        nEpoch = g_nOwnNoteVoteEpoch;
+        hashBoundary = g_hashOwnNoteVoteBoundary;
+        keyImage = g_ownNoteVoteKeyImage;
+    }
+    if (!IsPrivateFinalityActiveForEpoch(nEpoch) || GetEpochForHeight(nTipHeight) != nEpoch)
+        return false;
+    const int nBoundary = GetEpochBoundaryHeight(nEpoch, nTipHeight);
+    if (nTipHeight + 1 >= nBoundary + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
+        return false;
+    bool fNeeds = false;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pBoundary = FindBlockByHeight(nBoundary);
+        if (!pBoundary || pBoundary->GetBlockHash() != hashBoundary)
+            fNeeds = true;
+    }
+    if (!fNeeds)
+    {
+        bool fInPool = false;
+        {
+            LOCK(mempool.cs);
+            fInPool = mempool.mapPrivacyVNextNullifier.count(keyImage) != 0;
+        }
+        if (!fInPool)
+        {
+            CTxDB txdb("r");
+            CPrivacyVNextNullifierSpent spent;
+            fNeeds = txdb.ReadPrivacyVNextNullifierStatus(keyImage, spent) == TXDB_READ_NOT_FOUND;
+        }
+    }
+    if (fNeeds)
+    {
+        LOCK(cs_ownNoteVote);
+        g_fOwnNoteVoteReproved = true;
+    }
+    return fNeeds;
+}
+
 static void FinalityVoterLoop()
 {
-    if (GetBoolArg("-nofinalityvoting", false))
-    {
+    const bool fVotingDisabled = GetBoolArg("-nofinalityvoting", false);
+    if (fVotingDisabled)
         printf("ThreadFinalityVoter: voting disabled\n");
-        return;
-    }
 
     int64_t nPollMs = FINALITY_VOTER_POLL_MS_PRE_DAG;
     int64_t nLastTallyPassMs = 0;
+    int nLastPruneEpoch = -1;
 
     while (!fShutdown && !FinalityVoterShouldStop())
     {
@@ -9296,6 +9767,34 @@ static void FinalityVoterLoop()
 
         if (fShutdown || FinalityVoterShouldStop())
             break;
+
+        // Once per epoch, whatever the vote outcome; under cs_main so it never interleaves
+        // with a block connect.
+        {
+            LOCK(cs_main);
+            if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
+            {
+                const int nTipEpoch = GetEpochForHeight(pindexBest->nHeight);
+                if (nTipEpoch != nLastPruneEpoch)
+                {
+                    nLastPruneEpoch = nTipEpoch;
+                    g_finalityTracker.PruneOldEpochs(nTipEpoch);
+                    CTxDB txdbPrune;
+                    const int nFloor = CFinalityTracker::GetNoteVotePruneFloor(
+                        txdbPrune, pindexBest->nHeight);
+                    const int nPruned = g_finalityTracker.PruneConnectedNoteVotes(txdbPrune, nFloor);
+                    if (nPruned > 0 && fDebug)
+                        printf("FinalityVoter: pruned note-vote bodies of %d epochs below %d\n",
+                               nPruned, nFloor);
+                }
+            }
+        }
+
+        if (fVotingDisabled)
+        {
+            nPollMs = FINALITY_VOTER_POLL_MS_PRE_DAG;
+            continue;
+        }
 
         if (IsInitialBlockDownload())
             continue;
@@ -9328,6 +9827,13 @@ static void FinalityVoterLoop()
         NotifyFinalityTipChanged(nCurrentHeight);
 
         RebroadcastOwnVoteIfUncarried(nCurrentHeight);
+
+        if (OwnNoteVoteNeedsReprove(nCurrentHeight))
+        {
+            printf("FinalityVoter: own note vote for epoch %d left the chain or the pool; "
+                   "proving once more\n", GetOwnNoteVoteEpoch());
+            ProduceFinalityVote();
+        }
 
         int nClaimedEpoch = -1;
         if (ClaimFinalityVote(nCurrentHeight, nClaimedEpoch) != FINALITY_VOTE_CLAIM_OK)
@@ -9377,60 +9883,164 @@ static std::string GetFinalityVoteModeArg()
 
 FinalityVoteLane GetFinalityVoteLaneForMode(const std::string& strVoteMode)
 {
+    return GetFinalityVoteLaneForEpoch(strVoteMode, -1);
+}
+
+FinalityVoteLane GetFinalityVoteLaneForEpoch(const std::string& strVoteMode, int nEpoch)
+{
     if (strVoteMode == "note" || strVoteMode == "nullstake" ||
         strVoteMode == "nullstakecold")
         return FINALITY_VOTE_LANE_ANONYMOUS;
-    // auto takes the identity lane: the tally counts only transparent voters, so an anonymous
-    // default would stop HARD finality. The anonymous lane is opt-in.
-    return FINALITY_VOTE_LANE_IDENTITY;
+    const bool fPrivate = IsPrivateFinalityActiveForEpoch(nEpoch);
+    if (strVoteMode == "transparent")
+        return fPrivate ? FINALITY_VOTE_LANE_NONE : FINALITY_VOTE_LANE_IDENTITY;
+    // auto (and anything normalised to it).
+    return fPrivate ? FINALITY_VOTE_LANE_ANONYMOUS : FINALITY_VOTE_LANE_IDENTITY;
+}
+
+std::string GetConfiguredFinalityVoteMode()
+{
+    return GetFinalityVoteModeArg();
+}
+
+int GetFinalityNextVoteEpoch()
+{
+    const CBlockIndex* pTip = pindexBest;
+    if (!pTip)
+        return -1;
+    return GetEpochForHeight(pTip->nHeight + 1);
 }
 
 FinalityVoteLane GetConfiguredFinalityVoteLane()
 {
-    return GetFinalityVoteLaneForMode(GetFinalityVoteModeArg());
+    return GetFinalityVoteLaneForEpoch(GetFinalityVoteModeArg(), GetFinalityNextVoteEpoch());
 }
 
-// The lane latch.  Configuration already pins one lane, so this only ever catches
-// a caller that reached an emission site it had no business reaching; it is here
-// because the cost of the leak is the whole anonymity of the note tier.
+// The lane latch. A node emits in one lane per epoch and never returns to the identity
+// lane once it has emitted anonymously; the one permitted move is identity to anonymous
+// at the private-finality fork.
 static CCriticalSection cs_voteEmissionLane;
 static FinalityVoteLane g_emittedVoteLane = FINALITY_VOTE_LANE_NONE;
 static int g_nEmittedVoteLaneEpoch = -1;
+// Persisted across restarts: the last pre-fork identity-lane epoch and the drawn first
+// note-vote epoch.
+static int g_nIdentityHistoryEpoch = -1;
+static int g_nForkSkipUntilEpoch = -1;
 
-static bool VoteLaneAllowsLocked(FinalityVoteLane lane)
+static void PersistVoteLaneHistory(int nIdentityEpoch, int nSkipUntilEpoch)
+{
+    CTxDB txdb("r+");
+    if (!txdb.WriteFinalityLaneHistory(nIdentityEpoch, nSkipUntilEpoch))
+        printf("FINALITY vote lane history write failed\n");
+}
+
+static bool IsLaneForkTransitionLocked(FinalityVoteLane lane, int nEpoch)
+{
+    return g_emittedVoteLane == FINALITY_VOTE_LANE_IDENTITY &&
+           !IsPrivateFinalityActiveForEpoch(g_nEmittedVoteLaneEpoch) &&
+           lane == FINALITY_VOTE_LANE_ANONYMOUS &&
+           IsPrivateFinalityActiveForEpoch(nEpoch);
+}
+
+static bool VoteLaneAllowsLocked(FinalityVoteLane lane, int nEpoch)
 {
     if (lane == FINALITY_VOTE_LANE_NONE)
         return false;
-    if (lane != GetConfiguredFinalityVoteLane())
+    if (lane != GetFinalityVoteLaneForEpoch(GetFinalityVoteModeArg(), nEpoch))
         return false;
-    return g_emittedVoteLane == FINALITY_VOTE_LANE_NONE || g_emittedVoteLane == lane;
+    if (lane == FINALITY_VOTE_LANE_IDENTITY && IsPrivateFinalityActiveForEpoch(nEpoch))
+        return false;
+    if (g_emittedVoteLane == FINALITY_VOTE_LANE_NONE || g_emittedVoteLane == lane)
+        return true;
+    return IsLaneForkTransitionLocked(lane, nEpoch);
 }
 
-bool FinalityVoteEmissionLaneAllows(FinalityVoteLane lane)
+bool FinalityVoteEmissionLaneAllows(FinalityVoteLane lane, int nEpoch)
 {
     LOCK(cs_voteEmissionLane);
-    return VoteLaneAllowsLocked(lane);
+    return VoteLaneAllowsLocked(lane, nEpoch);
 }
 
 bool RecordFinalityVoteEmission(FinalityVoteLane lane, int nEpoch)
 {
-    LOCK(cs_voteEmissionLane);
-    if (!VoteLaneAllowsLocked(lane))
+    bool fPersist = false;
+    int nIdentityEpoch = -1, nSkipUntil = -1;
     {
-        printf("FINALITY vote emission refused: lane=%d epoch=%d configured=%d "
-               "already-emitted=%d\n", (int)lane, nEpoch,
-               (int)GetConfiguredFinalityVoteLane(), (int)g_emittedVoteLane);
-        return false;
+        LOCK(cs_voteEmissionLane);
+        if (!VoteLaneAllowsLocked(lane, nEpoch))
+        {
+            printf("FINALITY vote emission refused: lane=%d epoch=%d configured=%d "
+                   "already-emitted=%d\n", (int)lane, nEpoch,
+                   (int)GetFinalityVoteLaneForEpoch(GetFinalityVoteModeArg(), nEpoch),
+                   (int)g_emittedVoteLane);
+            return false;
+        }
+        if (IsLaneForkTransitionLocked(lane, nEpoch))
+        {
+            g_emittedVoteLane = lane;
+            g_nEmittedVoteLaneEpoch = nEpoch;
+            printf("FINALITY lane transition at private-finality fork: epoch=%d\n", nEpoch);
+        }
+        else if (g_emittedVoteLane == FINALITY_VOTE_LANE_NONE)
+        {
+            g_emittedVoteLane = lane;
+            g_nEmittedVoteLaneEpoch = nEpoch;
+            printf("FINALITY vote lane latched: lane=%s epoch=%d\n",
+                   lane == FINALITY_VOTE_LANE_ANONYMOUS ? "anonymous" : "identity",
+                   nEpoch);
+        }
+        if (lane == FINALITY_VOTE_LANE_IDENTITY && IsPrivateFinalityConfigured() &&
+            !IsPrivateFinalityActiveForEpoch(nEpoch) && nEpoch > g_nIdentityHistoryEpoch)
+        {
+            g_nIdentityHistoryEpoch = nEpoch;
+            fPersist = true;
+            nIdentityEpoch = g_nIdentityHistoryEpoch;
+            nSkipUntil = g_nForkSkipUntilEpoch;
+        }
     }
-    if (g_emittedVoteLane == FINALITY_VOTE_LANE_NONE)
-    {
-        g_emittedVoteLane = lane;
-        g_nEmittedVoteLaneEpoch = nEpoch;
-        printf("FINALITY vote lane latched: lane=%s epoch=%d\n",
-               lane == FINALITY_VOTE_LANE_ANONYMOUS ? "anonymous" : "identity",
-               nEpoch);
-    }
+    if (fPersist)
+        PersistVoteLaneHistory(nIdentityEpoch, nSkipUntil);
     return true;
+}
+
+// A node that voted with its identity skips 0-6 private epochs before its first note vote,
+// so the switch at the fork does not time-link the two lanes. Survives a restart.
+bool FinalityForkTransitionSkipActive(int nEpoch)
+{
+    int nIdentityEpoch = -1, nSkipUntil = -1;
+    {
+        LOCK(cs_voteEmissionLane);
+        if (!IsPrivateFinalityActiveForEpoch(nEpoch))
+            return false;
+        if (g_nForkSkipUntilEpoch >= 0)
+            return nEpoch < g_nForkSkipUntilEpoch;
+        const bool fIdentityLatch = g_emittedVoteLane == FINALITY_VOTE_LANE_IDENTITY &&
+                                    !IsPrivateFinalityActiveForEpoch(g_nEmittedVoteLaneEpoch);
+        const bool fIdentityHistory = g_emittedVoteLane == FINALITY_VOTE_LANE_NONE &&
+                                      g_nIdentityHistoryEpoch >= 0 &&
+                                      !IsPrivateFinalityActiveForEpoch(g_nIdentityHistoryEpoch);
+        if (!fIdentityLatch && !fIdentityHistory)
+            return false;
+        g_nForkSkipUntilEpoch = nEpoch + GetRandInt(7);
+        printf("FINALITY first note vote deferred to epoch %d\n", g_nForkSkipUntilEpoch);
+        nIdentityEpoch = g_nIdentityHistoryEpoch;
+        nSkipUntil = g_nForkSkipUntilEpoch;
+    }
+    PersistVoteLaneHistory(nIdentityEpoch, nSkipUntil);
+    return nEpoch < nSkipUntil;
+}
+
+void LoadFinalityVoteLaneHistory()
+{
+    int nIdentityEpoch = -1, nSkipUntil = -1;
+    {
+        CTxDB txdb("r");
+        if (!txdb.ReadFinalityLaneHistory(nIdentityEpoch, nSkipUntil))
+            return;
+    }
+    LOCK(cs_voteEmissionLane);
+    g_nIdentityHistoryEpoch = nIdentityEpoch;
+    g_nForkSkipUntilEpoch = nSkipUntil;
 }
 
 FinalityVoteLane GetEmittedFinalityVoteLane()
@@ -9450,6 +10060,8 @@ void ResetFinalityVoteEmissionLane()
     LOCK(cs_voteEmissionLane);
     g_emittedVoteLane = FINALITY_VOTE_LANE_NONE;
     g_nEmittedVoteLaneEpoch = -1;
+    g_nForkSkipUntilEpoch = -1;
+    g_nIdentityHistoryEpoch = -1;
 }
 
 bool FinalityVoteModeAllowsPrivateNote(const std::string& strVoteMode)
@@ -9743,18 +10355,30 @@ bool ProduceFinalityVote()
 
     std::string strVoteMode = GetFinalityVoteModeArg();
     CFinalityTallyConfig tallyConfig = GetFinalityTallyConfig();
-    // One lane per node: an identity vote and a note vote from one node link the tag to the
-    // wallet. The tally counts identity votes only, so the anonymous lane relies on
-    // FINALITY_MIN_VOTERS identity voters elsewhere.
-    const FinalityVoteLane lane = GetFinalityVoteLaneForMode(strVoteMode);
-    bool fAllowPrivate = (lane == FINALITY_VOTE_LANE_ANONYMOUS) &&
-                           FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS) &&
+    // One lane per node per epoch: an identity vote and a note vote from one node link the
+    // tag to the wallet. A private epoch has no identity lane.
+    const bool fPrivateEpoch = IsPrivateFinalityActiveForEpoch(nCurrentEpoch);
+    const FinalityVoteLane lane = GetFinalityVoteLaneForEpoch(strVoteMode, nCurrentEpoch);
+    if (lane == FINALITY_VOTE_LANE_NONE)
+    {
+        static int nLastNoLaneEpoch = -1;
+        if (nLastNoLaneEpoch != nCurrentEpoch)
+        {
+            nLastNoLaneEpoch = nCurrentEpoch;
+            printf("ProduceFinalityVote: -finalityvotemode=%s casts no vote in private-finality "
+                   "epoch %d (transparent finality voting is retired)\n",
+                   strVoteMode.c_str(), nCurrentEpoch);
+        }
+        return false;
+    }
+    bool fAllowPrivate = (lane == FINALITY_VOTE_LANE_ANONYMOUS) && !fPrivateEpoch &&
+                           FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS, nCurrentEpoch) &&
                            !LegacyPrivateFinalityTrafficDisabledAtTip() &&
                            ((strVoteMode == "nullstake") ||
                             (strVoteMode == "nullstakecold")) &&
                            tallyConfig.CanRelayPrivateVotes();
-    bool fAllowTransparent = (lane == FINALITY_VOTE_LANE_IDENTITY) &&
-                             FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY);
+    bool fAllowTransparent = (lane == FINALITY_VOTE_LANE_IDENTITY) && !fPrivateEpoch &&
+                             FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_IDENTITY, nCurrentEpoch);
 
     struct CFinalityVoteCoinGroup
     {
@@ -9770,11 +10394,19 @@ bool ProduceFinalityVote()
 
     // Both anonymous tiers, each self-gated: the legacy nullstake vote where allowed and the
     // IV5 note vote. Reached only from the anonymous-lane exit below.
+    // Private epochs: every mode with an anonymous lane casts the note vote; auto votes
+    // only with notes designated for voting.
+    const bool fNoteMode = strVoteMode == "note" ||
+                           (fPrivateEpoch && (strVoteMode == "auto" ||
+                                              strVoteMode == "nullstake" ||
+                                              strVoteMode == "nullstakecold"));
+    const bool fDesignatedOnly = strVoteMode == "auto";
     const bool fAllowNoteVote = (lane == FINALITY_VOTE_LANE_ANONYMOUS) &&
-                                strVoteMode == "note" &&
+                                fNoteMode &&
                                 FinalityVoteEmissionLaneAllows(
-                                    FINALITY_VOTE_LANE_ANONYMOUS) &&
-                                IsIV5NoteVoteActiveAtHeight(nCurrentHeight + 1);
+                                    FINALITY_VOTE_LANE_ANONYMOUS, nCurrentEpoch) &&
+                                IsIV5NoteVoteActiveAtHeight(nCurrentHeight + 1) &&
+                                !FinalityForkTransitionSkipActive(nCurrentEpoch);
 
     auto castPrivateVotes = [&]() -> bool {
         bool fCast = fAllowPrivate && ProducePrivateNullStakeFinalityVote(
@@ -9790,8 +10422,11 @@ bool ProduceFinalityVote()
             uint256 keyImage = 0;
             std::string strNoteError;
             if (ProducePrivacyVNextNoteVote(txdb, pEpochBlock, nCurrentHeight + 1,
-                                            keyImage, strNoteError))
+                                            keyImage, strNoteError, fDesignatedOnly))
+            {
                 fCast = true;
+                RecordOwnNoteVote(nCurrentEpoch, pEpochBlock->GetBlockHash(), keyImage);
+            }
             else if (fDebug)
                 printf("ProduceFinalityVote: no IV5 note vote for epoch %d: %s\n",
                        nCurrentEpoch, strNoteError.c_str());
