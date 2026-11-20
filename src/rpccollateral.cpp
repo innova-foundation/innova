@@ -257,17 +257,22 @@ Object CNRegistrationStatus(const CCNPayeeState& state, const COutPoint& point,
 
 Object CNWinner(const CCNPayeeState& state, const CBlockIndex* parent)
 {
-    CScript script;
     Object obj;
     const int parentHeight = parent ? parent->nHeight : -1;
     obj.push_back(Pair("height", parentHeight + 1));
-    uint256 shieldedKey;
-    const bool found = SelectCNPayee(state, parentHeight, GetCNPayeeSeed(parent), script, &shieldedKey);
+    CCNPayeeSelection winner;
+    SelectCNPayee(state, parentHeight, GetCNPayeeSeed(parent), winner);
     CTxDestination dest;
-    obj.push_back(Pair("payee", found && ExtractDestination(script, dest) ?
+    obj.push_back(Pair("payee", winner.kind == CN_PAYEE_TRANSPARENT && ExtractDestination(winner.script, dest) ?
                                CBitcoinAddress(dest).ToString() : ""));
-    obj.push_back(Pair("shielded", shieldedKey != 0));
-    if (shieldedKey != 0) obj.push_back(Pair("key_image", shieldedKey.ToString()));
+    obj.push_back(Pair("payout", winner.kind == CN_PAYEE_CAPSULE ? "capsule" :
+                                 winner.kind == CN_PAYEE_TRANSPARENT ? "transparent" : "none"));
+    obj.push_back(Pair("shielded", winner.kind == CN_PAYEE_CAPSULE));
+    if (winner.kind == CN_PAYEE_CAPSULE)
+    {
+        obj.push_back(Pair("key_image", winner.id.ToString()));
+        obj.push_back(Pair("descriptor", winner.descriptor.ToString()));
+    }
     return obj;
 }
 
@@ -276,7 +281,8 @@ Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
     Object obj;
     CHashWriter hash(SER_GETHASH, 0);
     hash << state;
-    obj.push_back(Pair("state_version", 3));
+    obj.push_back(Pair("state_version", 4));
+    obj.push_back(Pair("publications", (int)state.publications.size()));
     obj.push_back(Pair("state_hash", hash.GetHash().ToString()));
     obj.push_back(Pair("tip", state.hashTip.ToString()));
     obj.push_back(Pair("winner", CNWinner(state, pindexBest)));
@@ -300,9 +306,8 @@ Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
         one.push_back(Pair("live", entry != state.shielded.end()));
         if (entry != state.shielded.end())
         {
-            CTxDestination dest;
-            ExtractDestination(entry->second.script, dest);
-            one.push_back(Pair("payout", CBitcoinAddress(dest).ToString()));
+            one.push_back(Pair("payout", "capsule"));
+            one.push_back(Pair("descriptor", entry->second.descriptor.ToString()));
             one.push_back(Pair("eligible_from", entry->second.height + CN_PAYEE_MIN_DEPTH + 1));
         }
         bool owned = false;
@@ -318,6 +323,33 @@ Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
         entries.push_back(one);
     }
     obj.push_back(Pair("registrations", entries));
+    if (pwalletMain)
+    {
+        Array capsules;
+        int64_t nRewards = 0;
+        int nRewardNotes = 0;
+        {
+            LOCK(pwalletMain->cs_shielded);
+            for (const auto& entry : pwalletMain->mapPrivacyVNextCNCapsules)
+            {
+                Object one;
+                one.push_back(Pair("descriptor", entry.first.ToString()));
+                one.push_back(Pair("publication_txid", entry.second.publicationTxHash.ToString()));
+                one.push_back(Pair("address_index", (int)entry.second.nAddressIndex));
+                one.push_back(Pair("indexed", state.publications.count(entry.first) != 0));
+                capsules.push_back(one);
+            }
+            for (const auto& note : pwalletMain->vPrivacyVNextNotes)
+                if (note.nOutputIndex == 0 && pwalletMain->mapPrivacyVNextCNReceipts.count(note.txhash))
+                {
+                    ++nRewardNotes;
+                    if (!note.fSpent) nRewards += (int64_t)note.nAmount;
+                }
+        }
+        obj.push_back(Pair("capsules", capsules));
+        obj.push_back(Pair("reward_notes", nRewardNotes));
+        obj.push_back(Pair("unspent_rewards", ValueFromAmount(nRewards)));
+    }
     return obj;
 }
 
@@ -332,7 +364,7 @@ Value collateralnode(const Array& params, bool fHelp)
     if (fHelp  ||
         (strCommand != "start" && strCommand != "start-alias" && strCommand != "start-many" && strCommand != "stop" && strCommand != "stop-alias" && strCommand != "stop-many" && strCommand != "list" && strCommand != "list-conf" && strCommand != "count"  && strCommand != "enforce"
             && strCommand != "debug" && strCommand != "current" && strCommand != "winners" && strCommand != "genkey" && strCommand != "connect" && strCommand != "outputs" && strCommand != "status"
-            && strCommand != "registration-status" && strCommand != "collateral-notes" && strCommand != "registerprivate" && strCommand != "announceprivate" && strCommand != "releaseprivate" && strCommand != "statusprivate" && strCommand != "registershielded" && strCommand != "statusshielded" && strCommand != "retireshielded"))
+            && strCommand != "registration-status" && strCommand != "collateral-notes" && strCommand != "registerprivate" && strCommand != "announceprivate" && strCommand != "releaseprivate" && strCommand != "statusprivate" && strCommand != "registershielded" && strCommand != "statusshielded" && strCommand != "retireshielded" && strCommand != "advanceshielded"))
 		throw runtime_error(
 			"collateralnode \"command\"... ( \"passphrase\" )\n"
 			"Set of commands to execute collateralnode related actions\n"
@@ -362,7 +394,8 @@ Value collateralnode(const Array& params, bool fHelp)
 			"  announceprivate   - Announce a confirmed private registration to peers\n"
 			"  releaseprivate    - Release a held collateral note back to ordinary spending\n"
 			"  statusprivate     - Chain, local-list and payment view of a private registration\n"
-            "  registershielded  - Register an ICNS note with a fresh transparent payout key\n"
+            "  registershielded  - Register a note with an encrypted ICNP payout capsule\n"
+            "  advanceshielded   - Publish or attest a pending capsule registration now\n"
             "  statusshielded    - Shielded registrations, next winner and v3 state hash\n"
             "  retireshielded    - Spend one named CN note atomically back to this wallet\n"
 			//"  vote-many    - Vote on a Innova initiative\n"
@@ -995,48 +1028,52 @@ Value collateralnode(const Array& params, bool fHelp)
                 if (c.nProvenance != IV5_NOTE_SHIELD_FUNDED) { candidate = &c; break; }
         if (!candidate) throw runtime_error(kNoCandidateRemedy);
         const int earliest = pwalletMain->PrivacyVNextCNAttestationHeight(candidate->note);
-        if (commit && nBestHeight + 1 < earliest)
-            throw runtime_error(strprintf("migration delay: this note may be attested from height %d", earliest));
         Object obj;
         obj.push_back(Pair("chosen_note", PrivacyVNextCandidateObject(*candidate)));
         obj.push_back(Pair("earliest_attestation_height", earliest));
         Array warnings;
-        warnings.push_back(std::string("K is public permanently; payouts are transparent and linked to K."));
+        warnings.push_back(std::string("K is public permanently; every reward leaf is linked to K and its capsule."));
+        warnings.push_back(std::string("The payout address stays encrypted; rewards arrive as shielded notes spendable after coinbase maturity."));
         warnings.push_back(std::string("Moving visible CN collateral can link the new registration by amount and timing; use an older self-transfer note."));
-        warnings.push_back(std::string("Legacy private CN keys were linked to an IP through isee. An already-attested K cannot be reused; move the note once before registering."));
+        warnings.push_back(std::string("An already-attested K cannot be reused; move the note once before registering."));
         warnings.push_back(std::string("Finality voting spends and reissues a note; CN collateral is excluded from voting."));
-        warnings.push_back(std::string("Auto-shield is per payout address; keep each CN payout address separate."));
         obj.push_back(Pair("warnings", warnings));
         obj.push_back(Pair("dry_run", !commit));
         if (!commit) return obj;
-        CPubKey payout;
-        if (!pwalletMain->ReserveCNPayeeKey(payout, error)) throw runtime_error(error);
-        const uint256 context = CNShieldedRegistrationContext(payout.GetID());
-        CWalletTx tx;
-        uint256 key;
-        if (!pwalletMain->CreatePrivacyVNextCollateralAttestation(candidate->note, context, false, tx, key, error))
+        // Capsule first: published in a paid stamp, attested once it is deep enough.
+        CPrivacyVNextCNCapsule capsule;
+        if (!pwalletMain->CreatePrivacyVNextCNCapsule(CN_PAYOUT_KIND_ATTESTED, candidate->keyImage,
+                                                      capsule, error))
             throw runtime_error(error);
-        if (key != candidate->keyImage) throw runtime_error("attestation key image differs from the named note");
         CPrivacyVNextCollateralRegistration record;
+        record.nVersion = IV5_COLLATERAL_RECORD_CAPSULE;
         record.nKind = IV5_COLLATERAL_SHIELDED_CN;
-        record.keyImage = key;
+        record.keyImage = candidate->keyImage;
         record.fundingTxHash = candidate->note.txhash;
         record.nFundingOutputIndex = candidate->note.nOutputIndex;
-        record.hashContext = context;
-        record.payoutKeyId = payout.GetID();
-        record.attestationTxHash = tx.GetHash();
+        record.hashContext = capsule.descriptor;
         record.nTimeCreated = GetAdjustedTime();
-        if (!pwalletMain->AddPrivacyVNextCollateralRegistration(record, error)) throw runtime_error(error);
-        CReserveKey reserve(pwalletMain);
-        if (!pwalletMain->CommitTransaction(tx, reserve))
-        {
-            pwalletMain->ReleasePrivacyVNextCollateralRegistration(key, error);
-            throw runtime_error("the attestation could not be committed");
-        }
-        obj.push_back(Pair("key_image", key.ToString()));
-        obj.push_back(Pair("payout", CBitcoinAddress(payout.GetID()).ToString()));
-        obj.push_back(Pair("attestation_txid", tx.GetHash().ToString()));
+        if (!pwalletMain->AddPrivacyVNextCNCapsule(capsule, error) ||
+            !pwalletMain->AddPrivacyVNextCollateralRegistration(record, error))
+            throw runtime_error(error);
+        std::string status;
+        pwalletMain->AdvancePrivacyVNextCNRegistration(record.keyImage, status);
+        obj.push_back(Pair("key_image", record.keyImage.ToString()));
+        obj.push_back(Pair("descriptor", capsule.descriptor.ToString()));
+        obj.push_back(Pair("status", status));
         return obj;
+    }
+
+    if (strCommand == "advanceshielded")
+    {
+        if (params.size() != 2) throw runtime_error("collateralnode advanceshielded <keyimage>");
+        if (!pwalletMain) throw runtime_error("no wallet is loaded");
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        RequirePrivacyVNextReady();
+        std::string status;
+        const bool fOk = pwalletMain->AdvancePrivacyVNextCNRegistration(uint256(params[1].get_str()), status);
+        if (!fOk) throw runtime_error(status);
+        return status;
     }
 
     if (strCommand == "retireshielded")
@@ -1367,7 +1404,7 @@ Value collateralnode(const Array& params, bool fHelp)
         const uint256 keyImage(params[1].get_str());
         CPrivacyVNextCollateralRegistration record;
         if (pwalletMain->GetPrivacyVNextCollateralRegistration(keyImage, record) &&
-            record.nKind == IV5_COLLATERAL_SHIELDED_CN)
+            record.nKind == IV5_COLLATERAL_SHIELDED_CN && record.attestationTxHash != 0)
             throw runtime_error("use collateralnode retireshielded for an atomic exit");
         std::string strError;
         if (!pwalletMain->ReleasePrivacyVNextCollateralRegistration(keyImage,

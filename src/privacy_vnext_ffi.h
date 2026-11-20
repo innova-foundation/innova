@@ -736,10 +736,12 @@ struct PrivacyVNextCombineTerm
 
 // Sum scalar*point over the terms. Chains internally, so any term count is accepted.
 // The identity is a legal result and is what an empty term list produces.
+// pfLocalFailure separates a node-local library failure from a refused term.
 bool CombinePrivacyVNextPoints(
     const std::vector<PrivacyVNextCombineTerm>& vTerms,
     PrivacyVNextDigest& pointOut,
-    std::string& error);
+    std::string& error,
+    bool* pfLocalFailure = NULL);
 
 // Range-prove one opening. `commitmentOut` is the point the proof is over, so a caller can
 // require it to equal the point it derived for itself.

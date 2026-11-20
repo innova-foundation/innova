@@ -133,6 +133,7 @@ void RetryCNRegistrations()
     if (!pwalletMain || GetCNRegistrationPolicy() == CN_REGISTRATION_UNUSED) return;
     LOCK2(cs_main, pwalletMain->cs_wallet);
     if (IsInitialBlockDownload()) return;
+    pwalletMain->AdvancePrivacyVNextCNRegistrations();
     std::map<COutPoint, CCNRegistrationRetry> pending;
     {
         LOCK(cs_cnRegistrationRetry);

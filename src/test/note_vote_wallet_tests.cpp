@@ -1193,7 +1193,7 @@ BOOST_AUTO_TEST_CASE(shielded_cn_exit_spends_only_its_named_note)
     CCNPayeeState payees;
     CCNShieldedPayee entry;
     entry.height = 200;
-    entry.script = GetScriptForDestination(CKeyID(uint160(11)));
+    entry.descriptor = uint256(11);
     payees.shielded[key] = entry;
     CCNPayeeUndo undo;
     BOOST_REQUIRE(ApplyCNPayeeTx(payees, exit, nBestHeight, &undo));

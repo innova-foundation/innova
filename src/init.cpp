@@ -2460,6 +2460,16 @@ bool AppInit2()
     };
     printf(" block index %15" PRId64"ms\n", GetTimeMillis() - nStart);
 
+    // Shielded CN rewards share the anchor-maturity rule with note votes.
+    if (FORK_HEIGHT_CN_PAYEE != PRIVACY_VNEXT_HEIGHT_UNSET && IsIV5NoteVoteConfigured() &&
+        nCoinbaseMaturity > FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
+        return InitError(_("Coinbase maturity exceeds the note-vote inclusion window"));
+    if (FORK_HEIGHT_CN_PAYEE != PRIVACY_VNEXT_HEIGHT_UNSET &&
+        FORK_HEIGHT_BOUNDARY_B != PRIVACY_VNEXT_HEIGHT_UNSET &&
+        (FORK_HEIGHT_IV5_FEE_NOTE == PRIVACY_VNEXT_HEIGHT_UNSET ||
+         FORK_HEIGHT_IV5_FEE_NOTE > std::max(FORK_HEIGHT_CN_PAYEE, FORK_HEIGHT_BOUNDARY_B)))
+        printf("WARNING: shielded CN rewards need the coinbase fee-note fork active by the CN payee fork\n");
+
     // Regtest only: drop the newest payee undo records (and with -regtestcnpayeedropstate
     // the state), as a database synced past activation without the payee rule lacks them.
     if (fRegTest && mapArgs.count("-regtestcnpayeedropundo"))

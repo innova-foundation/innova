@@ -447,6 +447,7 @@ TEST_OBJS= \
     obj/test/dag_parent_commitment_tests.o \
     obj/test/dag_index_extractor_tests.o \
     obj/test/cn_pow_payment_tests.o \
+    obj/test/cn_shielded_payment_tests.o \
     obj/test/cn_selection_tests.o \
 obj/test/idag_connect_rule_tests.o obj/test/iv5_privacy_coverage_tests.o \
     obj/test/nullstake_generation_gate_tests.o \
@@ -657,6 +658,9 @@ check-coldstake-opcode-gate: test_innova
 
 check-cn-pow-payment: test_innova
 	./test_innova --run_test=cn_pow_payment_tests
+
+check-cn-shielded-payment: test_innova
+	./test_innova --run_test=cn_shielded_payment_tests
 
 check-cn-selection: test_innova
 	./test_innova --run_test=cn_selection_tests

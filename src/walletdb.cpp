@@ -5,6 +5,7 @@
 
 #include "walletdb.h"
 #include "wallet.h"
+#include "cn_payee.h"
 #include "key.h"
 #include <algorithm>
 #include <limits>
@@ -1509,6 +1510,34 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             }
             if (!fDuplicate)
                 pwallet->vPrivacyVNextNotes.push_back(note);
+        }
+        else if (strType == "iv5cncap")
+        {
+            uint256 descriptor;
+            ssKey >> descriptor;
+            CPrivacyVNextCNCapsule capsule;
+            ssValue >> capsule;
+            if (capsule.nVersion != 1 || capsule.descriptor != descriptor ||
+                capsule.vchCapsule.size() != CN_PAYOUT_CAPSULE_BYTES ||
+                CNPayoutDescriptor(capsule.vchCapsule) != descriptor)
+            {
+                strErr = "Error reading wallet database: malformed CN payout capsule";
+                return false;
+            }
+            pwallet->mapPrivacyVNextCNCapsules[descriptor] = capsule;
+        }
+        else if (strType == "iv5cnpay")
+        {
+            uint256 txhash;
+            ssKey >> txhash;
+            CPrivacyVNextCNReceipt receipt;
+            ssValue >> receipt;
+            if (receipt.nVersion != 1)
+            {
+                strErr = "Error reading wallet database: malformed CN payout receipt";
+                return false;
+            }
+            pwallet->mapPrivacyVNextCNReceipts[txhash] = receipt;
         }
         else if (strType == "cnpayeekey")
         {

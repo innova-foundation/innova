@@ -40,6 +40,11 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 #include "blockprofile.h"
 #include "privacy_vnext_ffi.h"
 #include "privacy_vnext_store.h"
+#include "privacy_vnext_builder.h"
+#include "privacy_vnext/rust/include/innova_privacy_vnext.h"
+#include "ed25519_zk.h"
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
@@ -1481,6 +1486,12 @@ bool IsStandardTx(const CTransaction& tx, string& reason)
                  continue;
              }
          }
+         // A CN payout capsule only in its exact paid publication shape.
+         if (IsCNPayoutPublicationShape(tx))
+         {
+             nDataOut++;
+             continue;
+         }
          if (!::IsStandard(txout.scriptPubKey, whichType)) {
              reason = "scriptpubkey";
              return false;
@@ -2696,10 +2707,16 @@ static bool ValidatePrivacyVNextFinalizedContext(
 
     // A spend may anchor to any of the last few finalized roots; the tree only grows and
     // double spends are caught by the nullifier set.
+    // From F a spend's anchor must end a coinbase maturity before its carrier, so a
+    // shielded coinbase reward is never spent younger than a transparent one.
+    const bool fMatureAnchor =
+        IsCNPayeeActiveAtHeight(nContextHeight) && !effects.keyImages.empty();
     bool fAnchorMatches =
         std::equal(effects.finalizedRoot.begin(), effects.finalizedRoot.end(),
                    expectedRoot.begin()) &&
-        effects.nFinalizedTreeSize == nExpectedTreeSize;
+        effects.nFinalizedTreeSize == nExpectedTreeSize &&
+        (!fMatureAnchor ||
+         (int64_t)nContextHeight - finalizedState.nHeightEnd >= nCoinbaseMaturity);
     int nAnchorEpoch = (fAnchorMatches &&
                         finalizedState.nSerVersion >= EPOCHSTATE_SER_VERSION_V4)
                            ? finalizedState.nEpoch
@@ -2737,7 +2754,9 @@ static bool ValidatePrivacyVNextFinalizedContext(
             if (std::equal(effects.finalizedRoot.begin(),
                            effects.finalizedRoot.end(),
                            olderState.vchVNextRoot.begin()) &&
-                effects.nFinalizedTreeSize == olderState.nVNextTreeSize)
+                effects.nFinalizedTreeSize == olderState.nVNextTreeSize &&
+                (!fMatureAnchor ||
+                 (int64_t)nContextHeight - olderState.nHeightEnd >= nCoinbaseMaturity))
             {
                 fAnchorMatches = true;
                 nAnchorEpoch = olderState.nEpoch;
@@ -2850,6 +2869,15 @@ bool ValidatePrivacyVNextNoteVoteContext(CTxDB& txdb,
         strError = strprintf("IV5 note finality vote for boundary %d is outside its "
                              "inclusion window at height %d",
                              nBoundaryHeight, nContextHeight);
+        return false;
+    }
+    // The predecessor epoch ends at H_E - 1; from F it must be a coinbase maturity old.
+    if (IsCNPayeeActiveAtHeight(nContextHeight) &&
+        (int64_t)nContextHeight - (nBoundaryHeight - 1) < nCoinbaseMaturity)
+    {
+        strError = strprintf("IV5 note finality vote for boundary %d is not mature until "
+                             "height %d", nBoundaryHeight,
+                             nBoundaryHeight - 1 + nCoinbaseMaturity);
         return false;
     }
     const int nEpoch = GetEpochForHeight(nBoundaryHeight);
@@ -4133,6 +4161,18 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
                              keyImage.ToString().substr(0,10).c_str(),
                              attested.txnHash.ToString().substr(0,10).c_str());
             vPrivacyVNextAttestations.push_back(keyImage);
+        }
+        if (!effects.attestationKeyImages.empty() &&
+            IsCNPayeeActiveAtHeight(nEffectiveMempoolHeight))
+        {
+            CCNPayeeState state;
+            std::string strBindingError;
+            bool fBindingLocal = false;
+            if (!LoadCNPayeeState(txdb, pindexBest, state, CN_PAYEE_MEMPOOL_MAX_REPLAY))
+                return error("CTxMemPool::accept() : CN payee state unavailable");
+            if (!CheckCNPayoutAttestation(state, effects, nEffectiveMempoolHeight, fBindingLocal,
+                                          strBindingError))
+                return error("CTxMemPool::accept() : %s", strBindingError.c_str());
         }
 
     }
@@ -10723,6 +10763,20 @@ static void RememberCNPayeeCoin(const CCNPayeeState& state, const COutPoint& out
         ? CCNPayeeCoin() : it->second;
 }
 
+static uint256 CNDigestToUint256(const PrivacyVNextDigest& digest)
+{
+    uint256 value;
+    memcpy(value.begin(), digest.data(), digest.size());
+    return value;
+}
+
+static PrivacyVNextDigest CNUint256ToDigest(const uint256& value)
+{
+    PrivacyVNextDigest digest;
+    memcpy(digest.data(), value.begin(), digest.size());
+    return digest;
+}
+
 uint256 CNShieldedRegistrationContext(const CKeyID& key)
 {
     uint256 context;
@@ -10747,6 +10801,203 @@ bool DecodeCNShieldedRegistrationContext(const uint256& context, CKeyID& key)
     return true;
 }
 
+static const char CN_PAYOUT_MAGIC[4] = { 'I', 'C', 'N', 'P' };
+
+std::vector<unsigned char> CCNPayoutCapsule::Encode() const
+{
+    std::vector<unsigned char> out(CN_PAYOUT_MAGIC, CN_PAYOUT_MAGIC + 4);
+    out.push_back(CN_PAYOUT_CAPSULE_VERSION);
+    out.push_back(nNetwork);
+    out.push_back(nAddressType);
+    out.push_back(nKind);
+    out.insert(out.end(), id.begin(), id.end());
+    out.insert(out.end(), nonce.begin(), nonce.end());
+    out.insert(out.end(), owner.begin(), owner.end());
+    out.insert(out.end(), noteEphemeral.begin(), noteEphemeral.end());
+    out.insert(out.end(), tweakEphemeral.begin(), tweakEphemeral.end());
+    out.insert(out.end(), vchCiphertext.begin(), vchCiphertext.end());
+    return out;
+}
+
+CScript CNPayoutCapsuleScript(const std::vector<unsigned char>& capsule)
+{
+    return CScript() << OP_RETURN << capsule;
+}
+
+CNPayoutDecode ReadCNPayoutCapsuleScript(const CScript& script, std::vector<unsigned char>& capsule)
+{
+    capsule.clear();
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode) || opcode != OP_RETURN ||
+        !script.GetOp(pc, opcode, data) || data.size() < 4 ||
+        memcmp(&data[0], CN_PAYOUT_MAGIC, 4) != 0)
+        return CN_PAYOUT_NONE;
+    if (pc != script.end() || data.size() != CN_PAYOUT_CAPSULE_BYTES ||
+        script.size() != CN_PAYOUT_CAPSULE_SCRIPT_BYTES || script != CNPayoutCapsuleScript(data))
+        return CN_PAYOUT_INVALID;
+    capsule.swap(data);
+    return CN_PAYOUT_VALID;
+}
+
+// 1 a canonical prime-order non-identity point, 0 not, -1 local failure.
+static int CheckCNPayoutPoint(const PrivacyVNextDigest& point)
+{
+    PrivacyVNextDigest identity;
+    identity.fill(0);
+    identity[0] = 1;
+    if (point == identity) return 0;
+    std::vector<PrivacyVNextCombineTerm> terms(1);
+    terms[0].nSource = PRIVACY_VNEXT_TERM_SUPPLIED;
+    terms[0].scalar.fill(0);
+    terms[0].scalar[0] = 1;
+    terms[0].point = point;
+    PrivacyVNextDigest out;
+    std::string error;
+    bool fLocalFailure = false;
+    if (!CombinePrivacyVNextPoints(terms, out, error, &fLocalFailure))
+        return fLocalFailure ? -1 : 0;
+    return out == point ? 1 : 0;
+}
+
+CNPayoutDecode DecodeCNPayoutCapsule(const std::vector<unsigned char>& bytes, CCNPayoutCapsule& capsule)
+{
+    capsule = CCNPayoutCapsule();
+    if (bytes.size() != CN_PAYOUT_CAPSULE_BYTES || memcmp(&bytes[0], CN_PAYOUT_MAGIC, 4) != 0)
+        return CN_PAYOUT_INVALID;
+    if (bytes[4] != CN_PAYOUT_CAPSULE_VERSION || bytes[5] != PrivacyVNextLocalNetworkId() ||
+        bytes[6] != 0 || bytes[7] > CN_PAYOUT_KIND_VISIBLE)
+        return CN_PAYOUT_INVALID;
+    capsule.nNetwork = bytes[5];
+    capsule.nAddressType = bytes[6];
+    capsule.nKind = bytes[7];
+    size_t pos = 8;
+    memcpy(capsule.id.begin(), &bytes[pos], 32); pos += 32;
+    memcpy(capsule.nonce.begin(), &bytes[pos], 32); pos += 32;
+    memcpy(capsule.owner.data(), &bytes[pos], 32); pos += 32;
+    memcpy(capsule.noteEphemeral.data(), &bytes[pos], 32); pos += 32;
+    memcpy(capsule.tweakEphemeral.data(), &bytes[pos], 32); pos += 32;
+    capsule.vchCiphertext.assign(bytes.begin() + pos, bytes.end());
+    if (capsule.id == 0 || capsule.nonce == 0 ||
+        capsule.vchCiphertext.size() != CN_PAYOUT_CIPHERTEXT_BYTES ||
+        capsule.vchCiphertext[0] != 1 || capsule.noteEphemeral == capsule.tweakEphemeral)
+        return CN_PAYOUT_INVALID;
+    const PrivacyVNextDigest* points[3] = { &capsule.owner, &capsule.noteEphemeral, &capsule.tweakEphemeral };
+    for (const PrivacyVNextDigest* point : points)
+    {
+        const int checked = CheckCNPayoutPoint(*point);
+        if (checked < 0) return CN_PAYOUT_LOCAL_FAILURE;
+        if (checked == 0) return CN_PAYOUT_INVALID;
+    }
+    return CN_PAYOUT_VALID;
+}
+
+uint256 CNPayoutDescriptor(const std::vector<unsigned char>& capsule)
+{
+    static const char domain[] = "Innova/ICNS/Payout/v2";
+    CHashWriter hash(SER_GETHASH, 0);
+    hash.write(domain, sizeof(domain) - 1);
+    hash << GetGenesisBlockHash();
+    if (!capsule.empty()) hash.write((const char*)&capsule[0], capsule.size());
+    return hash.GetHash();
+}
+
+uint256 CNPayoutTemplateContext(const CCNPayoutCapsule& capsule)
+{
+    static const char domain[] = "Innova/CNPayout/Capsule/v1";
+    CHashWriter hash(SER_GETHASH, 0);
+    hash.write(domain, sizeof(domain) - 1);
+    hash << GetGenesisBlockHash() << capsule.nNetwork << capsule.nKind << capsule.id << capsule.nonce;
+    return hash.GetHash();
+}
+
+uint256 CNPayoutVisibleId(const COutPoint& collateral)
+{
+    static const char domain[] = "Innova/CNPayout/Visible/v1";
+    CHashWriter hash(SER_GETHASH, 0);
+    hash.write(domain, sizeof(domain) - 1);
+    hash << GetGenesisBlockHash() << collateral.hash << (uint32_t)collateral.n;
+    return hash.GetHash();
+}
+
+const CCNPayoutPublication* FindCNPayoutPublication(const CCNPayeeState& state,
+                                                    const uint256& descriptor, int nHeight)
+{
+    const auto it = state.publications.find(descriptor);
+    if (it == state.publications.end() || it->second.height >= nHeight ||
+        nHeight - it->second.height > CN_PAYOUT_PUBLICATION_LIFETIME)
+        return NULL;
+    return &it->second;
+}
+
+bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
+                              int nHeight, bool& fLocalFailure, std::string& error)
+{
+    fLocalFailure = false;
+    error.clear();
+    if (!IsCNPayeeActiveAtHeight(nHeight) || effects.attestationKeyImages.empty()) return true;
+    const CCNPayoutPublication* publication =
+        FindCNPayoutPublication(state, CNDigestToUint256(effects.registrationContext), nHeight);
+    if (!publication) return true;
+    CCNPayoutCapsule capsule;
+    // Indexed capsules were decoded when published; a failure now is local.
+    if (DecodeCNPayoutCapsule(publication->capsule, capsule) != CN_PAYOUT_VALID)
+    {
+        fLocalFailure = true;
+        error = "indexed CN payout capsule is unreadable";
+        return false;
+    }
+    if (capsule.nKind != CN_PAYOUT_KIND_ATTESTED || effects.attestationKeyImages.size() != 1 ||
+        capsule.id != CNDigestToUint256(effects.attestationKeyImages[0]))
+    {
+        error = "CN payout capsule names another collateral";
+        return false;
+    }
+    return true;
+}
+
+bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,
+                                std::string& error, bool* pfLocalFailure)
+{
+    bool fLocal = false;
+    if (pfLocalFailure) *pfLocalFailure = false;
+    error.clear();
+    if (!tx.IsPrivacyVNext() || tx.IsCoinBase() || !IsCNPayeeActiveAtHeight(nHeight)) return true;
+    PrivacyVNextStateEffects effects;
+    const PrivacyVNextPayloadValidation validation = ExtractPrivacyVNextPayloadEffects(
+        static_cast<uint32_t>(tx.nVersion), tx.privacyVNext.vchPayload, effects);
+    if (!validation.IsValid())
+    {
+        // Pooled payloads were valid on entry; report this as local, never as a binding.
+        if (pfLocalFailure) *pfLocalFailure = true;
+        error = "IV5 payload effects unavailable";
+        return false;
+    }
+    const bool fOk = CheckCNPayoutAttestation(state, effects, nHeight, fLocal, error);
+    if (pfLocalFailure) *pfLocalFailure = fLocal;
+    return fOk;
+}
+
+bool IsCNPayoutPublicationShape(const CTransaction& tx, std::vector<unsigned char>* pCapsule)
+{
+    if (pCapsule) pCapsule->clear();
+    if (!tx.IsPrivacyVNext() || tx.IsCoinBase() || tx.IsCoinStake() ||
+        tx.nVersion != SHIELDED_TX_VERSION_DSP || !tx.vin.empty() || tx.vout.size() != 1 ||
+        tx.vout[0].nValue != 0 || tx.privacyVNext.vchPayload.empty())
+        return false;
+    uint8_t operation = 0, mask = 0;
+    if (!iv5::ReadDeclaredEnvelope(&tx.privacyVNext.vchPayload[0], tx.privacyVNext.vchPayload.size(),
+                                   operation, mask) ||
+        operation != iv5::NOTE_TRANSFER || mask != iv5::DISCLOSURE_MASK)
+        return false;
+    std::vector<unsigned char> capsule;
+    if (ReadCNPayoutCapsuleScript(tx.vout[0].scriptPubKey, capsule) != CN_PAYOUT_VALID)
+        return false;
+    if (pCapsule) pCapsule->swap(capsule);
+    return true;
+}
+
 static void RememberCNShieldedPayee(const CCNPayeeState& state, const uint256& key,
                                     CCNPayeeUndo* undo)
 {
@@ -10755,30 +11006,43 @@ static void RememberCNShieldedPayee(const CCNPayeeState& state, const uint256& k
     undo->previousShielded[key] = it == state.shielded.end() ? CCNShieldedPayee() : it->second;
 }
 
-void ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
+static void RememberCNPayoutPublication(const CCNPayeeState& state, const uint256& descriptor,
+                                        CCNPayeeUndo* undo)
+{
+    if (!undo || undo->previousPublications.count(descriptor)) return;
+    const auto it = state.publications.find(descriptor);
+    undo->previousPublications[descriptor] =
+        it == state.publications.end() ? CCNPayoutPublication() : it->second;
+}
+
+bool ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
                                  int nHeight, CCNPayeeUndo* undo)
 {
-    if (!IsCNPayeeActiveAtHeight(nHeight)) return;
+    if (!IsCNPayeeActiveAtHeight(nHeight)) return true;
     for (const auto& image : effects.keyImages)
     {
-        const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+        const uint256 key = CNDigestToUint256(image);
         if (!state.shielded.count(key)) continue;
         RememberCNShieldedPayee(state, key, undo);
         state.shielded.erase(key);
     }
-    const uint256 context(std::vector<unsigned char>(effects.registrationContext.begin(),
-                                                     effects.registrationContext.end()));
-    CKeyID payout;
-    if (DecodeCNShieldedRegistrationContext(context, payout))
-        for (const auto& image : effects.attestationKeyImages)
-        {
-            const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
-            RememberCNShieldedPayee(state, key, undo);
-            CCNShieldedPayee entry;
-            entry.height = nHeight;
-            entry.script = GetScriptForDestination(payout);
-            state.shielded[key] = entry;
-        }
+    // Context v2: the full digest of a capsule published in an earlier block.
+    if (effects.attestationKeyImages.size() != 1 || effects.HasMemberKey()) return true;
+    const uint256 descriptor = CNDigestToUint256(effects.registrationContext);
+    const CCNPayoutPublication* publication = FindCNPayoutPublication(state, descriptor, nHeight);
+    if (!publication) return true;
+    CCNPayoutCapsule capsule;
+    const CNPayoutDecode decoded = DecodeCNPayoutCapsule(publication->capsule, capsule);
+    if (decoded != CN_PAYOUT_VALID) return false;
+    const uint256 key = CNDigestToUint256(effects.attestationKeyImages[0]);
+    if (capsule.nKind != CN_PAYOUT_KIND_ATTESTED || capsule.id != key) return true;
+    RememberCNShieldedPayee(state, key, undo);
+    CCNShieldedPayee entry;
+    entry.height = nHeight;
+    entry.descriptor = descriptor;
+    entry.capsule = publication->capsule;
+    state.shielded[key] = entry;
+    return true;
 }
 
 bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
@@ -10792,13 +11056,37 @@ bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
         if (!iv5::ReadDeclaredEnvelope(tx.privacyVNext.vchPayload.data(),
                                        tx.privacyVNext.vchPayload.size(), operation, mask))
             return false;
-        if (!state.shielded.empty() || operation == iv5::NOTE_COLLATERAL_REGISTER)
+        std::vector<unsigned char> capsuleBytes;
+        const bool fPublication = IsCNPayoutPublicationShape(tx, &capsuleBytes);
+        if (!state.shielded.empty() || operation == iv5::NOTE_COLLATERAL_REGISTER || fPublication)
         {
             PrivacyVNextStateEffects effects;
             if (!ExtractPrivacyVNextConnectedPayloadEffects(
                     tx.nVersion, tx.privacyVNext.vchPayload, effects).IsValid())
                 return false;
-            ApplyCNPayeeShieldedEffects(state, effects, nHeight, undo);
+            if (!ApplyCNPayeeShieldedEffects(state, effects, nHeight, undo))
+                return false;
+            // A paid private self-transfer whose only transparent output is the capsule.
+            if (fPublication && effects.nTransparentValueBalance == 0 && effects.nFee > 0 &&
+                !effects.keyImages.empty() && !effects.outputLeaves.empty() &&
+                effects.attestationKeyImages.empty() && !effects.HasMemberKey() &&
+                !effects.HasVoteBoundary())
+            {
+                CCNPayoutCapsule capsule;
+                const CNPayoutDecode decoded = DecodeCNPayoutCapsule(capsuleBytes, capsule);
+                if (decoded == CN_PAYOUT_LOCAL_FAILURE) return false;
+                const uint256 descriptor = CNPayoutDescriptor(capsuleBytes);
+                // Identical republications keep the first record.
+                if (decoded == CN_PAYOUT_VALID && !state.publications.count(descriptor))
+                {
+                    RememberCNPayoutPublication(state, descriptor, undo);
+                    CCNPayoutPublication publication;
+                    publication.height = nHeight;
+                    publication.txid = tx.GetHash();
+                    publication.capsule.swap(capsuleBytes);
+                    state.publications[descriptor] = publication;
+                }
+            }
         }
     }
     for (const CTxIn& in : tx.vin)
@@ -10839,6 +11127,17 @@ bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
     return true;
 }
 
+void FinishCNPayeeBlock(CCNPayeeState& state, int nHeight, CCNPayeeUndo* undo)
+{
+    if (!IsCNPayeeActiveAtHeight(nHeight)) return;
+    for (auto it = state.publications.begin(); it != state.publications.end();)
+    {
+        if ((int64_t)nHeight + 1 - it->second.height <= CN_PAYOUT_PUBLICATION_LIFETIME) { ++it; continue; }
+        RememberCNPayoutPublication(state, it->first, undo);
+        it = state.publications.erase(it);
+    }
+}
+
 uint256 GetCNPayeeSeed(const CBlockIndex* parent)
 {
     if (!parent) return uint256();
@@ -10848,11 +11147,9 @@ uint256 GetCNPayeeSeed(const CBlockIndex* parent)
 }
 
 bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256& seed,
-                    CScript& payee,
-                    uint256* pShieldedKeyImage)
+                   CCNPayeeSelection& winner)
 {
-    payee.clear();
-    if (pShieldedKeyImage) *pShieldedKeyImage = 0;
+    winner = CCNPayeeSelection();
     uint256 best;
     bool found = false;
     for (const auto& coin : state.coins)
@@ -10867,8 +11164,11 @@ bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256&
         {
             found = true;
             best = hash;
-            payee = coin.second.script;
-            if (pShieldedKeyImage) *pShieldedKeyImage = 0;
+            winner = CCNPayeeSelection();
+            winner.kind = CN_PAYEE_TRANSPARENT;
+            winner.script = coin.second.script;
+            winner.nCNKind = CN_PAYOUT_KIND_VISIBLE;
+            winner.id = CNPayoutVisibleId(coin.first);
         }
     }
     for (const auto& entry : state.shielded)
@@ -10883,11 +11183,420 @@ bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256&
         {
             found = true;
             best = hash;
-            payee = entry.second.script;
-            if (pShieldedKeyImage) *pShieldedKeyImage = entry.first;
+            winner = CCNPayeeSelection();
+            winner.kind = CN_PAYEE_CAPSULE;
+            winner.nCNKind = CN_PAYOUT_KIND_ATTESTED;
+            winner.id = entry.first;
+            winner.descriptor = entry.second.descriptor;
+            winner.capsule = entry.second.capsule;
         }
     }
     return found;
+}
+
+uint256 CNPayoutRewardContext(const uint256& hashParent, int nHeight, uint8_t nKind,
+                              const uint256& id, const uint256& descriptor, const uint256& binding)
+{
+    static const char domain[] = "Innova/CNPayout/Reward/v1";
+    CHashWriter hash(SER_GETHASH, 0);
+    hash.write(domain, sizeof(domain) - 1);
+    hash << GetGenesisBlockHash() << PrivacyVNextLocalNetworkId() << hashParent
+         << (uint32_t)nHeight << nKind << id << descriptor << binding;
+    return hash.GetHash();
+}
+
+// reduce_l(SHA512(domain || J || counter_u32)), little endian.
+static bool CNPayoutScalar(const char* domain, const uint256& context, uint32_t counter,
+                           PrivacyVNextDigest& out)
+{
+    std::vector<unsigned char> preimage(domain, domain + strlen(domain));
+    preimage.insert(preimage.end(), context.begin(), context.end());
+    for (int i = 0; i < 4; ++i) preimage.push_back((unsigned char)(counter >> (8 * i)));
+    std::vector<unsigned char> wide(64), reduced;
+    SHA512(&preimage[0], preimage.size(), &wide[0]);
+    if (!Ed25519ScalarReduce(wide, reduced) || reduced.size() != 32) return false;
+    memcpy(out.data(), &reduced[0], 32);
+    return true;
+}
+
+static bool IsCNPayoutZeroOrIdentity(const PrivacyVNextDigest& value, bool fPoint)
+{
+    PrivacyVNextDigest probe;
+    probe.fill(0);
+    if (fPoint) probe[0] = 1;
+    return value == probe;
+}
+
+bool DeriveCNPayoutOutput(const CCNPayoutCapsule& capsule, const uint256& descriptor,
+                          const uint256& hashParent, int nHeight, const uint256& binding,
+                          int64_t nAmount, CCNPayoutOutput& out, bool& fLocalFailure,
+                          std::string& error)
+{
+    out = CCNPayoutOutput();
+    fLocalFailure = false;
+    error.clear();
+    if (nAmount <= 0 || !MoneyRange(nAmount))
+    {
+        error = "CN payout amount is out of range";
+        return false;
+    }
+    const uint256 context = CNPayoutRewardContext(hashParent, nHeight, capsule.nKind, capsule.id,
+                                                  descriptor, binding);
+    PrivacyVNextDigest amount;
+    amount.fill(0);
+    for (int i = 0; i < 8; ++i) amount[i] = (unsigned char)((uint64_t)nAmount >> (8 * i));
+    for (uint32_t counter = 0; counter < 256; ++counter)
+    {
+        PrivacyVNextDigest s, r;
+        if (!CNPayoutScalar("Innova/CNPayout/Owner/v1", context, counter, s) ||
+            !CNPayoutScalar("Innova/CNPayout/Mask/v1", context, counter, r))
+        {
+            fLocalFailure = true;
+            error = "CN payout scalar reduction failed";
+            return false;
+        }
+        if (IsCNPayoutZeroOrIdentity(s, false) || IsCNPayoutZeroOrIdentity(r, false)) continue;
+        std::vector<PrivacyVNextCombineTerm> ownerTerms(2), commitmentTerms(2);
+        ownerTerms[0].nSource = PRIVACY_VNEXT_TERM_SUPPLIED;
+        ownerTerms[0].scalar.fill(0);
+        ownerTerms[0].scalar[0] = 1;
+        ownerTerms[0].point = capsule.owner;
+        ownerTerms[1].nSource = PRIVACY_VNEXT_TERM_ED25519_G;
+        ownerTerms[1].scalar = s;
+        commitmentTerms[0].nSource = PRIVACY_VNEXT_TERM_ED25519_G;
+        commitmentTerms[0].scalar = r;
+        commitmentTerms[1].nSource = PRIVACY_VNEXT_TERM_MONERO_H;
+        commitmentTerms[1].scalar = amount;
+        PrivacyVNextDigest owner, commitment;
+        bool fOwnerLocal = false, fCommitmentLocal = false;
+        if (!CombinePrivacyVNextPoints(ownerTerms, owner, error, &fOwnerLocal) ||
+            !CombinePrivacyVNextPoints(commitmentTerms, commitment, error, &fCommitmentLocal))
+        {
+            // The capsule points were validated, so any refusal here is local.
+            fLocalFailure = true;
+            return false;
+        }
+        if (IsCNPayoutZeroOrIdentity(owner, true) || IsCNPayoutZeroOrIdentity(commitment, true)) continue;
+        out.nCounter = counter;
+        out.nAmount = (uint64_t)nAmount;
+        out.s = s;
+        out.r = r;
+        out.owner = owner;
+        out.commitment = commitment;
+        out.noteEphemeral = capsule.noteEphemeral;
+        out.tweakEphemeral = capsule.tweakEphemeral;
+        out.vchRecipientCiphertext = capsule.vchCiphertext;
+        out.vchOutgoingCiphertext.assign(INNOVA_PRIVACY_VNEXT_OUTGOING_CIPHERTEXT_SIZE, 0);
+        out.vchOutgoingCiphertext[0] = 1;
+        return true;
+    }
+    error = "no CN payout counter yields a valid output";
+    return false;
+}
+
+namespace {
+struct CPrefixReader
+{
+    const std::vector<unsigned char>& bytes;
+    size_t pos;
+    explicit CPrefixReader(const std::vector<unsigned char>& v) : bytes(v), pos(0) {}
+    bool Read(unsigned char* out, size_t n)
+    {
+        if (n > bytes.size() - pos) return false;
+        if (n) memcpy(out, &bytes[pos], n);
+        pos += n;
+        return true;
+    }
+    bool Digest(PrivacyVNextDigest& out) { return Read(out.data(), out.size()); }
+    bool U64(uint64_t& out)
+    {
+        unsigned char b[8];
+        if (!Read(b, 8)) return false;
+        out = 0;
+        for (int i = 7; i >= 0; --i) out = (out << 8) | b[i];
+        return true;
+    }
+    // Only single-byte sizes occur in the shapes projected here.
+    bool Small(uint64_t& out)
+    {
+        unsigned char b;
+        if (!Read(&b, 1) || b >= 253) return false;
+        out = b;
+        return true;
+    }
+    bool Vector(std::vector<unsigned char>& out, size_t expected)
+    {
+        uint64_t n = 0;
+        if (!Small(n) || n != expected) return false;
+        out.resize(expected);
+        return Read(expected ? &out[0] : NULL, expected);
+    }
+};
+}
+
+bool ProjectPrivacyVNextCoinbasePrefix(const std::vector<unsigned char>& payload,
+                                       std::vector<CPrivacyVNextOutputRecord>& outputs)
+{
+    outputs.clear();
+    CPrefixReader reader(payload);
+    unsigned char header[9];
+    if (!reader.Read(header, sizeof(header)) ||
+        header[0] != (unsigned char)iv5::PROTOCOL_SCHEMA || header[1] != 0 ||
+        header[2] != iv5::NOTE_SHIELD || header[3] != 0 || header[4] != iv5::AUTH_OWNER ||
+        header[5] != iv5::COINBASE_FEE_NOTE_DISCLOSURE_MASK || header[6] != 0 || header[8] != 0)
+        return false;
+    PrivacyVNextDigest ignored;
+    uint64_t value = 0;
+    // Genesis, parameter digest, root, tree size, balance, fee, binding.
+    if (!reader.Digest(ignored) || !reader.Digest(ignored) || !reader.Digest(ignored) ||
+        !reader.U64(value) || !reader.U64(value) || !reader.U64(value) || !reader.Digest(ignored))
+        return false;
+    uint64_t nInputs = 0, nOutputs = 0;
+    if (!reader.Small(nInputs) || nInputs != 0 || !reader.Small(nOutputs) ||
+        nOutputs < 1 || nOutputs > 2)
+        return false;
+    outputs.resize(nOutputs);
+    for (CPrivacyVNextOutputRecord& out : outputs)
+        if (!reader.Digest(out.owner) || !reader.Digest(out.commitment) ||
+            !reader.Digest(out.noteEphemeral) || !reader.Digest(out.tweakEphemeral) ||
+            !reader.Vector(out.vchRecipientCiphertext, INNOVA_PRIVACY_VNEXT_RECIPIENT_CIPHERTEXT_SIZE) ||
+            !reader.Vector(out.vchOutgoingCiphertext, INNOVA_PRIVACY_VNEXT_OUTGOING_CIPHERTEXT_SIZE))
+        {
+            outputs.clear();
+            return false;
+        }
+    // Mask 3 hides senders and receivers and discloses every amount.
+    for (CPrivacyVNextOutputRecord& out : outputs)
+        if (!reader.U64(out.nAmount) || !reader.Digest(out.mask))
+        {
+            outputs.clear();
+            return false;
+        }
+    uint64_t nFinalityBody = 0;
+    if (!reader.Small(nFinalityBody) || nFinalityBody != 0)
+    {
+        outputs.clear();
+        return false;
+    }
+    return true;
+}
+
+static bool SameCNPayoutRecord(const CPrivacyVNextOutputRecord& actual, const CCNPayoutOutput& expected)
+{
+    return actual.owner == expected.owner && actual.commitment == expected.commitment &&
+           actual.noteEphemeral == expected.noteEphemeral &&
+           actual.tweakEphemeral == expected.tweakEphemeral &&
+           actual.vchRecipientCiphertext == expected.vchRecipientCiphertext &&
+           actual.vchOutgoingCiphertext == expected.vchOutgoingCiphertext &&
+           actual.nAmount == expected.nAmount && actual.mask == expected.r;
+}
+
+bool CheckCNCapsulePayment(const CTransaction& coinbase, const PrivacyVNextStateEffects& effects,
+                           const CCNPayeeSelection& winner, const uint256& hashParent,
+                           int nHeight, int64_t nPayment, int64_t nIV5FeeSum,
+                           bool& fLocalFailure, std::string& error)
+{
+    fLocalFailure = false;
+    error.clear();
+    if (winner.kind != CN_PAYEE_CAPSULE || nPayment <= 0 || !MoneyRange(nPayment))
+    {
+        error = "no shielded CN payment is due";
+        return false;
+    }
+    if (!coinbase.IsPrivacyVNext() || coinbase.nVersion != SHIELDED_TX_VERSION_DSP ||
+        coinbase.privacyVNext.vchPayload.empty())
+    {
+        error = "coinbase omits the shielded CN payment";
+        return false;
+    }
+    uint8_t operation = 0, mask = 0;
+    if (!iv5::ReadDeclaredEnvelope(&coinbase.privacyVNext.vchPayload[0],
+                                   coinbase.privacyVNext.vchPayload.size(), operation, mask) ||
+        operation != iv5::NOTE_SHIELD || mask != iv5::COINBASE_FEE_NOTE_DISCLOSURE_MASK ||
+        effects.nFee != 0 || !effects.keyImages.empty() || !effects.attestationKeyImages.empty() ||
+        effects.HasMemberKey() || effects.HasVoteBoundary())
+    {
+        error = "shielded CN payment payload has the wrong shape";
+        return false;
+    }
+    std::vector<CPrivacyVNextOutputRecord> outputs;
+    if (!ProjectPrivacyVNextCoinbasePrefix(coinbase.privacyVNext.vchPayload, outputs) ||
+        outputs.size() != effects.outputLeaves.size())
+    {
+        error = "shielded CN payment prefix is not canonical";
+        return false;
+    }
+    for (size_t i = 0; i < outputs.size(); ++i)
+        if (outputs[i].owner != effects.outputLeaves[i].owner ||
+            outputs[i].commitment != effects.outputLeaves[i].commitment)
+        {
+            error = "shielded CN payment prefix disagrees with its verified leaves";
+            return false;
+        }
+    CCNPayoutCapsule capsule;
+    if (DecodeCNPayoutCapsule(winner.capsule, capsule) != CN_PAYOUT_VALID)
+    {
+        fLocalFailure = true;
+        error = "selected CN payout capsule is unreadable";
+        return false;
+    }
+    CCNPayoutOutput expected;
+    if (!DeriveCNPayoutOutput(capsule, winner.descriptor, hashParent, nHeight,
+                              GetPrivacyVNextTransparentBinding(coinbase), nPayment, expected,
+                              fLocalFailure, error))
+        return false;
+    if (!SameCNPayoutRecord(outputs[0], expected))
+    {
+        error = "coinbase output 0 is not the selected CN's derived payment";
+        return false;
+    }
+    int64_t nTotal = nPayment;
+    if (outputs.size() == 2)
+    {
+        if (nIV5FeeSum <= 0 || !MoneyRange(nIV5FeeSum) ||
+            outputs[1].nAmount != (uint64_t)nIV5FeeSum || nPayment > MAX_MONEY - nIV5FeeSum)
+        {
+            error = "coinbase fee output does not claim exactly the block's IV5 fees";
+            return false;
+        }
+        nTotal += nIV5FeeSum;
+    }
+    if (effects.nTransparentValueBalance != nTotal)
+    {
+        error = strprintf("coinbase IV5 payload declares %" PRId64 " against %" PRId64,
+                          effects.nTransparentValueBalance, nTotal);
+        return false;
+    }
+    return true;
+}
+
+size_t CNCoinbasePayloadSize(size_t nOutputs)
+{
+    // Prefix through binding, two counts, outputs, disclosed amounts, empty finality body,
+    // then the five proof sections of which only the 64-byte balance proof is filled.
+    const size_t nOutputBytes = 4 * 32 + 1 + INNOVA_PRIVACY_VNEXT_RECIPIENT_CIPHERTEXT_SIZE +
+                                1 + INNOVA_PRIVACY_VNEXT_OUTGOING_CIPHERTEXT_SIZE;
+    return 9 + 3 * 32 + 3 * 8 + 32 + 2 + nOutputs * (nOutputBytes + 8 + 32) + 1 + 1 + 1 + 65 + 1 + 1;
+}
+
+bool BuildCNCoinbasePayload(const CTransaction& coinbase, const CBlockIndex* pindexPrev,
+                            const CCNPayeeSelection& winner, int64_t nPayment,
+                            int64_t nFee, const PrivacyVNextNewOutput* pFeeRecipient,
+                            const PrivacyVNextDigest* pFeeOutgoing,
+                            std::vector<unsigned char>& payload, std::string& error)
+{
+    payload.clear();
+    error.clear();
+    if (!pindexPrev || winner.kind != CN_PAYEE_CAPSULE || nPayment <= 0)
+    {
+        error = "no shielded CN payment to build";
+        return false;
+    }
+    const int nHeight = pindexPrev->nHeight + 1;
+    CCNPayoutCapsule capsule;
+    if (DecodeCNPayoutCapsule(winner.capsule, capsule) != CN_PAYOUT_VALID)
+    {
+        error = "selected CN payout capsule is unreadable";
+        return false;
+    }
+    const uint256 binding = GetPrivacyVNextTransparentBinding(coinbase);
+    CCNPayoutOutput cn;
+    bool fLocalFailure = false;
+    if (!DeriveCNPayoutOutput(capsule, winner.descriptor, pindexPrev->GetBlockHash(), nHeight,
+                              binding, nPayment, cn, fLocalFailure, error))
+        return false;
+
+    // The same anchor a validator resolves at this height.
+    PrivacyVNextDigest root, parameterDigest;
+    uint64_t nTreeSize = 0;
+    {
+        LOCK(cs_main);
+        CTxDB txdb("r");
+        CEpochState finalized;
+        std::vector<unsigned char> vchRoot, vchDigest;
+        if (g_dagManager.GetFinalizedEpochStateAsOf(txdb, nHeight, finalized) &&
+            finalized.nSerVersion >= EPOCHSTATE_SER_VERSION_V4 &&
+            finalized.vchVNextRoot.size() == EPOCHSTATE_VNEXT_DIGEST_SIZE)
+        {
+            vchRoot = finalized.vchVNextRoot;
+            vchDigest = finalized.vchVNextParameterDigest;
+            nTreeSize = finalized.nVNextTreeSize;
+        }
+        else
+        {
+            PrivacyVNextEpochSeed seed;
+            if (!LoadPrivacyVNextEpochSeed(seed, error)) return false;
+            vchRoot = seed.vchRoot;
+            vchDigest = seed.vchParameterDigest;
+            nTreeSize = seed.nTreeSize;
+        }
+        if (vchRoot.size() != 32 || vchDigest.size() != 32)
+        {
+            error = "IV5 anchor is unavailable";
+            return false;
+        }
+        memcpy(root.data(), &vchRoot[0], 32);
+        memcpy(parameterDigest.data(), &vchDigest[0], 32);
+    }
+
+    std::vector<PrivacyVNextPrefixOutput> outputs(1);
+    outputs[0].owner = cn.owner;
+    outputs[0].commitment = cn.commitment;
+    outputs[0].noteEphemeral = cn.noteEphemeral;
+    outputs[0].tweakEphemeral = cn.tweakEphemeral;
+    outputs[0].vchRecipientCiphertext = cn.vchRecipientCiphertext;
+    outputs[0].vchOutgoingCiphertext = cn.vchOutgoingCiphertext;
+    outputs[0].nAmount = cn.nAmount;
+    outputs[0].mask = cn.r;
+
+    const uint8_t nNetwork = PrivacyVNextLocalNetworkId();
+    PrivacyVNextDigest genesis = CNUint256ToDigest(GetGenesisBlockHash());
+    if (pFeeRecipient)
+    {
+        if (!pFeeOutgoing || nFee <= 0 || !MoneyRange(nFee))
+        {
+            error = "IV5 fee output is out of range";
+            return false;
+        }
+        PrivacyVNextDigest inputContext;
+        if (!DerivePrivacyVNextInputContext(iv5::NOTE_SHIELD, CNUint256ToDigest(binding),
+                                            std::vector<PrivacyVNextDigest>(), inputContext, error))
+            return false;
+        PrivacyVNextDigest noteEphemeral, tweakEphemeral, y, mask;
+        if (!RandomScalar(noteEphemeral, error) || !RandomScalar(tweakEphemeral, error) ||
+            !RandomScalar(y, error) || !RandomScalar(mask, error))
+            return false;
+        PrivacyVNextEncryptedOutput encrypted;
+        const bool fEncrypted = EncryptPrivacyVNextNote(
+            nNetwork, pFeeRecipient->recipient.nAddressType, 1, genesis,
+            pFeeRecipient->recipient.spendPublic, pFeeRecipient->recipient.viewPublic,
+            *pFeeOutgoing, noteEphemeral, tweakEphemeral, (uint64_t)nFee, y, mask,
+            inputContext, encrypted, error);
+        OPENSSL_cleanse(noteEphemeral.data(), noteEphemeral.size());
+        OPENSSL_cleanse(tweakEphemeral.data(), tweakEphemeral.size());
+        OPENSSL_cleanse(y.data(), y.size());
+        if (!fEncrypted) return false;
+        PrivacyVNextPrefixOutput fee;
+        fee.owner = encrypted.leaf.owner;
+        fee.commitment = encrypted.leaf.commitment;
+        fee.noteEphemeral = encrypted.noteEphemeral;
+        fee.tweakEphemeral = encrypted.tweakEphemeral;
+        fee.vchRecipientCiphertext = encrypted.vchRecipientCiphertext;
+        fee.vchOutgoingCiphertext = encrypted.vchOutgoingCiphertext;
+        fee.nAmount = (uint64_t)nFee;
+        fee.mask = mask;
+        outputs.push_back(fee);
+    }
+    if (!BuildPrivacyVNextPreparedCoinbasePayload(nNetwork, genesis, parameterDigest, root, nTreeSize,
+                                                  CNUint256ToDigest(binding), outputs, payload, error))
+        return false;
+    if (payload.size() != CNCoinbasePayloadSize(outputs.size()))
+    {
+        payload.clear();
+        error = "coinbase payout payload size is not the fixed shape";
+        return false;
+    }
+    return true;
 }
 
 // Applies the blocks above base (an ancestor of parent) up to parent; with no usable
@@ -10948,6 +11657,7 @@ static bool ReplayCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeS
                 decodeFailure = true;
                 return error("ReplayCNPayeeState() : payload at %d undecodable", p->nHeight);
             }
+        FinishCNPayeeBlock(state, p->nHeight, pundo);
         if (!fUndo) continue;
         if (!backfill)
         {
@@ -11027,6 +11737,9 @@ static void ApplyCNPayeeUndo(CCNPayeeState& state, const CCNPayeeUndo& undo)
     for (const auto& entry : undo.previousShielded)
         if (entry.second.height < 0) state.shielded.erase(entry.first);
         else state.shielded[entry.first] = entry.second;
+    for (const auto& entry : undo.previousPublications)
+        if (entry.second.height < 0) state.publications.erase(entry.first);
+        else state.publications[entry.first] = entry.second;
 }
 
 bool UndoCNPayeeState(CTxDB& txdb, const CBlockIndex* index)
@@ -11207,6 +11920,15 @@ MergedTxResult CheckMergedPrivacyVNext(CTxDB& txdb, const CTransaction& tx, CBlo
     for (const uint256& k : vAttested)
         if (acc.setSpentKeyImages.count(k) || setOwnSpent.count(k))
             return MERGED_TX_SKIPPED;
+    if (!vAttested.empty() && IsCNPayeeActiveAtHeight(pindex->nHeight))
+    {
+        CCNPayeeState payeeState;
+        bool fBindingLocal = false;
+        if (!LoadCNPayeeState(txdb, pindex->pprev, payeeState))
+            return MERGED_TX_LOCAL_ERROR;
+        if (!CheckCNPayoutAttestation(payeeState, effects, pindex->nHeight, fBindingLocal, strError))
+            return fBindingLocal ? MERGED_TX_LOCAL_ERROR : MERGED_TX_SKIPPED;
+    }
 
     bool fLocal = false, fUnavailable = false;
     if (!ValidatePrivacyVNextFinalizedContext(txdb, pindex, pindex->nHeight, effects,
@@ -12060,10 +12782,12 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
     }
 
     CCNPayeeState payeeState;
-    CScript deterministicPayee;
+    CCNPayeeSelection cnWinner;
     const bool fCNPayee = IsCNPayeeActiveAtHeight(pindex->nHeight);
     if (fCNPayee)
     {
+        if (!LoadCNPayeeState(txdb, pindex->pprev, payeeState))
+            return TransientFailure(error("ConnectBlock() : CN payee state unavailable"));
         std::set<uint256> spent, attested;
         std::vector<const CTransaction*> transactions;
         for (const CTransaction& tx : mergeset.vAcceptedTx) transactions.push_back(&tx);
@@ -12094,11 +12818,20 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                     return DoS(100, error("ConnectBlock() : IV5 attestation and spend in the same block"));
                 attested.insert(key);
             }
+            std::string strBindingError;
+            bool fBindingLocal = false;
+            if (!CheckCNPayoutAttestation(payeeState, effects, pindex->nHeight, fBindingLocal,
+                                          strBindingError))
+            {
+                if (fBindingLocal)
+                    return TransientFailure(error("ConnectBlock() : %s", strBindingError.c_str()));
+                return DoS(100, error("ConnectBlock() : %s", strBindingError.c_str()));
+            }
         }
-        if (!LoadCNPayeeState(txdb, pindex->pprev, payeeState))
-            return TransientFailure(error("ConnectBlock() : CN payee state unavailable"));
-        SelectCNPayee(payeeState, pindex->nHeight - 1, GetCNPayeeSeed(pindex->pprev), deterministicPayee);
+        SelectCNPayee(payeeState, pindex->nHeight - 1, GetCNPayeeSeed(pindex->pprev), cnWinner);
     }
+    // A capsule winner is paid inside the coinbase payload, never by a transparent output.
+    const bool fCNCapsule = fCNPayee && cnWinner.kind == CN_PAYEE_CAPSULE;
 
     std::vector<CFinalityVote> vFinalityVotes;
     FinalityEnvelopeDecodeResult voteEnvelopeFailure = FINALITY_ENVELOPE_NO_MATCH;
@@ -12627,6 +13360,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
     // fees, and the transparent allowance drops the same sum. This equality is the only
     // thing backing the note.
     const bool fIV5FeeNoteFork = IsIV5FeeNoteActiveAtHeight(pindex->nHeight);
+    PrivacyVNextStateEffects coinbaseEffects;
     if (vtx[0].IsPrivacyVNext())
     {
         if (!fIV5FeeNoteFork)
@@ -12644,7 +13378,6 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                                   "fee note's disclosure mask %d",
                                   (int)iv5::COINBASE_FEE_NOTE_DISCLOSURE_MASK));
 
-        PrivacyVNextStateEffects coinbaseEffects;
         const PrivacyVNextPayloadValidation coinbaseValidation =
             ExtractPrivacyVNextPayloadEffects(
                 static_cast<uint32_t>(vtx[0].nVersion),
@@ -12664,12 +13397,16 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
             return DoS(100, error("ConnectBlock() : coinbase IV5 payload spends notes"));
         if (coinbaseEffects.nFee != 0)
             return DoS(100, error("ConnectBlock() : coinbase IV5 payload charges a fee"));
-        if (nIV5FeeSum <= 0)
-            return DoS(100, error("ConnectBlock() : coinbase IV5 note in a block with no IV5 fees"));
-        if (coinbaseEffects.nTransparentValueBalance != nIV5FeeSum)
-            return DoS(100, error("ConnectBlock() : coinbase IV5 note declares %" PRId64
-                                  " against a block IV5 fee sum of %" PRId64,
-                                  coinbaseEffects.nTransparentValueBalance, nIV5FeeSum));
+        // A capsule winner's payload is judged once its payment is known.
+        if (!fCNCapsule || !IsProofOfWork())
+        {
+            if (nIV5FeeSum <= 0)
+                return DoS(100, error("ConnectBlock() : coinbase IV5 note in a block with no IV5 fees"));
+            if (coinbaseEffects.nTransparentValueBalance != nIV5FeeSum)
+                return DoS(100, error("ConnectBlock() : coinbase IV5 note declares %" PRId64
+                                      " against a block IV5 fee sum of %" PRId64,
+                                      coinbaseEffects.nTransparentValueBalance, nIV5FeeSum));
+        }
     }
 
     if (IsProofOfWork())
@@ -12771,17 +13508,49 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
             }
         }
 
-        if (fCNPayee &&
-            !CheckCNPayeePayment(pindex->nHeight, vtx[0], deterministicPayee,
-                CBlockSubsidySplit::CollateralnodeShareOfBase(
-                    FinalityCollateralnodePaymentBase(nAllowedCoinbase, nFinalityRewardOut)),
-                vPayeeReserved))
+        const int64_t nCNPayment = fCNPayee
+            ? CBlockSubsidySplit::CollateralnodeShareOfBase(
+                  FinalityCollateralnodePaymentBase(nAllowedCoinbase, nFinalityRewardOut))
+            : 0;
+        int64_t nTransparentCoinbaseCap = nAllowedCoinbase;
+        if (fCNCapsule && nCNPayment > 0)
+        {
+            if (!MoneyRange(nCNPayment) || nCNPayment > nAllowedCoinbase)
+                return DoS(100, error("ConnectBlock() : shielded CN payment %" PRId64 " exceeds the allowance %" PRId64,
+                                      nCNPayment, nAllowedCoinbase));
+            if (!vtx[0].IsPrivacyVNext())
+                return DoS(100, error("ConnectBlock() : coinbase omits the shielded CN payment"));
+            std::string strCNError;
+            bool fCNLocalFailure = false;
+            if (!CheckCNCapsulePayment(vtx[0], coinbaseEffects, cnWinner, pindex->pprev->GetBlockHash(),
+                                       pindex->nHeight, nCNPayment, nIV5FeeSum, fCNLocalFailure,
+                                       strCNError))
+            {
+                if (fCNLocalFailure)
+                    return TransientFailure(error("ConnectBlock() : shielded CN payment check failed locally: %s",
+                                                  strCNError.c_str()));
+                return DoS(100, error("ConnectBlock() : shielded CN payment invalid: %s", strCNError.c_str()));
+            }
+            // The pool output is the payment; the transparent claim shrinks by it.
+            nTransparentCoinbaseCap = nAllowedCoinbase - nCNPayment;
+        }
+        else if (fCNCapsule && vtx[0].IsPrivacyVNext())
+        {
+            if (nIV5FeeSum <= 0)
+                return DoS(100, error("ConnectBlock() : coinbase IV5 note in a block with no IV5 fees"));
+            if (coinbaseEffects.nTransparentValueBalance != nIV5FeeSum)
+                return DoS(100, error("ConnectBlock() : coinbase IV5 note declares %" PRId64
+                                      " against a block IV5 fee sum of %" PRId64,
+                                      coinbaseEffects.nTransparentValueBalance, nIV5FeeSum));
+        }
+        if (fCNPayee && cnWinner.kind == CN_PAYEE_TRANSPARENT &&
+            !CheckCNPayeePayment(pindex->nHeight, vtx[0], cnWinner.script, nCNPayment, vPayeeReserved))
             return DoS(100, error("ConnectBlock() : deterministic collateralnode payment missing or wrong"));
 
-        if (vtx[0].GetValueOut() > nAllowedCoinbase)
+        if (vtx[0].GetValueOut() > nTransparentCoinbaseCap)
             return DoS(50, error("ConnectBlock() : coinbase reward exceeded (actual=%" PRId64" vs calculated=%" PRId64")",
                    vtx[0].GetValueOut(),
-                   nAllowedCoinbase));
+                   nTransparentCoinbaseCap));
 
         // Block-level value conservation: no combination of per-tx exemptions
         // may create value beyond the coinbase allowance. nValueIn/nValueOut
@@ -14015,6 +14784,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
         for (const CTransaction& tx : activeBlock.vtx)
             if (!ApplyCNPayeeTx(payeeState, tx, pindex->nHeight, &undo))
                 return TransientFailure(error("ConnectBlock() : collateral payload undecodable"));
+        FinishCNPayeeBlock(payeeState, pindex->nHeight, &undo);
         payeeState.hashTip = pindex->GetBlockHash();
         if (!txdb.WriteCNPayeeState(payeeState) ||
             !txdb.WriteCNPayeeUndo(payeeState.hashTip, undo))
@@ -16267,6 +17037,47 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                        vStaleAnchors[i].GetHash().ToString().substr(0,10).c_str(),
                        nBestHeight + 1);
                 mempool.remove(vStaleAnchors[i]);
+            }
+        }
+
+        // A capsule indexed after an attestation was pooled can name another collateral.
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1))
+        {
+            std::vector<CTransaction> vMismatched;
+            CCNPayeeState payeeState;
+            bool fPayeeStateLoaded = false, fPayeeStateFailed = false;
+            {
+                LOCK(mempool.cs);
+                for (std::map<uint256, std::vector<uint256> >::const_iterator att =
+                         mempool.mapPrivacyVNextTxAttestations.begin();
+                     att != mempool.mapPrivacyVNextTxAttestations.end() && !fPayeeStateFailed;
+                     ++att)
+                {
+                    const std::map<uint256, CTransaction>::const_iterator it =
+                        mempool.mapTx.find(att->first);
+                    if (it == mempool.mapTx.end() || att->second.empty())
+                        continue;
+                    if (!fPayeeStateLoaded)
+                    {
+                        fPayeeStateFailed = !LoadCNPayeeState(txdb, pindexBest, payeeState,
+                                                              CN_PAYEE_MEMPOOL_MAX_REPLAY);
+                        fPayeeStateLoaded = !fPayeeStateFailed;
+                        if (fPayeeStateFailed) continue;
+                    }
+                    std::string strBindingError;
+                    bool fBindingLocal = false;
+                    if (!CheckCNPayoutAttestationTx(payeeState, it->second, nBestHeight + 1,
+                                                    strBindingError, &fBindingLocal) &&
+                        !fBindingLocal)
+                        vMismatched.push_back(it->second);
+                }
+            }
+            for (size_t i = 0; i < vMismatched.size(); ++i)
+            {
+                printf("SetBestChain: evicting IV5 attestation %s, its capsule names "
+                       "another collateral\n",
+                       vMismatched[i].GetHash().ToString().substr(0,10).c_str());
+                mempool.remove(vMismatched[i]);
             }
         }
 

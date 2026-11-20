@@ -479,24 +479,24 @@ public:
     bool TxnBegin();
     TxDBReadStatus ReadCNPayeeState(CCNPayeeState& state)
     {
-        return ReadExactStatus(std::string("cnPayee3state"), state);
+        return ReadExactStatus(std::string("cnPayee4state"), state);
     }
     bool WriteCNPayeeState(const CCNPayeeState& state)
     {
-        return Write(std::string("cnPayee3state"), state);
+        return Write(std::string("cnPayee4state"), state);
     }
-    bool EraseCNPayeeState() { return Erase(std::string("cnPayee3state")); }
+    bool EraseCNPayeeState() { return Erase(std::string("cnPayee4state")); }
     bool ReadCNPayeeUndo(const uint256& hash, CCNPayeeUndo& undo)
     {
-        return ReadExact(std::make_pair(std::string("cnPayee3undo"), hash), undo);
+        return ReadExact(std::make_pair(std::string("cnPayee4undo"), hash), undo);
     }
     bool WriteCNPayeeUndo(const uint256& hash, const CCNPayeeUndo& undo)
     {
-        return Write(std::make_pair(std::string("cnPayee3undo"), hash), undo);
+        return Write(std::make_pair(std::string("cnPayee4undo"), hash), undo);
     }
     bool EraseCNPayeeUndo(const uint256& hash)
     {
-        return Erase(std::make_pair(std::string("cnPayee3undo"), hash));
+        return Erase(std::make_pair(std::string("cnPayee4undo"), hash));
     }
     bool TxnCommit(bool fSync = false);
     bool IsTxnActive() const { return activeBatch != NULL; }

@@ -44,10 +44,9 @@ Registrations can confirm before the fork. Historical blocks keep their payment
 rules; valid registrations are collected during replay from genesis, and invalid
 pre-fork records are ignored. Spending the collateral removes its eligibility.
 
-Shielded CN registration also starts at **9,190,000**. A wallet can build its
-attestation when the next block is at or above that height. Earlier ICNS
-attestations never enter the CN payee state and permanently consume their key
-image, so the wallet refuses to build them before that point.
+Shielded CN registration also starts at **9,190,000**. Rewards are paid as a
+shielded note inside the coinbase IV5 payload, never to a transparent address.
+ICNS v1 (transparent payout key) attestations are never eligible.
 
 1. Encrypt and unlock the wallet, create or restore its IV5 seed, and prepare an
    older shielded self-transfer note of exactly **25,000 INN**. Keep its seed
@@ -55,13 +54,17 @@ image, so the wallet refuses to build them before that point.
    candidates. A fresh shield or move can link the registration by amount and
    timing; the wallet imposes a seed-derived migration delay.
 2. Run `collateralnode registershielded [txhash:index]` to inspect the candidate,
-   its earliest attestation height and privacy information. Add `confirm` to
-   broadcast. The wallet reserves a fresh transparent payout key. No CN
-   announcement or endpoint is required for deterministic selection.
-3. Check `collateralnode statusshielded [keyimage]`. The attestation must be
-   confirmed and at least 100 blocks behind the payment block's parent. An
-   attestation confirmed at height H can first be selected for H + 101; one
-   confirmed at the fork can first receive payment at **9,190,101**.
+   then add `confirm`. The wallet holds the note, builds a 345-byte payout
+   capsule to a fresh IV5 receiving address, checks that it opens it again, and
+   publishes it in a fee-paying private stamp. After 100 confirmations of that
+   publication and the migration delay, the wallet submits the attestation that
+   binds the capsule to the note's key image. The periodic CN loop does this;
+   `collateralnode advanceshielded <keyimage>` does it now.
+3. Check `collateralnode statusshielded [keyimage]`. An attestation confirmed at
+   height H can first be selected for H + 101. Each reward is output 0 of the
+   coinbase payload with its amount disclosed; the wallet derives the note's
+   spend key from the capsule and credits it. A reward spends through the
+   ordinary private path once its anchor is mature.
 4. Use `collateralnode retireshielded <keyimage>` to retire the CN with one
    atomic self-transfer of its collateral note. The spend removes eligibility
    in that block; the block's payment still uses its parent state.
@@ -69,12 +72,17 @@ image, so the wallet refuses to build them before that point.
 Visible and shielded candidates compete for the same deterministic payment.
 Both use a seed from 80 blocks behind the parent, clamped to genesis. Eligibility
 and removals use the parent state. `collateralnode current` and `winners` show
-shielded selections as well as visible ones.
+shielded selections as well as visible ones. Pools must use the template's
+`coinbasetxn` when it is present, passing `payoutscript` in the request.
 
-The collateral note and its funding path stay hidden. The permanent key image K,
-its transparent payout address, registration, rewards and eventual exit are
-publicly linked. A key image can be attested only once. Changing payee requires
-a self-transfer and a new attestation. Finality voting, mixing and ordinary
-transfers exclude live collateral, including after seed restoration without a
-local registration record. Finality voting spends and reissues its input, so it
-cannot use CN collateral while the registration remains live.
+From the fork every note spend anchors to an epoch that ended at least the
+coinbase maturity (65 blocks) before its block, and a note finality vote is
+valid from 64 blocks after its boundary. This keeps shielded rewards as mature
+as transparent ones when spent.
+
+The collateral note, its funding path and the reward address stay hidden. The
+permanent key image K, its capsule, every reward leaf and amount, and its
+eventual exit are publicly linked. A key image can be attested only once.
+Finality voting, mixing and ordinary transfers exclude live collateral,
+including after seed restoration without a local registration record. A seed
+restore rescans capsule publications and recovers every reward.

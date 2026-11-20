@@ -2762,10 +2762,13 @@ namespace
 bool CombinePrivacyVNextPoints(
     const std::vector<PrivacyVNextCombineTerm>& vTerms,
     PrivacyVNextDigest& pointOut,
-    std::string& error)
+    std::string& error,
+    bool* pfLocalFailure)
 {
     error.clear();
     pointOut.fill(0);
+    if (pfLocalFailure)
+        *pfLocalFailure = false;
 
     PrivacyVNextDigest zero;
     zero.fill(0);
@@ -2817,6 +2820,9 @@ bool CombinePrivacyVNextPoints(
             &request[0], request.size(), &response[0], response.size(), &written);
         if (rc != INNOVA_PRIVACY_VNEXT_VALID || written != response.size())
         {
+            if (pfLocalFailure)
+                *pfLocalFailure = rc == INNOVA_PRIVACY_VNEXT_INTERNAL_LOCAL_STATE_FAILURE ||
+                                  rc == INNOVA_PRIVACY_VNEXT_VALID;
             error = ResultError("IV5 point combination", rc);
             return false;
         }

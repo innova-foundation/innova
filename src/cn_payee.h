@@ -40,50 +40,146 @@ struct CCNPayeeCoin
 };
 
 typedef std::map<COutPoint, CCNPayeeCoin> CNPayeeCoins;
+
+// ICNP payout capsule: an encrypted IV5 receiving template, fixed 345 bytes.
+static const size_t CN_PAYOUT_CAPSULE_BYTES = 345;
+static const size_t CN_PAYOUT_CAPSULE_SCRIPT_BYTES = 349;
+static const size_t CN_PAYOUT_CIPHERTEXT_BYTES = 177;
+static const uint8_t CN_PAYOUT_CAPSULE_VERSION = 1;
+static const uint8_t CN_PAYOUT_KIND_ATTESTED = 0;
+static const uint8_t CN_PAYOUT_KIND_VISIBLE = 1;
+// A publication authorizes an attestation for this many blocks after its carrier.
+static const int CN_PAYOUT_PUBLICATION_LIFETIME = 2000;
+static_assert(CN_PAYOUT_PUBLICATION_LIFETIME > 2 * CN_PAYEE_MIN_DEPTH,
+              "a publication must outlive the wallet's confirmation wait");
+
+struct CCNPayoutCapsule
+{
+    uint8_t nNetwork;
+    uint8_t nAddressType;
+    uint8_t nKind;
+    uint256 id;
+    uint256 nonce;
+    PrivacyVNextDigest owner;
+    PrivacyVNextDigest noteEphemeral;
+    PrivacyVNextDigest tweakEphemeral;
+    std::vector<unsigned char> vchCiphertext;
+
+    CCNPayoutCapsule() : nNetwork(0), nAddressType(0), nKind(0)
+    {
+        owner.fill(0);
+        noteEphemeral.fill(0);
+        tweakEphemeral.fill(0);
+    }
+    std::vector<unsigned char> Encode() const;
+};
+
+enum CNPayoutDecode { CN_PAYOUT_NONE, CN_PAYOUT_INVALID, CN_PAYOUT_VALID, CN_PAYOUT_LOCAL_FAILURE };
+CScript CNPayoutCapsuleScript(const std::vector<unsigned char>& capsule);
+// Exact framing only: a single minimal push of 345 bytes after OP_RETURN.
+CNPayoutDecode ReadCNPayoutCapsuleScript(const CScript& script, std::vector<unsigned char>& capsule);
+// Every field rule; points are checked by the IV5 library.
+CNPayoutDecode DecodeCNPayoutCapsule(const std::vector<unsigned char>& bytes, CCNPayoutCapsule& capsule);
+uint256 CNPayoutDescriptor(const std::vector<unsigned char>& capsule);
+uint256 CNPayoutTemplateContext(const CCNPayoutCapsule& capsule);
+uint256 CNPayoutVisibleId(const COutPoint& collateral);
+
+struct CCNPayoutPublication
+{
+    int height = -1;
+    uint256 txid;
+    std::vector<unsigned char> capsule;
+    IMPLEMENT_SERIALIZE(READWRITE(height); READWRITE(txid); READWRITE(capsule);)
+    bool operator==(const CCNPayoutPublication& other) const
+    {
+        return height == other.height && txid == other.txid && capsule == other.capsule;
+    }
+};
+typedef std::map<uint256, CCNPayoutPublication> CNPayoutPublications;
+
+// Keyed by collateral key image; the capsule is the authorized destination.
 struct CCNShieldedPayee
 {
     int height = -1;
-    CScript script;
-    IMPLEMENT_SERIALIZE(READWRITE(height); READWRITE(script);)
+    uint256 descriptor;
+    std::vector<unsigned char> capsule;
+    IMPLEMENT_SERIALIZE(READWRITE(height); READWRITE(descriptor); READWRITE(capsule);)
     bool operator==(const CCNShieldedPayee& other) const
     {
-        return height == other.height && script == other.script;
+        return height == other.height && descriptor == other.descriptor && capsule == other.capsule;
     }
 };
 typedef std::map<uint256, CCNShieldedPayee> CNShieldedPayees;
-// ICNS v1: magic, version, P2PKH type, key ID, six zero bytes.
-uint256 CNShieldedRegistrationContext(const CKeyID& key);
-bool DecodeCNShieldedRegistrationContext(const uint256& context, CKeyID& key);
 
 struct CCNPayeeState
 {
     uint256 hashTip;
     CNPayeeCoins coins;
     CNShieldedPayees shielded;
-    IMPLEMENT_SERIALIZE(READWRITE(hashTip); READWRITE(coins); READWRITE(shielded);)
+    CNPayoutPublications publications;
+    IMPLEMENT_SERIALIZE(READWRITE(hashTip); READWRITE(coins); READWRITE(shielded); READWRITE(publications);)
 };
 
-// A negative height restores an absent output.
+// A negative height restores an absent entry.
 struct CCNPayeeUndo
 {
     CNPayeeCoins previous;
     CNShieldedPayees previousShielded;
-    IMPLEMENT_SERIALIZE(READWRITE(previous); READWRITE(previousShielded);)
+    CNPayoutPublications previousPublications;
+    IMPLEMENT_SERIALIZE(READWRITE(previous); READWRITE(previousShielded); READWRITE(previousPublications);)
 };
 
+// ICNS v1 (P2PKH payout context). Recognized only to report it ineligible; it never
+// registers a CN.
+uint256 CNShieldedRegistrationContext(const CKeyID& key);
+bool DecodeCNShieldedRegistrationContext(const uint256& context, CKeyID& key);
+
+// A publication usable by an attestation carried at nHeight, or NULL.
+const CCNPayoutPublication* FindCNPayoutPublication(const CCNPayeeState& state,
+                                                    const uint256& descriptor, int nHeight);
+// From F a known capsule may only bind its own attested key image.
+bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
+                              int nHeight, bool& fLocalFailure, std::string& error);
+// The same check on a transaction's own payload.
+bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,
+                                std::string& error, bool* pfLocalFailure = NULL);
+// Whether an output-only IV5 transaction is a canonical capsule publication.
+bool IsCNPayoutPublicationShape(const CTransaction& tx, std::vector<unsigned char>* pCapsule = NULL);
+
 bool CheckCNRegistrationTx(const CCNPayeeState& state, const CTransaction& tx);
-struct PrivacyVNextStateEffects;
-void ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
+// False only for a payload that cannot be decoded or a local IV5 failure.
+bool ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
                                  int nHeight, CCNPayeeUndo* undo = NULL);
 bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
                     CCNPayeeUndo* undo = NULL);
+// Expires unregistered publications once a block's transactions are applied.
+void FinishCNPayeeBlock(CCNPayeeState& state, int nHeight, CCNPayeeUndo* undo = NULL);
 static const int CN_PAYEE_SEED_LAG = 80;
 static_assert(CN_PAYEE_SEED_LAG >= DAG_MERGE_DEPTH && CN_PAYEE_SEED_LAG < CN_PAYEE_MIN_DEPTH,
               "CN payee seed must lag merges and precede eligibility");
 uint256 GetCNPayeeSeed(const CBlockIndex* parent);
+enum CNPayeeKind { CN_PAYEE_ABSENT, CN_PAYEE_TRANSPARENT, CN_PAYEE_CAPSULE };
+struct CCNPayeeSelection
+{
+    CNPayeeKind kind = CN_PAYEE_ABSENT;
+    CScript script;
+    uint8_t nCNKind = 0;
+    uint256 id;
+    uint256 descriptor;
+    std::vector<unsigned char> capsule;
+};
 bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256& seed,
-                    CScript& payee,
-                    uint256* pShieldedKeyImage = NULL);
+                   CCNPayeeSelection& winner);
+// Script view of the winner: empty for a capsule winner, whose key image is reported.
+inline bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const uint256& seed,
+                          CScript& payee, uint256* pShieldedKeyImage = NULL)
+{
+    CCNPayeeSelection winner;
+    const bool found = SelectCNPayee(state, nParentHeight, seed, winner);
+    payee = winner.script;
+    if (pShieldedKeyImage) *pShieldedKeyImage = winner.kind == CN_PAYEE_CAPSULE ? winner.id : uint256(0);
+    return found;
+}
 // nMaxReplay bounds the blocks replayed from the nearest cached state; -1 is unbounded.
 static const int CN_PAYEE_MEMPOOL_MAX_REPLAY = 100;
 bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
@@ -103,5 +199,74 @@ void RetryCNRegistrations();
 
 bool CheckCNPayeePayment(int nHeight, const CTransaction& reward, const CScript& payee,
                          int64_t nPayment, const std::vector<CTxOut>& reserved);
+
+// Capsule reward output. s and r are public; the copied ciphertext still opens only
+// the registration template under its own context Q, never this output.
+struct CCNPayoutOutput
+{
+    uint32_t nCounter;
+    uint64_t nAmount;
+    PrivacyVNextDigest s;
+    PrivacyVNextDigest r;
+    PrivacyVNextDigest owner;
+    PrivacyVNextDigest commitment;
+    PrivacyVNextDigest noteEphemeral;
+    PrivacyVNextDigest tweakEphemeral;
+    std::vector<unsigned char> vchRecipientCiphertext;
+    std::vector<unsigned char> vchOutgoingCiphertext;
+
+    CCNPayoutOutput() : nCounter(0), nAmount(0)
+    {
+        s.fill(0); r.fill(0); owner.fill(0); commitment.fill(0);
+        noteEphemeral.fill(0); tweakEphemeral.fill(0);
+    }
+};
+uint256 CNPayoutRewardContext(const uint256& hashParent, int nHeight, uint8_t nKind,
+                              const uint256& id, const uint256& descriptor, const uint256& binding);
+// fLocalFailure marks an IV5 library failure; otherwise false means no counter works.
+bool DeriveCNPayoutOutput(const CCNPayoutCapsule& capsule, const uint256& descriptor,
+                          const uint256& hashParent, int nHeight, const uint256& binding,
+                          int64_t nAmount, CCNPayoutOutput& out, bool& fLocalFailure,
+                          std::string& error);
+
+// One output of a verified op-0 mask-3 prefix, as it is framed.
+struct CPrivacyVNextOutputRecord
+{
+    PrivacyVNextDigest owner;
+    PrivacyVNextDigest commitment;
+    PrivacyVNextDigest noteEphemeral;
+    PrivacyVNextDigest tweakEphemeral;
+    std::vector<unsigned char> vchRecipientCiphertext;
+    std::vector<unsigned char> vchOutgoingCiphertext;
+    uint64_t nAmount;
+    PrivacyVNextDigest mask;
+
+    CPrivacyVNextOutputRecord() : nAmount(0)
+    {
+        owner.fill(0); commitment.fill(0); noteEphemeral.fill(0);
+        tweakEphemeral.fill(0); mask.fill(0);
+    }
+};
+// Bounded projection of an already verified schema-1 op-0 mask-3 output-only prefix.
+bool ProjectPrivacyVNextCoinbasePrefix(const std::vector<unsigned char>& payload,
+                                       std::vector<CPrivacyVNextOutputRecord>& outputs);
+
+// The capsule leg of a coinbase. A positive payment needs output 0 to equal the
+// derived output and an optional output 1 to claim every IV5 fee.
+bool CheckCNCapsulePayment(const CTransaction& coinbase, const PrivacyVNextStateEffects& effects,
+                           const CCNPayeeSelection& winner, const uint256& hashParent,
+                           int nHeight, int64_t nPayment, int64_t nIV5FeeSum,
+                           bool& fLocalFailure, std::string& error);
+
+// Exact serialized payload length of a coinbase payout with one or two outputs.
+size_t CNCoinbasePayloadSize(size_t nOutputs);
+struct PrivacyVNextNewOutput;
+// Builds the coinbase payload against its final transparent side. The fee output is
+// optional; the CN output needs no wallet.
+bool BuildCNCoinbasePayload(const CTransaction& coinbase, const CBlockIndex* pindexPrev,
+                            const CCNPayeeSelection& winner, int64_t nPayment,
+                            int64_t nFee, const PrivacyVNextNewOutput* pFeeRecipient,
+                            const PrivacyVNextDigest* pFeeOutgoing,
+                            std::vector<unsigned char>& payload, std::string& error);
 
 #endif

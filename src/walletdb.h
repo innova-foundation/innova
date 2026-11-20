@@ -516,6 +516,24 @@ public:
                      record, true);
     }
 
+    bool WritePrivacyVNextCNCapsule(const CPrivacyVNextCNCapsule& capsule)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("iv5cncap"), capsule.descriptor), capsule, true);
+    }
+
+    bool WritePrivacyVNextCNReceipt(const uint256& txhash, const CPrivacyVNextCNReceipt& receipt)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("iv5cnpay"), txhash), receipt, true);
+    }
+
+    bool ErasePrivacyVNextCNReceipt(const uint256& txhash)
+    {
+        nWalletDBUpdated++;
+        return Erase(std::make_pair(std::string("iv5cnpay"), txhash));
+    }
+
     bool ErasePrivacyVNextCollateral(const uint256& keyImage)
     {
         nWalletDBUpdated++;

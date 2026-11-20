@@ -17,6 +17,7 @@
 #include "../privacy_vnext_ffi.h"
 #include "../privacy_vnext_store.h"
 #include "../txdb.h"
+#include "cn_capsule_test_util.h"
 
 #include <algorithm>
 
@@ -1926,7 +1927,7 @@ BOOST_AUTO_TEST_CASE(icns_spend_then_attest_check_and_connect_match)
     BOOST_REQUIRE(txdb.TxnAbort());
 }
 
-BOOST_AUTO_TEST_CASE(icns_attest_then_spend_has_no_live_payee)
+BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
 {
     LOCK(cs_main);
     struct Fork
@@ -1939,35 +1940,164 @@ BOOST_AUTO_TEST_CASE(icns_attest_then_spend_has_no_live_payee)
     FundedNote note;
     std::string error;
     BOOST_REQUIRE_MESSAGE(FundNote(txdb, 0x72, kTier, note, error), error);
-    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(0x73)));
-    PrivacyVNextDigest registration;
-    std::copy(context.begin(), context.end(), registration.begin());
     std::vector<unsigned char> payload;
     PrivacyVNextDigest image;
+    // The key image is the note's; a first build learns it.
+    BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextCollateralAttestationPayload(
+        LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
+        NoTransparentSide(), CollateralDigest(0x73), note.spend, payload, image, error), error);
+    const uint256 key = AsUint256(image);
+
+    std::vector<unsigned char> capsule, foreign;
+    PrivacyVNextDerivedKeys capsuleKeys, foreignKeys;
+    BOOST_REQUIRE_MESSAGE(MakeTestCNCapsule(key, 0x74, CN_PAYOUT_KIND_ATTESTED, capsule, capsuleKeys, error), error);
+    BOOST_REQUIRE(MakeTestCNCapsule(uint256(0x75), 0x75, CN_PAYOUT_KIND_ATTESTED, foreign, foreignKeys, error));
+    CCNPayeeState state;
+    CCNPayoutPublication publication;
+    publication.height = 900;
+    publication.txid = uint256(901);
+    publication.capsule = capsule;
+    state.publications[CNPayoutDescriptor(capsule)] = publication;
+    publication.capsule = foreign;
+    state.publications[CNPayoutDescriptor(foreign)] = publication;
+
+    // A capsule naming another collateral is refused and registers nothing.
+    const uint256 foreignContext = CNPayoutDescriptor(foreign);
+    PrivacyVNextDigest registration;
+    std::copy(foreignContext.begin(), foreignContext.end(), registration.begin());
+    BOOST_REQUIRE(BuildPrivacyVNextCollateralAttestationPayload(
+        LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
+        NoTransparentSide(), registration, note.spend, payload, image, error));
+    PrivacyVNextStateEffects effects;
+    BOOST_REQUIRE(ExtractPrivacyVNextPayloadEffects(INNOVA_PRIVACY_VNEXT_TRANSACTION_VERSION, payload,
+                                                    effects).IsValid());
+    bool fLocal = false;
+    BOOST_CHECK(!CheckCNPayoutAttestation(state, effects, 1000, fLocal, error));
+    BOOST_CHECK(!fLocal);
+    // The miner and mempool eviction check the transaction the same way.
+    const CTransaction foreignAttest = CarryingTx(payload, 1500000089);
+    fLocal = true;
+    BOOST_CHECK(!CheckCNPayoutAttestationTx(state, foreignAttest, 1000, error, &fLocal));
+    BOOST_CHECK(!fLocal);
+    BOOST_CHECK(CheckCNPayoutAttestationTx(state, foreignAttest, 99, error, &fLocal));
+    // Accepted before the capsule was indexed.
+    BOOST_CHECK(CheckCNPayoutAttestationTx(CCNPayeeState(), foreignAttest, 1000, error, &fLocal));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, CarryingTx(payload, 1500000089), 1000));
+    BOOST_CHECK(state.shielded.empty());
+
+    // ICNS v1 is an ordinary attestation, never a registration.
+    const uint256 legacy = CNShieldedRegistrationContext(CKeyID(uint160(0x73)));
+    std::copy(legacy.begin(), legacy.end(), registration.begin());
+    BOOST_REQUIRE(BuildPrivacyVNextCollateralAttestationPayload(
+        LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
+        NoTransparentSide(), registration, note.spend, payload, image, error));
+    BOOST_REQUIRE(ApplyCNPayeeTx(state, CarryingTx(payload, 1500000089), 1000));
+    BOOST_CHECK(state.shielded.empty());
+
+    const uint256 context = CNPayoutDescriptor(capsule);
+    std::copy(context.begin(), context.end(), registration.begin());
     BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextCollateralAttestationPayload(
         LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
         NoTransparentSide(), registration, note.spend, payload, image, error), error);
     const CTransaction attest = CarryingTx(payload, 1500000090);
-    PrivacyVNextStateEffects effects, connected;
+    PrivacyVNextStateEffects connected;
     BOOST_REQUIRE(ExtractPrivacyVNextPayloadEffects(attest.nVersion, payload, effects).IsValid());
     BOOST_REQUIRE(ExtractPrivacyVNextConnectedPayloadEffects(attest.nVersion, payload, connected).IsValid());
     BOOST_CHECK(effects.attestationKeyImages == connected.attestationKeyImages);
     BOOST_CHECK(effects.registrationContext == connected.registrationContext);
-    CCNPayeeState state;
+    BOOST_CHECK(CheckCNPayoutAttestation(state, effects, 1000, fLocal, error));
+    BOOST_CHECK(CheckCNPayoutAttestationTx(state, attest, 1000, error, &fLocal));
+    // A publication in the attestation's own block cannot authorize it.
+    CCNPayeeState sameBlock = state;
+    sameBlock.publications[context].height = 1000;
+    BOOST_REQUIRE(ApplyCNPayeeTx(sameBlock, attest, 1000));
+    BOOST_CHECK(sameBlock.shielded.empty());
+    // Nor can one older than its lifetime.
+    CCNPayeeState expired = state;
+    BOOST_REQUIRE(ApplyCNPayeeTx(expired, attest, 900 + CN_PAYOUT_PUBLICATION_LIFETIME + 1));
+    BOOST_CHECK(expired.shielded.empty());
+
     CCNPayeeUndo undo;
     BOOST_REQUIRE(ApplyCNPayeeTx(state, attest, 1000, &undo));
     BOOST_REQUIRE_EQUAL(state.shielded.size(), 1U);
-    const uint256 key = AsUint256(image);
+    BOOST_CHECK(state.shielded[key].descriptor == context);
+    BOOST_CHECK(state.shielded[key].capsule == capsule);
+    CCNPayeeSelection winner;
+    BOOST_REQUIRE(SelectCNPayee(state, 1000 + CN_PAYEE_MIN_DEPTH, uint256(1), winner));
+    BOOST_CHECK(winner.kind == CN_PAYEE_CAPSULE && winner.id == key && winner.descriptor == context);
+    BOOST_CHECK(winner.script.empty());
     PrivacyVNextStateEffects spend;
     spend.keyImages.push_back(image);
-    ApplyCNPayeeShieldedEffects(state, spend, 1000, &undo);
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, spend, 1000, &undo));
     BOOST_CHECK(state.shielded.empty());
     BOOST_CHECK_EQUAL(undo.previousShielded[key].height, -1);
     payload.pop_back();
     BOOST_CHECK(!ExtractPrivacyVNextConnectedPayloadEffects(attest.nVersion, payload, connected).IsValid());
+
+    // Unregistered publications expire after their lifetime; undo restores them.
+    CCNPayeeUndo pruneUndo;
+    const size_t nBefore = state.publications.size();
+    FinishCNPayeeBlock(state, 900 + CN_PAYOUT_PUBLICATION_LIFETIME - 1, &pruneUndo);
+    BOOST_CHECK_EQUAL(state.publications.size(), nBefore);
+    FinishCNPayeeBlock(state, 900 + CN_PAYOUT_PUBLICATION_LIFETIME, &pruneUndo);
+    BOOST_CHECK(state.publications.empty());
+    BOOST_CHECK_EQUAL(pruneUndo.previousPublications.size(), nBefore);
 }
 
-BOOST_AUTO_TEST_CASE(icns_builder_refuses_before_fork)
+BOOST_AUTO_TEST_CASE(capsule_publication_indexed_only_from_fork)
+{
+    LOCK(cs_main);
+    struct Fork
+    {
+        int saved = nRegtestCNPayeeHeight;
+        Fork() { nRegtestCNPayeeHeight = 100; }
+        ~Fork() { nRegtestCNPayeeHeight = saved; }
+    } fork;
+    CTxDB txdb;
+    FundedNote note;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(FundNote(txdb, 0x5a, kTier, note, error), error);
+    std::vector<unsigned char> capsule;
+    PrivacyVNextDerivedKeys capsuleKeys;
+    BOOST_REQUIRE_MESSAGE(MakeTestCNCapsule(uint256(0x5b), 0x5b, CN_PAYOUT_KIND_ATTESTED, capsule,
+                                            capsuleKeys, error), error);
+
+    // A paid self-transfer whose only output is the capsule, as the wallet publishes it.
+    CTransaction tx;
+    tx.nVersion = SHIELDED_TX_VERSION_DSP;
+    tx.nTime = 1500000091;
+    tx.vout.push_back(CTxOut(0, CNPayoutCapsuleScript(capsule)));
+    const uint256 hashBinding = GetPrivacyVNextTransparentBinding(tx);
+    PrivacyVNextDigest binding;
+    std::memcpy(binding.data(), hashBinding.begin(), 32);
+    const uint64_t nFee = MIN_TX_FEE;
+    std::vector<PrivacyVNextSpendNote> spends(1, note.spend);
+    std::vector<PrivacyVNextNewOutput> outs(1);
+    outs[0].recipient.nNetwork = LocalNetwork();
+    outs[0].recipient.nAddressType = 0;
+    outs[0].recipient.spendPublic = note.keys.spendPublic;
+    outs[0].recipient.viewPublic = note.keys.viewPublic;
+    outs[0].nAmount = kTier - nFee;
+    BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextTransferPayload(
+        LocalNetwork(), iv5::DISCLOSURE_MASK, LocalGenesis(), note.keys.outgoingViewSecret,
+        note.finalizedRoot, note.nTreeSize, binding, nFee, spends, outs,
+        tx.privacyVNext.vchPayload, error), error);
+    BOOST_REQUIRE(IsCNPayoutPublicationShape(tx));
+
+    // Below F the stamp is an ordinary transfer: nothing is indexed.
+    CCNPayeeState below;
+    BOOST_REQUIRE(ApplyCNPayeeTx(below, tx, 99));
+    BOOST_CHECK(below.publications.empty());
+    BOOST_CHECK(below.shielded.empty());
+
+    CCNPayeeState at;
+    BOOST_REQUIRE(ApplyCNPayeeTx(at, tx, 100));
+    BOOST_REQUIRE_EQUAL(at.publications.size(), 1U);
+    BOOST_CHECK(at.publications.count(CNPayoutDescriptor(capsule)));
+    BOOST_CHECK_EQUAL(at.publications[CNPayoutDescriptor(capsule)].height, 100);
+}
+
+BOOST_AUTO_TEST_CASE(capsule_builder_refuses_before_fork)
 {
     LOCK(cs_main);
     struct Fork
@@ -1988,15 +2118,20 @@ BOOST_AUTO_TEST_CASE(icns_builder_refuses_before_fork)
     note.vchY.assign(32, 5);
     note.vchMask.assign(32, 6);
     note.vchKeyImage.assign(32, 7);
+    std::vector<unsigned char> bytes;
+    PrivacyVNextDerivedKeys keys;
+    std::string error;
+    BOOST_REQUIRE(MakeTestCNCapsule(uint256(7), 0x2a, CN_PAYOUT_KIND_ATTESTED, bytes, keys, error));
+    CPrivacyVNextCNCapsule capsule;
+    capsule.descriptor = CNPayoutDescriptor(bytes);
+    capsule.vchCapsule = bytes;
+    wallet.mapPrivacyVNextCNCapsules[capsule.descriptor] = capsule;
     CWalletTx tx;
     uint256 key;
-    std::string error;
-    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note,
-        CNShieldedRegistrationContext(CKeyID(uint160(1))), false, tx, key, error));
+    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note, capsule.descriptor, false, tx, key, error));
     BOOST_CHECK_EQUAL(error, "shielded CN registration has not activated");
     nRegtestCNPayeeHeight = nBestHeight + 1;
-    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note,
-        CNShieldedRegistrationContext(CKeyID(uint160(1))), false, tx, key, error));
+    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note, capsule.descriptor, false, tx, key, error));
     BOOST_CHECK_NE(error, "shielded CN registration has not activated");
 }
 
