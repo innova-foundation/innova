@@ -95,12 +95,12 @@ BOOST_AUTO_TEST_CASE(network_activation_and_legacy_boundary)
 {
     Heights heights;
     fRegTest = false;
-    BOOST_CHECK_EQUAL(FORK_HEIGHT_CN_PAYEE, 9450000);
+    BOOST_CHECK_EQUAL(FORK_HEIGHT_CN_PAYEE, 9190000);
     BOOST_CHECK_EQUAL(FORK_HEIGHT_MERGESET, 8547840);
-    BOOST_CHECK(!IsCNPayeeActiveAtHeight(9449999));
-    BOOST_CHECK(IsCNPayeeActiveAtHeight(9450000));
+    BOOST_CHECK(!IsCNPayeeActiveAtHeight(9189999));
+    BOOST_CHECK(IsCNPayeeActiveAtHeight(9190000));
     CTransaction empty;
-    BOOST_CHECK(CheckCNPayeePayment(9449999, empty, Payee(1), COIN, {}));
+    BOOST_CHECK(CheckCNPayeePayment(9189999, empty, Payee(1), COIN, {}));
     fTestNet = true;
     BOOST_CHECK_EQUAL(FORK_HEIGHT_CN_PAYEE, PRIVACY_VNEXT_HEIGHT_UNSET);
     BOOST_CHECK(!IsCNPayeeActiveAtHeight(PRIVACY_VNEXT_HEIGHT_UNSET));
@@ -481,9 +481,9 @@ BOOST_AUTO_TEST_CASE(startup_registration_is_gated_by_activation)
     fRegTest = false;
     fTestNet = false;
     BOOST_CHECK(GetCNRegistrationPolicy(1) == CN_REGISTRATION_UNUSED);
-    BOOST_CHECK(GetCNRegistrationPolicy(9450000 - CN_REGISTRATION_LEAD_BLOCKS - 1) == CN_REGISTRATION_UNUSED);
-    BOOST_CHECK(GetCNRegistrationPolicy(9449999) == CN_REGISTRATION_OPTIONAL);
-    BOOST_CHECK(GetCNRegistrationPolicy(9450000) == CN_REGISTRATION_REQUIRED);
+    BOOST_CHECK(GetCNRegistrationPolicy(9190000 - CN_REGISTRATION_LEAD_BLOCKS - 1) == CN_REGISTRATION_UNUSED);
+    BOOST_CHECK(GetCNRegistrationPolicy(9189999) == CN_REGISTRATION_OPTIONAL);
+    BOOST_CHECK(GetCNRegistrationPolicy(9190000) == CN_REGISTRATION_REQUIRED);
     fTestNet = true;
     BOOST_CHECK(GetCNRegistrationPolicy(1) == CN_REGISTRATION_UNUSED);
     BOOST_CHECK(GetCNRegistrationPolicy(9000000) == CN_REGISTRATION_UNUSED);
