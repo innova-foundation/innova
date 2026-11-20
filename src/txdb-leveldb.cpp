@@ -3041,6 +3041,24 @@ bool CTxDB::WriteNoteVoteEpochCount(int nEpoch, int nCount)
     return Write(make_pair(string("finalitynvcount"), nEpoch), nCount);
 }
 
+bool CTxDB::WriteNoteVotePruneFloor(int nFloorEpoch)
+{
+    return Write(string("finalitynvfloor"), nFloorEpoch);
+}
+
+bool CTxDB::ReadNoteVotePruneFloor(int& nFloorEpoch)
+{
+    nFloorEpoch = -1;
+    if (!Exists(string("finalitynvfloor")))
+        return true;
+    return Read(string("finalitynvfloor"), nFloorEpoch) && nFloorEpoch >= 0;
+}
+
+bool CTxDB::EraseNoteVotePruneFloor()
+{
+    return Erase(string("finalitynvfloor"));
+}
+
 bool CTxDB::EraseNoteVoteEpochCount(int nEpoch)
 {
     return Erase(make_pair(string("finalitynvcount"), nEpoch));

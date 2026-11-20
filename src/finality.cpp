@@ -7594,6 +7594,10 @@ bool CFinalityTracker::LoadNoteVotes(CTxDB& txdb)
         return false;
     if (!mapEpochNoteVoteCounts.empty())
         nNoteVotePruneFloor = mapEpochNoteVoteCounts.rbegin()->first + 1;
+    int nPersistedFloor = -1;
+    if (!txdb.ReadNoteVotePruneFloor(nPersistedFloor))
+        return false;
+    nNoteVotePruneFloor = std::max(nNoteVotePruneFloor, nPersistedFloor);
     if (!txdb.IterateNoteFinalityVotes(mapNoteVotesByHash))
         return false;
     if (!txdb.IterateFinalityConnectedNoteVoteBlocks(mapBlockConnectedNoteVotes))
@@ -7682,55 +7686,75 @@ int CFinalityTracker::PruneConnectedNoteVotes(CTxDB& txdb, int nFloorEpoch)
         if (pair.first < nFloorEpoch)
             setEpochs.insert(pair.first);
 
-    // Counts first, so a crash part-way leaves the record a reload keeps.
+    std::vector<uint256> vCarriers, vVotes;
+    for (int nEpoch : setEpochs)
+    {
+        std::map<int, std::set<uint256> >::const_iterator itCarriers = mapEpochNoteCarriers.find(nEpoch);
+        if (itCarriers == mapEpochNoteCarriers.end())
+            continue;
+        for (const uint256& hashCarrier : itCarriers->second)
+        {
+            std::map<uint256, std::vector<uint256> >::const_iterator itBlock =
+                mapBlockConnectedNoteVotes.find(hashCarrier);
+            if (itBlock == mapBlockConnectedNoteVotes.end())
+                continue;
+            bool fAllBelow = true;
+            for (const uint256& hashVote : itBlock->second)
+            {
+                std::map<uint256, CNoteVoteCompact>::const_iterator it =
+                    mapNoteVoteCompact.find(hashVote);
+                if (it != mapNoteVoteCompact.end() && it->second.nEpoch >= nFloorEpoch)
+                    fAllBelow = false;
+            }
+            if (fAllBelow)
+                vCarriers.push_back(hashCarrier);
+        }
+    }
+    for (const auto& pair : mapNoteVoteCompact)
+        if (pair.second.nEpoch < nFloorEpoch)
+            vVotes.push_back(pair.first);
+
+    // Counts, floor and erasures in one batch; memory changes only once it is written.
+    const bool fOwnTxn = !txdb.IsTxnActive();
+    if (fOwnTxn && !txdb.TxnBegin())
+        return 0;
+    bool fOK = true;
     for (int nEpoch : setEpochs)
     {
         std::map<int, int>::const_iterator itCount = mapEpochNoteVoteCounts.find(nEpoch);
-        if (!txdb.WriteNoteVoteEpochCount(nEpoch,
-                                          itCount == mapEpochNoteVoteCounts.end() ? 0 : itCount->second))
-            return 0;
+        fOK = fOK && txdb.WriteNoteVoteEpochCount(
+                         nEpoch, itCount == mapEpochNoteVoteCounts.end() ? 0 : itCount->second);
+    }
+    fOK = fOK && txdb.WriteNoteVotePruneFloor(nFloorEpoch);
+    for (const uint256& hash : vCarriers)
+        fOK = fOK && txdb.EraseFinalityConnectedNoteVoteBlock(hash);
+    for (const uint256& hash : vVotes)
+        fOK = fOK && txdb.EraseNoteFinalityVote(hash);
+    if (fOwnTxn)
+    {
+        if (!fOK)
+            txdb.TxnAbort();
+        else
+            fOK = txdb.TxnCommit();
+    }
+    if (!fOK)
+    {
+        printf("PruneConnectedNoteVotes: write failed below epoch %d\n", nFloorEpoch);
+        return 0;
     }
 
+    for (const uint256& hash : vCarriers)
+        mapBlockConnectedNoteVotes.erase(hash);
     for (int nEpoch : setEpochs)
     {
-        std::map<int, std::set<uint256> >::iterator itCarriers = mapEpochNoteCarriers.find(nEpoch);
-        if (itCarriers != mapEpochNoteCarriers.end())
-        {
-            for (const uint256& hashCarrier : itCarriers->second)
-            {
-                std::map<uint256, std::vector<uint256> >::iterator itBlock =
-                    mapBlockConnectedNoteVotes.find(hashCarrier);
-                if (itBlock == mapBlockConnectedNoteVotes.end())
-                    continue;
-                bool fAllBelow = true;
-                for (const uint256& hashVote : itBlock->second)
-                {
-                    std::map<uint256, CNoteVoteCompact>::const_iterator it =
-                        mapNoteVoteCompact.find(hashVote);
-                    if (it != mapNoteVoteCompact.end() && it->second.nEpoch >= nFloorEpoch)
-                        fAllBelow = false;
-                }
-                if (!fAllBelow)
-                    continue;
-                txdb.EraseFinalityConnectedNoteVoteBlock(hashCarrier);
-                mapBlockConnectedNoteVotes.erase(itBlock);
-            }
-            mapEpochNoteCarriers.erase(itCarriers);
-        }
+        mapEpochNoteCarriers.erase(nEpoch);
         mapEpochCountedNoteVotes.erase(nEpoch);
         mapEpochEquivocatedNoteVotes.erase(nEpoch);
     }
-    for (std::map<uint256, CNoteVoteCompact>::iterator it = mapNoteVoteCompact.begin();
-         it != mapNoteVoteCompact.end(); )
+    for (const uint256& hash : vVotes)
     {
-        if (it->second.nEpoch < nFloorEpoch)
-        {
-            txdb.EraseNoteFinalityVote(it->first);
-            mapNoteVotesByHash.erase(it->first);
-            mapNoteVoteCompact.erase(it++);
-        }
-        else
-            ++it;
+        mapNoteVotesByHash.erase(hash);
+        mapNoteVoteCompact.erase(hash);
     }
     nNoteVotePruneFloor = nFloorEpoch;
     return (int)setEpochs.size();

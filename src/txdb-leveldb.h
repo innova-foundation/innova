@@ -829,6 +829,9 @@ public:
     // Counted note votes of an epoch whose vote bodies were pruned.
     bool WriteNoteVoteEpochCount(int nEpoch, int nCount);
     bool EraseNoteVoteEpochCount(int nEpoch);
+    bool WriteNoteVotePruneFloor(int nFloorEpoch);
+    bool ReadNoteVotePruneFloor(int& nFloorEpoch);
+    bool EraseNoteVotePruneFloor();
     bool IterateNoteVoteEpochCounts(std::map<int, int>& mapOut);
     bool WriteFinalityConnectedShareBlock(const uint256& hashBlock, const std::vector<uint256>& vShareHashes);
     bool EraseFinalityConnectedShareBlock(const uint256& hashBlock);

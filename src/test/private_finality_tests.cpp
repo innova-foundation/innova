@@ -725,11 +725,21 @@ BOOST_AUTO_TEST_CASE(tracker_prune_keeps_counts_and_reports_missing_bodies)
     BOOST_CHECK_EQUAL(reloaded.GetEpochNoteVoteCount(nFirst), 3);
     BOOST_CHECK_EQUAL(reloaded.GetEpochNoteVoteCount(nFirst + 3), 3);
     BOOST_CHECK_EQUAL(reloaded.GetFinalityQuorumReference(nFirst + 30, true), nRefBefore);
+    BOOST_CHECK_EQUAL(reloaded.GetNoteVotePruneFloorApplied(), nFirst + 2);
+
+    // The floor itself is persisted: a prune past the last counted epoch survives a reload.
+    BOOST_CHECK_EQUAL(tracker.PruneConnectedNoteVotes(txdb, nFirst + 10), 2);
+    CFinalityTracker reloadedFloor;
+    BOOST_REQUIRE(reloadedFloor.LoadNoteVotes(txdb));
+    BOOST_CHECK_EQUAL(reloadedFloor.GetNoteVotePruneFloorApplied(), nFirst + 10);
+    BOOST_CHECK_EQUAL(reloadedFloor.GetEpochNoteVoteCount(nFirst + 3), 3);
+    BOOST_CHECK_EQUAL(reloadedFloor.PruneConnectedNoteVotes(txdb, nFirst + 9), 0);
+    BOOST_REQUIRE(txdb.EraseNoteVotePruneFloor());
 
     // Pruned carriers left the index, so the corpus teardown only touches live ones.
     std::vector<std::pair<uint256, std::vector<CNoteFinalityVote> > > vLive;
     for (size_t i = 0; i < corpus.vCarriers.size(); i++)
-        if (corpus.vCarriers[i].second[0].nEpoch >= nFirst + 2)
+        if (corpus.vCarriers[i].second[0].nEpoch >= nFirst + 10)
             vLive.push_back(corpus.vCarriers[i]);
     corpus.vCarriers.swap(vLive);
 }
@@ -744,6 +754,7 @@ BOOST_AUTO_TEST_CASE(p9_missing_counted_body_is_local_state)
     corpus.Fill(nFirst, 3, FINALITY_PRIVATE_MAX_BLOCK_NOTE_VOTES, 0);
     corpus.setCountEpochs.insert(nFirst);
     BOOST_REQUIRE_EQUAL(tracker.PruneConnectedNoteVotes(txdb, nFirst + 1), 1);
+    BOOST_REQUIRE(txdb.EraseNoteVotePruneFloor());
     corpus.vCarriers.clear();
     bool fMissing = false;
     tracker.GetCountedEpochNoteVotes(nFirst, &fMissing);
