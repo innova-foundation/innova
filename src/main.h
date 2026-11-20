@@ -1867,6 +1867,7 @@ bool CheckPrivacyVNextNoteVoteCarrier(const CTransaction& tx,
 
 /** Context height the mempool judges a note vote at: a private-epoch vote received
  *  before its carry start is judged at the carry start. */
+int GetNoteVoteCarryStartHeight(int nBoundary);
 int GetNoteVoteMempoolContextHeight(const PrivacyVNextStateEffects& effects, int nNextHeight);
 
 /** The per-block and per-window caps on note finality votes, given the votes this

@@ -570,6 +570,47 @@ BOOST_AUTO_TEST_CASE(p6_slot_rules_for_private_epochs)
     BOOST_CHECK(corpus.Connect(CarrierHash(nFirst, 78), vFive));
 }
 
+BOOST_AUTO_TEST_CASE(p6_carry_start_follows_mainnet_maturity)
+{
+    const int nFirst = BaseEpoch() + 6;
+    PrivateFinalityAt pf(Boundary(nFirst));
+    const int nBoundary = Boundary(nFirst);
+    const int nSavedCN = nRegtestCNPayeeHeight;
+    const int nSavedMaturity = nCoinbaseMaturity;
+    nRegtestCNPayeeHeight = Boundary(BaseEpoch() + 1);
+    nCoinbaseMaturity = 65;
+    const int nMature = nBoundary + 64;
+    BOOST_CHECK_EQUAL(GetNoteVoteCarryStartHeight(nBoundary), nMature);
+    // 56 carrying blocks x 4 >= 128.
+    BOOST_CHECK_GE((FINALITY_NOTE_VOTE_INCLUSION_WINDOW - 64) *
+                       FINALITY_PRIVATE_MAX_BLOCK_NOTE_VOTES,
+                   (int)FINALITY_MAX_EPOCH_NOTE_VOTES);
+
+    PrivacyVNextStateEffects vote;
+    vote.voteBoundaryHash.fill(0);
+    vote.voteBoundaryHash[0] = 1;
+    vote.nVoteBoundaryHeight = (uint32_t)nBoundary;
+    // Early votes are held at the maturity height, not refused.
+    BOOST_CHECK_EQUAL(GetNoteVoteMempoolContextHeight(vote, nBoundary + 8), nMature);
+    BOOST_CHECK_EQUAL(GetNoteVoteMempoolContextHeight(vote, nBoundary + 63), nMature);
+    BOOST_CHECK_EQUAL(GetNoteVoteMempoolContextHeight(vote, nMature), nMature);
+    {
+        CTxDB txdbRead("r");
+        bool fLocal = false, fUnavailable = false;
+        std::string strErr;
+        BOOST_CHECK(!ValidatePrivacyVNextNoteVoteContext(txdbRead, NULL, nBoundary + 63, vote,
+                                                         fLocal, fUnavailable, strErr));
+        BOOST_CHECK(strErr.find("not mature") != std::string::npos);
+        strErr.clear();
+        ValidatePrivacyVNextNoteVoteContext(txdbRead, NULL, nMature, vote,
+                                            fLocal, fUnavailable, strErr);
+        BOOST_CHECK(strErr.find("not mature") == std::string::npos);
+        BOOST_CHECK(strErr.find("outside its inclusion window") == std::string::npos);
+    }
+    nCoinbaseMaturity = nSavedMaturity;
+    nRegtestCNPayeeHeight = nSavedCN;
+}
+
 BOOST_AUTO_TEST_CASE(p7_settlement_is_empty_for_private_epochs)
 {
     const int nFirst = BaseEpoch() + 6;

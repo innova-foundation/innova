@@ -2894,17 +2894,28 @@ bool ValidatePrivacyVNextNoteVoteContext(CTxDB& txdb,
                                             strError);
 }
 
+// First height at which an epoch's note vote connects: the carry start, or from F the
+// predecessor's coinbase maturity, whichever is later.
+int GetNoteVoteCarryStartHeight(int nBoundary)
+{
+    const int nBase = IsPrivateFinalityActiveAtBoundary(nBoundary)
+        ? nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START : nBoundary;
+    if (!IsCNPayeeActiveAtHeight(nBase))
+        return nBase;
+    return std::max<int64_t>(nBase, (int64_t)nBoundary - 1 + nCoinbaseMaturity);
+}
+
 int GetNoteVoteMempoolContextHeight(const PrivacyVNextStateEffects& effects, int nNextHeight)
 {
     if (!effects.HasVoteBoundary() ||
         effects.nVoteBoundaryHeight > static_cast<uint32_t>(std::numeric_limits<int>::max()))
         return nNextHeight;
     const int nBoundary = static_cast<int>(effects.nVoteBoundaryHeight);
-    if (!IsPrivateFinalityActiveAtBoundary(nBoundary))
-        return nNextHeight;
     // Held, not refused, until the carry start.
-    if (nNextHeight >= nBoundary && nNextHeight < nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START)
-        return nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START;
+    const int nCarryStart = GetNoteVoteCarryStartHeight(nBoundary);
+    if (nNextHeight >= nBoundary && nNextHeight < nCarryStart &&
+        nCarryStart < nBoundary + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
+        return nCarryStart;
     return nNextHeight;
 }
 
@@ -3118,8 +3129,7 @@ NoteVoteGateResult CheckNoteVotePreProofGate(CTxDB& txdb, const CTransaction& tx
     if (pnEpochOut)
         *pnEpochOut = nEpoch;
     const int nContext = GetNoteVoteMempoolContextHeight(effects, nNextHeight);
-    const int nCarryStart = IsPrivateFinalityActiveForEpoch(nEpoch)
-        ? nBoundary + FINALITY_PRIVATE_VOTE_CARRY_START : nBoundary;
+    const int nCarryStart = GetNoteVoteCarryStartHeight(nBoundary);
     if (nContext < nCarryStart || nContext >= nBoundary + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
     {
         strError = "note vote is outside its inclusion window";
