@@ -2154,9 +2154,13 @@ BOOST_AUTO_TEST_CASE(capsule_publication_indexed_only_from_fork)
         PrivacyVNextStateEffects attestEffects;
         attestEffects.attestationKeyImages.resize(1);
         std::copy(descriptor.begin(), descriptor.end(), attestEffects.registrationContext.begin());
-        BOOST_CHECK(IsCNPayoutAttestationAwaitingPublication(attestEffects));
+        const CCNPayeeState none;
+        BOOST_CHECK(IsCNPayoutAttestationAwaitingPublication(attestEffects, none, 150));
+        // A live indexed publication is not held by a pooled copy.
+        BOOST_CHECK(FindCNPayoutPublication(at, descriptor, 150) != NULL);
+        BOOST_CHECK(!IsCNPayoutAttestationAwaitingPublication(attestEffects, at, 150));
         mempool.mapTx.erase(tx.GetHash());
-        BOOST_CHECK(!IsCNPayoutAttestationAwaitingPublication(attestEffects));
+        BOOST_CHECK(!IsCNPayoutAttestationAwaitingPublication(attestEffects, none, 150));
     }
 }
 

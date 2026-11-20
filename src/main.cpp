@@ -4364,7 +4364,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             // Its publication must be mined first, or the key is consumed with no payee.
             {
                 LOCK(mempool.cs);
-                if (IsCNPayoutAttestationAwaitingPublication(effects))
+                if (IsCNPayoutAttestationAwaitingPublication(effects, state, nEffectiveMempoolHeight))
                     return error("CTxMemPool::accept() : CN payout capsule publication is not yet mined");
             }
         }
@@ -11067,21 +11067,26 @@ bool IsCNPayoutPublicationPooled(const uint256& descriptor)
     return false;
 }
 
-bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects)
+bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects,
+                                              const CCNPayeeState& state, int nHeight)
 {
     if (effects.attestationKeyImages.size() != 1 || effects.HasMemberKey())
         return false;
-    return IsCNPayoutPublicationPooled(CNDigestToUint256(effects.registrationContext));
+    const uint256 descriptor = CNDigestToUint256(effects.registrationContext);
+    if (FindCNPayoutPublication(state, descriptor, nHeight))
+        return false;
+    return IsCNPayoutPublicationPooled(descriptor);
 }
 
-bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx)
+bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx,
+                                                const CCNPayeeState& state, int nHeight)
 {
     if (!tx.IsPrivacyVNext() || tx.IsCoinBase()) return false;
     PrivacyVNextStateEffects effects;
     if (!ExtractPrivacyVNextPayloadEffects(static_cast<uint32_t>(tx.nVersion),
                                            tx.privacyVNext.vchPayload, effects).IsValid())
         return false;
-    return IsCNPayoutAttestationAwaitingPublication(effects);
+    return IsCNPayoutAttestationAwaitingPublication(effects, state, nHeight);
 }
 
 bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,

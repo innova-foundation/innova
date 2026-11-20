@@ -148,8 +148,11 @@ bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& 
 // Policy: whether a capsule publication for this descriptor is still in the mempool, so an
 // attestation naming it must wait. Caller holds mempool.cs.
 bool IsCNPayoutPublicationPooled(const uint256& descriptor);
-bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects);
-bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx);
+// A descriptor already indexed live at nHeight never waits.
+bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects,
+                                              const CCNPayeeState& state, int nHeight);
+bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx,
+                                                const CCNPayeeState& state, int nHeight);
 // Whether an output-only IV5 transaction is a canonical capsule publication.
 bool IsCNPayoutPublicationShape(const CTransaction& tx, std::vector<unsigned char>* pCapsule = NULL);
 

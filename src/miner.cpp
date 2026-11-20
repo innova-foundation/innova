@@ -1534,7 +1534,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                         fCNPayeeStateLoaded = true;
                     }
                     std::string strBindingError;
-                    if (IsCNPayoutAttestationTxAwaitingPublication(tx))
+                    if (IsCNPayoutAttestationTxAwaitingPublication(tx, cnPayeeState, nCandidateHeight))
                         strBindingError = "its capsule publication is not yet mined";
                     if (!strBindingError.empty() ||
                         !CheckCNPayoutAttestationTx(cnPayeeState, tx, nCandidateHeight,
