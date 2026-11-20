@@ -2669,7 +2669,7 @@ bool AppInit2()
     }
 
     // A datadir an older binary carried past the 5.2.0.5 fork is rewound below it.
-    if (!fBlockDataRepair)
+    if (!IsBlockDataRepairPending())
     {
         bool fLateUpgrade = false;
         {
