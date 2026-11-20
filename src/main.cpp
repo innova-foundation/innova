@@ -4351,11 +4351,13 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         if (!effects.attestationKeyImages.empty() &&
             IsCNPayeeActiveAtHeight(nEffectiveMempoolHeight))
         {
-            CCNPayeeState state;
             std::string strBindingError;
             bool fBindingLocal = false;
-            if (!LoadCNPayeeState(txdb, pindexBest, state, CN_PAYEE_MEMPOOL_MAX_REPLAY))
+            const std::shared_ptr<const CCNPayeeState> pState =
+                GetMempoolCNPayeeState(txdb, pindexBest);
+            if (!pState)
                 return error("CTxMemPool::accept() : CN payee state unavailable");
+            const CCNPayeeState& state = *pState;
             if (!CheckCNPayoutAttestation(state, effects, nEffectiveMempoolHeight, fBindingLocal,
                                           strBindingError))
                 return error("CTxMemPool::accept() : %s", strBindingError.c_str());
@@ -4398,9 +4400,9 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         }
         if (hasRegistration)
         {
-            CCNPayeeState state;
-            if (!LoadCNPayeeState(txdb, pindexBest, state, CN_PAYEE_MEMPOOL_MAX_REPLAY) ||
-                !CheckCNRegistrationTx(state, tx))
+            const std::shared_ptr<const CCNPayeeState> pState =
+                GetMempoolCNPayeeState(txdb, pindexBest);
+            if (!pState || !CheckCNRegistrationTx(*pState, tx))
                 return error("CTxMemPool::accept() : invalid CN registration");
         }
     }
@@ -11864,6 +11866,27 @@ bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& sta
     return true;
 }
 
+// The state at a block is fixed by its hash, so one copy serves every mempool check at a tip.
+std::shared_ptr<const CCNPayeeState> GetMempoolCNPayeeState(CTxDB& txdb, const CBlockIndex* tip)
+{
+    static CCriticalSection csCache;
+    static std::shared_ptr<const CCNPayeeState> cached;
+    static uint256 hashCached;
+    const uint256 hashTip = tip ? tip->GetBlockHash() : uint256(0);
+    {
+        LOCK(csCache);
+        if (cached && hashCached == hashTip)
+            return cached;
+    }
+    std::shared_ptr<CCNPayeeState> state = std::make_shared<CCNPayeeState>();
+    if (!LoadCNPayeeState(txdb, tip, *state, CN_PAYEE_MEMPOOL_MAX_REPLAY))
+        return std::shared_ptr<const CCNPayeeState>();
+    LOCK(csCache);
+    cached = state;
+    hashCached = hashTip;
+    return cached;
+}
+
 static void ApplyCNPayeeUndo(CCNPayeeState& state, const CCNPayeeUndo& undo)
 {
     for (const auto& coin : undo.previous)
@@ -17305,7 +17328,7 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
         if (IsCNPayeeActiveAtHeight(nBestHeight + 1))
         {
             std::vector<CTransaction> vMismatched;
-            CCNPayeeState payeeState;
+            std::shared_ptr<const CCNPayeeState> pPayeeState;
             bool fPayeeStateLoaded = false, fPayeeStateFailed = false;
             {
                 LOCK(mempool.cs);
@@ -17320,14 +17343,14 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                         continue;
                     if (!fPayeeStateLoaded)
                     {
-                        fPayeeStateFailed = !LoadCNPayeeState(txdb, pindexBest, payeeState,
-                                                              CN_PAYEE_MEMPOOL_MAX_REPLAY);
+                        pPayeeState = GetMempoolCNPayeeState(txdb, pindexBest);
+                        fPayeeStateFailed = !pPayeeState;
                         fPayeeStateLoaded = !fPayeeStateFailed;
                         if (fPayeeStateFailed) continue;
                     }
                     std::string strBindingError;
                     bool fBindingLocal = false;
-                    if (!CheckCNPayoutAttestationTx(payeeState, it->second, nBestHeight + 1,
+                    if (!CheckCNPayoutAttestationTx(*pPayeeState, it->second, nBestHeight + 1,
                                                     strBindingError, &fBindingLocal) &&
                         !fBindingLocal)
                         vMismatched.push_back(it->second);
