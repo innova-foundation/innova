@@ -169,6 +169,7 @@ int nRegtestIV5NoteVoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMergesetHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestCNPayeeHeight = 711;
 int nRegtestPrivateFinalityHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
+int nRegtestDAGWorkHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMigrationHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 bool fRegtestMergesetEmission = false;
 int nRegtestIDNSResetHeight = 0;
@@ -12103,6 +12104,28 @@ MergedTxResult AcceptMergedTx(CTxDB& txdb, CTransaction tx, const CDiskTxPos& po
 
     if ((int64_t)acc.vAcceptedTx.size() >= acc.nTxBudget)
         return MERGED_TX_SKIPPED;
+    // From the 5205 fork a duplicate is found first and charged a fixed 32 bytes.
+    if (IsDAGWorkActiveAtHeight(pindex->nHeight))
+    {
+        // Past the budget every tx is skipped either way; no index read.
+        if (acc.nExaminedBytes > MAX_BLOCK_SIZE)
+            return MERGED_TX_SKIPPED;
+        const uint256 hashDup = tx.GetHash();
+        bool fDup = acc.setTxids.count(hashDup) || mapQueuedChanges.count(hashDup);
+        if (!fDup)
+        {
+            CTxIndex txindexDup;
+            const TxDBReadStatus dupStatus = txdb.ReadTxIndexStatus(hashDup, txindexDup);
+            if (dupStatus == TXDB_READ_ERROR)
+                return MERGED_TX_LOCAL_ERROR;
+            fDup = dupStatus == TXDB_READ_FOUND;
+        }
+        if (fDup)
+        {
+            acc.nExaminedBytes += 32;
+            return MERGED_TX_SKIPPED;
+        }
+    }
     // The budget covers every examined tx.
     const unsigned int nTxBytes = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
     acc.nExaminedBytes += nTxBytes;
@@ -12380,7 +12403,49 @@ bool GetMergesetEpochActiveTxsBefore(CTxDB& txdb, const CBlockIndex* pindexPrev,
     return true;
 }
 
+// Test hook: the examined-byte charge of one merged tx at nHeight after setSeen.
+uint64_t TestMergedTxExaminedBytes(const CTransaction& tx, int nHeight,
+                                   const std::set<uint256>& setSeen, bool& fAccepted)
+{
+    CTxDB txdb("r");
+    CBlockIndex index;
+    index.nHeight = nHeight;
+    CMergesetAcceptance acc;
+    acc.setTxids = setSeen;
+    std::map<uint256, CTxIndex> mapQueued;
+    fAccepted = AcceptMergedTx(txdb, tx, CDiskTxPos(1, 1, 1), &index, 0, mapQueued, acc,
+                               uint256(1)) == MERGED_TX_ACCEPTED;
+    return acc.nExaminedBytes;
+}
+
 // Merged txs from their carrying blocks.
+bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs);
+
+// Rendezvous records carried by merged txs this block applied.
+void NoteMergedMixRendezvousTxs(const std::vector<CTransaction>& vAccepted, unsigned int nTime,
+                                bool fConnect)
+{
+    if (vAccepted.empty())
+        return;
+    CBlock merged;
+    merged.nTime = nTime;
+    merged.vtx = vAccepted;
+    NoteMixRendezvousBlock(merged, std::set<uint256>(), fConnect);
+}
+
+static void NoteMergedMixRendezvous(CTxDB& txdb, const CBlock& block, const CBlockIndex* pindex,
+                                    bool fConnect)
+{
+    CMergesetAcceptRecord rec;
+    if (!IsMergesetActiveAtHeight(pindex->nHeight) ||
+        !txdb.ReadMergesetAccept(pindex->GetBlockHash(), rec) || rec.vAccepted.empty())
+        return;
+    std::vector<CTransaction> vAccepted;
+    if (!ReadMergesetAcceptedTxs(rec, vAccepted))
+        return;
+    NoteMergedMixRendezvousTxs(vAccepted, block.nTime, fConnect);
+}
+
 bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs)
 {
     vTxs.clear();
@@ -15655,6 +15720,7 @@ public:
                         }
                     }
                     NoteMixRendezvousBlock(entry.block, entry.setDAGSkippedTxs, true);
+                    NoteMergedMixRendezvous(txdb, entry.block, entry.pindex, true);
 
                     // Shielded outputs are found by trial-decrypting the block's payloads, which the
                     // per-transaction sync above does not do. Mirrors the disconnect side.
@@ -15718,6 +15784,7 @@ public:
                             return FailClosed(entry, strWalletError.c_str());
                     }
                     NoteMixRendezvousBlock(entry.block, entry.setDAGSkippedTxs, false);
+                    NoteMergedMixRendezvous(txdb, entry.block, entry.pindex, false);
                 }
             }
             catch (const std::exception& e)
@@ -16123,11 +16190,63 @@ static void RemoveMergesetAcceptedFromMempool(CTxDB& txdb, const CBlockIndex* pi
 // A connected block's skipped txs and its side siblings' txs were applied nowhere, so
 // they must not stay barred from the mempool once the race is decided. accept() refuses
 // any already applied or conflicting. Skips need siblings, so most blocks cost nothing.
+// Skipped, not-yet-indexed txs of one merged block, within the count and byte caps.
+void SelectMergedReofferTxs(const std::vector<CTransaction>& vtx,
+                            const std::set<uint256>& setSkipped,
+                            const std::function<bool(const uint256&)>& fIndexed,
+                            size_t nMaxTxs, size_t& nBytes, std::vector<CTransaction>& vOut)
+{
+    for (const CTransaction& tx : vtx)
+    {
+        if (vOut.size() >= nMaxTxs)
+            return;
+        const uint256 hashTx = tx.GetHash();
+        if (tx.IsCoinBase() || tx.IsCoinStake() || !setSkipped.count(hashTx) || fIndexed(hashTx))
+            continue;
+        const size_t nSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+        if (nBytes + nSize > MAX_BLOCK_SIZE)
+            continue;
+        nBytes += nSize;
+        vOut.push_back(tx);
+    }
+}
+
 static void ReofferDAGUnappliedTxs(CTxDB& txdb, CBlockIndex* pindex,
                                    const std::set<uint256>& siblings)
 {
-    if (siblings.empty() || !pindex || pindex->nHeight < FORK_HEIGHT_DAG ||
-        IsInitialBlockDownload())
+    if (!pindex || pindex->nHeight < FORK_HEIGHT_DAG || IsInitialBlockDownload())
+        return;
+    // Merged txs skipped by this block go back to the pool and are relayed.
+    // Re-offer is best effort; bound the work done under cs_main per block.
+    const size_t nMaxReofferTxs = 32;
+    size_t nReofferBytes = 0;
+    const auto WithinBudget = [&](const CTransaction& tx) {
+        const size_t nSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+        if (nReofferBytes + nSize > MAX_BLOCK_SIZE)
+            return false;
+        nReofferBytes += nSize;
+        return true;
+    };
+    std::vector<CTransaction> vRelay;
+    CMergesetAcceptRecord rec;
+    if (IsMergesetActiveAtHeight(pindex->nHeight) && pindex->phashBlock &&
+        txdb.ReadMergesetAccept(pindex->GetBlockHash(), rec) && !rec.vSkipped.empty())
+    {
+        const std::set<uint256> setRecSkipped(rec.vSkipped.begin(), rec.vSkipped.end());
+        for (const uint256& hashMerged : rec.vMergedBlocks)
+        {
+            if (vRelay.size() >= nMaxReofferTxs)
+                break;
+            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashMerged);
+            CBlock mergedBlock;
+            if (mi == mapBlockIndex.end() || !mi->second || !mergedBlock.ReadFromDisk(mi->second))
+                continue;
+            SelectMergedReofferTxs(mergedBlock.vtx, setRecSkipped,
+                                   [&](const uint256& h) { return txdb.ContainsTx(h); },
+                                   nMaxReofferTxs, nReofferBytes, vRelay);
+        }
+    }
+    if (siblings.empty() && vRelay.empty())
         return;
     std::vector<CTransaction> vReoffer;
     CBlock block;
@@ -16136,17 +16255,20 @@ static void ReofferDAGUnappliedTxs(CTxDB& txdb, CBlockIndex* pindex,
     if (block.ReadFromDisk(pindex) &&
         txdb.ReadDAGSkippedTxsStatus(block, setSkipped, strSkipError) == TXDB_READ_FOUND)
         for (const CTransaction& tx : block.vtx)
-            if (setSkipped.count(tx.GetHash()))
+            if (setSkipped.count(tx.GetHash()) && vReoffer.size() < nMaxReofferTxs && WithinBudget(tx))
                 vReoffer.push_back(tx);
     for (const uint256& hashSibling : siblings)
     {
+        if (vReoffer.size() >= nMaxReofferTxs)
+            break;
         std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashSibling);
         CBlock sibBlock;
         if (mi == mapBlockIndex.end() || mi->second->IsInMainChain() ||
             !sibBlock.ReadFromDisk(mi->second))
             continue;
         for (const CTransaction& tx : sibBlock.vtx)
-            if (!tx.IsCoinBase() && !tx.IsCoinStake())
+            if (!tx.IsCoinBase() && !tx.IsCoinStake() && vReoffer.size() < nMaxReofferTxs &&
+                WithinBudget(tx))
                 vReoffer.push_back(tx);
     }
     {
@@ -16156,6 +16278,16 @@ static void ReofferDAGUnappliedTxs(CTxDB& txdb, CBlockIndex* pindex,
     }
     for (CTransaction& tx : vReoffer)
         tx.AcceptToMemoryPool(txdb);
+    for (CTransaction& tx : vRelay)
+    {
+        const uint256 hashTx = tx.GetHash();
+        {
+            LOCK(mempool.cs);
+            mempool.setDAGSeenTxids.erase(hashTx);
+        }
+        if (tx.AcceptToMemoryPool(txdb))
+            RelayTransaction(tx, hashTx);
+    }
 }
 
 CSupplyStage::CSupplyStage()
@@ -16853,6 +16985,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
     BLOCK_PHASE(BP_SETBESTCHAIN);
     if (pfPermanentInvalid) *pfPermanentInvalid = false;
     if (pfReorgPolicyRefused) *pfReorgPolicyRefused = false;
+    if (IsDAGWorkActiveAtHeight(pindexNew->nHeight) && pindexNew->nChainTrust < DAG_WORK_BASE)
+        return error("SetBestChain() : post-fork block %d carries legacy trust", pindexNew->nHeight);
     if (!AllowReorgByPolicy(pindexBest, pindexNew))
     {
         if (pfReorgPolicyRefused) *pfReorgPolicyRefused = true;
@@ -17285,7 +17419,7 @@ static bool ReselectBestValidChain(CTxDB& txdb)
     for (map<uint256, CBlockIndex*>::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); ++it)
     {
         CBlockIndex* p = it->second;
-        if (!p || p->IsInvalid() || p->nChainTrust <= nBestChainTrust)
+        if (!p || p->IsInvalid() || !BeatsBestTip(p))
             continue;
         if (p->nFile == 0 && p->nBlockPos == 0 && p != pindexGenesisBlock)
             continue; // header-only / no block data -> cannot be connected
@@ -17295,13 +17429,7 @@ static bool ReselectBestValidChain(CTxDB& txdb)
         vCandidates.push_back(p);
     }
     std::sort(vCandidates.begin(), vCandidates.end(),
-              [](const CBlockIndex* a, const CBlockIndex* b) {
-                  if (a->nChainTrust != b->nChainTrust)
-                      return a->nChainTrust > b->nChainTrust;
-                  if (a->nHeight != b->nHeight)
-                      return a->nHeight > b->nHeight;
-                  return a->GetBlockHash() < b->GetBlockHash();
-              });
+              BetterTip);
     for (size_t i = 0; i < vCandidates.size(); i++)
     {
         CBlockIndex* pbest = vCandidates[i];
@@ -17413,12 +17541,20 @@ int GetMaxReorgDepth()
     return (int)GetArg("-maxreorgdepth", MAX_REORG_DEPTH);
 }
 
-static bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+// A peer's advertised headers never waive the policy; IBD is judged from the own tip time.
+bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
 {
-    const int nHeaderHeight = std::max(pCandidate->nHeight,
-        std::max(nBestHeaderHeight, DAGHeaderSkeleton().TopHeight()));
-    return fImporting || fReindex || IsInitialBlockDownload() ||
-           (int64_t)nHeaderHeight - pTip->nHeight > MAX_REORG_DEPTH;
+    if (fImporting || fReindex)
+        return true;
+    if (fRegTest)
+    {
+        const int nHeaderHeight = std::max(pCandidate->nHeight,
+            std::max(nBestHeaderHeight, DAGHeaderSkeleton().TopHeight()));
+        return IsInitialBlockDownload() ||
+               (int64_t)nHeaderHeight - pTip->nHeight > MAX_REORG_DEPTH;
+    }
+    return pTip->GetBlockTime() < GetTime() - REORG_POLICY_STALE_TIP_SECONDS &&
+           pTip->nHeight < Checkpoints::GetTotalBlocksEstimate();
 }
 
 bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
@@ -17442,8 +17578,8 @@ bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCan
         }
     }
     const int nBoundary = pTip->nFinalizedHeight;
-    if (!pa || !pb || pa->nHeight >= nBoundary ||
-        ReorgPolicySyncExempt(pTip, pCandidate))
+    if (!pa || !pb || pa->nHeight >= nBoundary || fImporting || fReindex ||
+        (fRegTest && ReorgPolicySyncExempt(pTip, pCandidate)))
         return true;
 
     printf("Reorg finality policy: refused candidate %s at height %d, fork %d, "
@@ -17750,7 +17886,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
         return error("AddToBlockIndex() : proof-of-stake block at post-DAG height %d", pindexNew->nHeight);
 
     // ppcoin: compute chain trust score
-    pindexNew->nChainTrust = (pindexNew->pprev ? pindexNew->pprev->nChainTrust : 0) + pindexNew->GetBlockTrust();
+    pindexNew->nChainTrust = GetIndexOnlyChainTrust(pindexNew);
 
     // ppcoin: compute stake entropy bit for stake modifier
     if (!pindexNew->SetStakeEntropyBit(GetStakeEntropyBit()))
@@ -17789,7 +17925,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
     bool fAttemptBestChain = false;
     int nSwitchAsOfEpoch = 0;
     const auto EvaluateBestChainSwitch = [&]() {
-        fAttemptBestChain = pindexNew->nChainTrust > nBestChainTrust;
+        fAttemptBestChain = BeatsBestTip(pindexNew);
         if (!fAttemptBestChain || hashPrevBlock == hashBestChain)
             return true;
         if (!AllowReorgByPolicy(pindexBest, pindexNew))
@@ -17909,7 +18045,31 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
             {
                 {
                     BLOCK_PHASE(BP_DAG_ORDER);
-                    g_dagManager.RebuildDAGOrderIncremental(pindexNew->nHeight - 1);
+                    // Post-fork records are final: only pre-fork vertices are recoloured.
+                    const std::vector<uint256> vRecolour =
+                        g_dagManager.DropPreForkRecordsAbove(pindexNew->nHeight - 1);
+                    if (!g_dagManager.RebuildDAGOrderIncremental(pindexNew->nHeight - 1))
+                    {
+                        CleanupUncommittedIndex();
+                        return error("AddToBlockIndex() : late-child DAG rebuild failed on the best chain");
+                    }
+                    if (!vRecolour.empty())
+                    {
+                        CTxDB txdbRecolour;
+                        bool fOK = txdbRecolour.TxnBegin();
+                        for (size_t i = 0; fOK && i < vRecolour.size(); ++i)
+                            if (vRecolour[i] != hash && g_dagManager.HasDAGData(vRecolour[i]))
+                                fOK = g_dagManager.WriteDAGLinks(txdbRecolour, vRecolour[i]);
+                        if (fOK)
+                            fOK = txdbRecolour.TxnCommit();
+                        else
+                            txdbRecolour.TxnAbort();
+                        if (!fOK)
+                        {
+                            CleanupUncommittedIndex();
+                            return error("AddToBlockIndex() : late-child record write failed");
+                        }
+                    }
                 }
                 pindexNew->nChainTrust = g_dagManager.ComputeDAGScore(pindexNew);
             }
@@ -18168,7 +18328,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
         CBlockIndex* pLateBest = g_dagManager.SelectBestDAGTip();
         bool fLateSwitchable = pLateBest && pLateBest != pindexBest &&
                                !pLateBest->IsInvalid() &&
-                               pLateBest->nChainTrust > nBestChainTrust;
+                               BeatsBestTip(pLateBest);
         if (fLateSwitchable)
             fLateSwitchable = AllowReorgByPolicy(pindexBest, pLateBest);
         if (fLateSwitchable)
@@ -18702,6 +18862,10 @@ bool CBlock::AcceptBlock()
                 return error("AcceptBlock() : DAG merge parent[%d] %s is not available; "
                              "defer the child until every committed parent is present",
                              i, vDAGParents[i].ToString().substr(0, 20).c_str());
+            // From the work fork a record is frozen at colouring, so the parent's vertex must be present too.
+            if (IsDAGWorkActiveAtHeight(nHeight) && !g_dagManager.HasDAGData(vDAGParents[i]))
+                return error("AcceptBlock() : DAG merge parent[%d] %s has no vertex yet; defer the child",
+                             i, vDAGParents[i].ToString().substr(0, 20).c_str());
 
             // Merge parent must have lower height
             CBlockIndex* pMergeParent = mapBlockIndex[vDAGParents[i]];
@@ -18815,10 +18979,66 @@ uint256 CBlockIndex::GetBlockTrust() const
     if (nHeight >= FORK_HEIGHT_DAG && IsProofOfStake())
         return 0;
 
+    if (IsDAGWorkActiveAtHeight(nHeight) && IsProofOfWork())
+        return ((CBigNum(1)<<256) / (bnTarget+1)).getuint256();
+
     if (nHeight >= FORK_HEIGHT_POEM)
         return GetBlockEntropy((IsProofOfStake() && nHeight < FORK_HEIGHT_DAG) ? hashProof : *phashBlock);
 
     return ((CBigNum(1)<<256) / (bnTarget+1)).getuint256();
+}
+
+uint256 CBlockIndex::GetDAGBlockWork() const
+{
+    CBigNum bnTarget;
+    bnTarget.SetCompact(nBits);
+    if (bnTarget <= 0 || (nHeight >= FORK_HEIGHT_DAG && IsProofOfStake()))
+        return 0;
+    return ((CBigNum(1)<<256) / (bnTarget+1)).getuint256();
+}
+
+// Trust of an index with no DAG record: post-fork blue work along pprev only.
+uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex)
+{
+    const CBlockIndex* pprev = pindex->pprev;
+    if (!IsDAGWorkActiveAtHeight(pindex->nHeight))
+        return (pprev ? pprev->nChainTrust : 0) + pindex->GetBlockTrust();
+    const uint256 nBase = (pprev && IsDAGWorkActiveAtHeight(pprev->nHeight))
+                              ? pprev->nChainTrust : DAG_WORK_BASE;
+    return nBase + pindex->GetDAGBlockWork();
+}
+
+// Load-time trust of a post-fork index: its anchor record's blue score (the arrival value),
+// else the index-only value for an index without a vertex.
+uint256 GetLoadedChainTrust(CBlockIndex* pindex)
+{
+    if (!IsDAGWorkActiveAtHeight(pindex->nHeight))
+        return GetIndexOnlyChainTrust(pindex);
+    CDAGAnchorRecord rec;
+    const uint256 nScore = g_dagManager.GetAnchorRecord(pindex->GetBlockHash(), rec)
+                               ? rec.nScore : g_dagManager.ComputeDAGScore(pindex);
+    return nScore >= DAG_WORK_BASE ? nScore : GetIndexOnlyChainTrust(pindex);
+}
+
+// Strictly beats the current tip; equal post-fork trust breaks on the lower hash.
+bool BeatsBestTip(const CBlockIndex* pindex)
+{
+    if (pindex->nChainTrust != nBestChainTrust || !pindexBest || pindex == pindexBest)
+        return pindex->nChainTrust > nBestChainTrust;
+    return IsDAGWorkActiveAtHeight(pindex->nHeight) &&
+           IsDAGWorkActiveAtHeight(pindexBest->nHeight) &&
+           pindex->GetBlockHash() < pindexBest->GetBlockHash();
+}
+
+// Tip order: trust, then lower hash when both are post-fork, else height then hash.
+bool BetterTip(const CBlockIndex* a, const CBlockIndex* b)
+{
+    if (a->nChainTrust != b->nChainTrust)
+        return a->nChainTrust > b->nChainTrust;
+    if (!(IsDAGWorkActiveAtHeight(a->nHeight) && IsDAGWorkActiveAtHeight(b->nHeight)) &&
+        a->nHeight != b->nHeight)
+        return a->nHeight > b->nHeight;
+    return a->GetBlockHash() < b->GetBlockHash();
 }
 
 bool CBlockIndex::IsSuperMajority(int minVersion, const CBlockIndex* pstart, unsigned int nRequired, unsigned int nToCheck)
@@ -19261,7 +19481,7 @@ void RequestBlockDataRepair(CNode* pto)
     for (const auto& item : requests)
     {
         if (mapBlockDataRepair.empty() &&
-            (item.second->IsInMainChain() || item.second->nChainTrust <= nBestChainTrust))
+            (item.second->IsInMainChain() || !BeatsBestTip(item.second)))
             continue;
         vInv.push_back(CInv(MSG_BLOCK, item.first));
         if (vInv.size() >= 1000)
@@ -19350,7 +19570,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         if (p->IsInvalid())
             return error("ProcessBlock() : startup reconnect block %s is marked failed/invalid",
                          hash.ToString().substr(0,20).c_str());
-        if (p->IsInMainChain() || p->nChainTrust <= nBestChainTrust)
+        if (p->IsInMainChain() || !BeatsBestTip(p))
             return true;
         CTxDB txdb;
         if (!pblock->CheckBlock(true, true, false) || !pblock->SetBestChain(txdb, p))
@@ -21561,7 +21781,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 // header chain falls back to a per-block pprev walk.
                 pindexNew->BuildSkip();
 
-                pindexNew->nChainTrust = pindexPrev->nChainTrust + pindexNew->GetBlockTrust();
+                pindexNew->nChainTrust = GetIndexOnlyChainTrust(pindexNew);
 
                 if (pindexNew->nChainTrust > nBestChainTrust)
                 {

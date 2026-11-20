@@ -408,6 +408,9 @@ static bool IsBetterPoWTemplateParent(const CBlockIndex* pCandidate, const CBloc
         fBetter = true;
     else if (pCandidate->nChainTrust != pBest->nChainTrust)
         fBetter = pCandidate->nChainTrust > pBest->nChainTrust;
+    else if (pCandidate->phashBlock && pBest->phashBlock &&
+             IsDAGWorkActiveAtHeight(pCandidate->nHeight) && IsDAGWorkActiveAtHeight(pBest->nHeight))
+        fBetter = BetterTip(pCandidate, pBest);
     else if (pCandidate->nHeight != pBest->nHeight)
         fBetter = pCandidate->nHeight > pBest->nHeight;
     else if (pCandidate->phashBlock && pBest->phashBlock)
@@ -630,7 +633,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 CBlockIndex* pTip = miTip->second;
                 if (pTip->IsInvalid())
                     continue; // a flagged tip keeps its vertex but is never merged
-                if (pTip != pindexBest && pTip->nChainTrust > nBestChainTrust)
+                if (pTip != pindexBest && BeatsBestTip(pTip))
                     continue;
                 uint256 nScore = g_dagManager.ComputeDAGScore(pTip);
                 vTipScores.push_back(std::make_pair(nScore, hashTip));
@@ -658,7 +661,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 CBlockIndex* pTip = mi->second;
                 if (pTip->IsInvalid())
                     continue;
-                if (pTip != pindexBest && pTip->nChainTrust > nBestChainTrust)
+                if (pTip != pindexBest && BeatsBestTip(pTip))
                     continue;
                 if (pTip->nHeight < pindexPrev->nHeight - DAG_MERGE_DEPTH)
                     continue;

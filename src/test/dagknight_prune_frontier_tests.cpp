@@ -186,6 +186,9 @@ BOOST_AUTO_TEST_CASE(a_vertex_missing_above_the_prune_boundary_is_still_corrupti
         BOOST_REQUIRE(chain.Extend());
 
     chain.PruneVertex(0);
+    // Without its record the vertex has to be rebuilt from its parent.
+    g_dagManager.TestEraseAnchorRecord(chain.vHashes[1]);
+    g_dagManager.TestSetAllowFrontierSeed(false);
 
     // No prune has run: the parent should have a vertex and does not.
     g_dagManager.SetPrunedBelowHeight(-1);
@@ -195,9 +198,14 @@ BOOST_AUTO_TEST_CASE(a_vertex_missing_above_the_prune_boundary_is_still_corrupti
     g_dagManager.SetPrunedBelowHeight(chain.vBlocks[0]->nHeight);
     BOOST_CHECK(!g_dagManager.ColorBlockDAGKnight(chain.vBlocks[1]));
 
-    // One above it does.
+    // One above it does, but the vertex is at the state floor: no reseed there.
     g_dagManager.SetPrunedBelowHeight(chain.vBlocks[0]->nHeight + 1);
+    BOOST_CHECK(!g_dagManager.ColorBlockDAGKnight(chain.vBlocks[1]));
+
+    // Only the one-time record build may seed.
+    g_dagManager.TestSetAllowFrontierSeed(true);
     BOOST_CHECK(g_dagManager.ColorBlockDAGKnight(chain.vBlocks[1]));
+    g_dagManager.TestSetAllowFrontierSeed(false);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -183,6 +183,9 @@ Object blockToJSON(const CBlock& block, const CBlockIndex* blockindex, bool fPri
     result.push_back(Pair("time", (int64_t)block.GetBlockTime()));
     result.push_back(Pair("nonce", (uint64_t)block.nNonce));
     result.push_back(Pair("bits", HexBits(block.nBits)));
+    result.push_back(Pair("work", blockindex->GetBlockWork().GetHex()));
+    if (IsDAGWorkActiveAtHeight(blockindex->nHeight) && blockindex->nChainTrust >= DAG_WORK_BASE)
+        result.push_back(Pair("bluework", (blockindex->nChainTrust - DAG_WORK_BASE).GetHex()));
     result.push_back(Pair("difficulty", GetDifficulty(blockindex)));
     result.push_back(Pair("blocktrust", leftTrim(blockindex->GetBlockTrust().GetHex(), '0')));
     result.push_back(Pair("chaintrust", leftTrim(blockindex->nChainTrust.GetHex(), '0')));
@@ -384,6 +387,22 @@ Object blockToJSON(const CBlock& block, const CBlockIndex* blockindex, bool fPri
                     result.push_back(Pair("mergedblocks", merged));
                     result.push_back(Pair("mergesetacceptedtx", accepted));
                     result.push_back(Pair("mergesetskippedtx", mergeSkipped));
+                }
+                std::vector<std::pair<uint256, bool> > vMergeSet;
+                if (IsMergesetActiveAtHeight(blockindex->nHeight) &&
+                    g_dagManager.GetCachedDAGMergeSet(blockindex->GetBlockHash(), vMergeSet))
+                {
+                    Array colours;
+                    for (const std::pair<uint256, bool>& m : vMergeSet)
+                    {
+                        Object o;
+                        o.push_back(Pair("hash", m.first.GetHex()));
+                        o.push_back(Pair("blue", m.second));
+                        if (!m.second)
+                            o.push_back(Pair("unpaid", "red"));
+                        colours.push_back(o);
+                    }
+                    result.push_back(Pair("mergeset", colours));
                 }
             }
             result.push_back(Pair("epoch", GetEpochForHeight(blockindex->nHeight)));

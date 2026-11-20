@@ -11,6 +11,7 @@
 #include "blockprofile.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <queue>
 
 CDAGManager g_dagManager;
@@ -534,7 +535,8 @@ bool CDAGManager::InitBlockDAGData(CBlockIndex* pindex, const std::vector<uint25
             nLastRebuildTime = nNow;
             printf("InitBlockDAGData: tip flood detected (%d tips), triggering incremental rebuild\n",
                    (int)setDAGTips.size());
-            RebuildDAGOrderIncremental(nOrderCleanHeight);
+            if (!RebuildDAGOrderIncremental(nOrderCleanHeight))
+                printf("InitBlockDAGData: tip-flood rebuild failed on the best chain\n");
         }
     }
 
@@ -583,7 +585,10 @@ CBlockIndex* CDAGManager::SelectBestDAGTip() const
             fBetter = true;
         else if (it->second.nDAGScore == nBestScore)
         {
-            if (pindex->nHeight >= FORK_HEIGHT_EPOCH_STATE_V3 &&
+            if (IsDAGWorkActiveAtHeight(pindex->nHeight) &&
+                IsDAGWorkActiveAtHeight(pBest->nHeight))
+                fBetter = hashTip < pBest->GetBlockHash();
+            else if (pindex->nHeight >= FORK_HEIGHT_EPOCH_STATE_V3 &&
                 pBest->nHeight >= FORK_HEIGHT_EPOCH_STATE_V3)
             {
                 if (pindex->nHeight != pBest->nHeight)
@@ -1359,6 +1364,7 @@ void CDAGManager::RemoveBlockDAGData(const uint256& hashBlock)
     // Remove from tips and data
     setDAGTips.erase(hashBlock);
     mapDAGData.erase(it);
+    mapAnchorRecords.erase(hashBlock);
     reachIndex.NoteRemoved(hashBlock);
     InvalidateBlueSetCacheForBlock(hashBlock);
 }
@@ -1368,6 +1374,25 @@ void CDAGManager::RemoveBlockDAGData(const uint256& hashBlock)
 // CDAGManager: LevelDB Persistence
 // ---------------------------------------------------------------------------
 
+int nRegtestDAGPruneDepth = 0;
+
+// Regtest crash injection: exit without unwinding after the Nth link write, inside the
+// batch that also carries the anchor record, so neither reaches disk.
+static void MaybeKillAtDAGRecordWrite()
+{
+    extern bool fRegTest;
+    if (!fRegTest)
+        return;
+    static const int64_t nKillAt = GetArg("-regtestkillatdagrecord", 0);
+    static int64_t nWrites = 0;
+    if (nKillAt > 0 && ++nWrites >= nKillAt)
+    {
+        printf("regtestkillatdagrecord: exiting at DAG link write %d\n", (int)nWrites);
+        fflush(stdout);
+        std::_Exit(137);
+    }
+}
+
 bool CDAGManager::WriteDAGLinks(CTxDB& txdb, const uint256& hash)
 {
     LOCK(cs_dag);
@@ -1376,7 +1401,22 @@ bool CDAGManager::WriteDAGLinks(CTxDB& txdb, const uint256& hash)
     if (it == mapDAGData.end())
         return false;
 
-    return txdb.WriteDAGLinks(hash, it->second);
+    if (!txdb.WriteDAGLinks(hash, it->second))
+        return false;
+    MaybeKillAtDAGRecordWrite();
+    std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(hash);
+    if (rit == mapAnchorRecords.end())
+    {
+        // A coloured post-fork vertex always has a record; a pre-fork one may lose it to a failed recolour.
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hash);
+        if (it->second.nDAGScore != 0 && mi != mapBlockIndex.end() && mi->second &&
+            mi->second->nHeight >= FORK_HEIGHT_DAGKNIGHT &&
+            IsDAGWorkActiveAtHeight(mi->second->nHeight))
+            return error("WriteDAGLinks: coloured vertex %s has no anchor record",
+                         hash.ToString().substr(0,20).c_str());
+        return true;
+    }
+    return txdb.WriteDAGAnchorRecord(hash, rit->second);
 }
 
 // A V3 vertex binds to the immutable block-index parent chain: its primary parent is
@@ -1873,14 +1913,19 @@ size_t CDAGManager::GetLoadedEpochStateCount() const
 // CDAGManager: Rebuild Ordering
 // ---------------------------------------------------------------------------
 
-void CDAGManager::RebuildDAGOrder()
+bool CDAGManager::RebuildDAGOrder()
 {
     LOCK(cs_dag);
 
     // Clear blue set cache to avoid stale entries during rebuild
     mapBlueSetCache.clear();
-    mapDAGKnightAnchorCache.clear();
-    mapDAGKnightPastCache.clear();
+    // Recorded anchors are not recoloured, so their cached states stay valid.
+    if (fAllowFrontierSeed)
+    {
+        mapDAGKnightAnchorCache.clear();
+        mapDAGKnightPastCache.clear();
+    }
+    bool fOk = true;
 
     // Re-color all blocks and recompute scores
     // Process blocks in height order
@@ -1902,12 +1947,21 @@ void CDAGManager::RebuildDAGOrder()
         {
             if (mi->second->nHeight >= FORK_HEIGHT_DAGKNIGHT)
             {
-                if (ColorBlockDAGKnight(mi->second))
+                if (!ColorBlockDAGKnight(mi->second))
                 {
-                    CBlockDAGData rebuilt;
-                    if (GetDAGData(pair.second, rebuilt))
-                        mi->second->nChainTrust = rebuilt.nDAGScore;
+                    // Side vertices are skipped; a failure on the best chain fails the rebuild.
+                    const bool fOnBest = pindexBest && pindexBest->nHeight >= mi->second->nHeight &&
+                                         pindexBest->GetAncestor(mi->second->nHeight) == mi->second;
+                    printf("RebuildDAGOrder: colouring failed at %s height %d%s\n",
+                           pair.second.ToString().substr(0,20).c_str(), mi->second->nHeight,
+                           fOnBest ? " (best chain)" : "");
+                    if (fOnBest)
+                        fOk = false;
+                    continue;
                 }
+                CBlockDAGData rebuilt;
+                if (GetDAGData(pair.second, rebuilt))
+                    mi->second->nChainTrust = rebuilt.nDAGScore;
             }
             else
                 ColorBlock(mi->second);
@@ -1931,6 +1985,7 @@ void CDAGManager::RebuildDAGOrder()
         nBestChainTrust = pindexBest->nChainTrust;
 
     printf("RebuildDAGOrder: recolored and ordered %d DAG blocks\n", (int)vByHeight.size());
+    return fOk;
 }
 
 
@@ -1938,14 +1993,19 @@ void CDAGManager::RebuildDAGOrder()
 // CDAGManager: Incremental Rebuild (only recolors blocks above nCleanHeight)
 // ---------------------------------------------------------------------------
 
-void CDAGManager::RebuildDAGOrderIncremental(int nCleanHeight)
+bool CDAGManager::RebuildDAGOrderIncremental(int nCleanHeight)
 {
     LOCK(cs_dag);
 
     // Clear blue set cache to avoid stale entries during rebuild
     mapBlueSetCache.clear();
-    mapDAGKnightAnchorCache.clear();
-    mapDAGKnightPastCache.clear();
+    // Recorded anchors are not recoloured, so their cached states stay valid.
+    if (fAllowFrontierSeed)
+    {
+        mapDAGKnightAnchorCache.clear();
+        mapDAGKnightPastCache.clear();
+    }
+    bool fOk = true;
 
     std::vector<std::pair<int, uint256>> vByHeight;
 
@@ -1965,12 +2025,21 @@ void CDAGManager::RebuildDAGOrderIncremental(int nCleanHeight)
         {
             if (mi->second->nHeight >= FORK_HEIGHT_DAGKNIGHT)
             {
-                if (ColorBlockDAGKnight(mi->second))
+                if (!ColorBlockDAGKnight(mi->second))
                 {
-                    CBlockDAGData rebuilt;
-                    if (GetDAGData(pair.second, rebuilt))
-                        mi->second->nChainTrust = rebuilt.nDAGScore;
+                    // Side vertices are skipped; a failure on the best chain fails the rebuild.
+                    const bool fOnBest = pindexBest && pindexBest->nHeight >= mi->second->nHeight &&
+                                         pindexBest->GetAncestor(mi->second->nHeight) == mi->second;
+                    printf("RebuildDAGOrder: colouring failed at %s height %d%s\n",
+                           pair.second.ToString().substr(0,20).c_str(), mi->second->nHeight,
+                           fOnBest ? " (best chain)" : "");
+                    if (fOnBest)
+                        fOk = false;
+                    continue;
                 }
+                CBlockDAGData rebuilt;
+                if (GetDAGData(pair.second, rebuilt))
+                    mi->second->nChainTrust = rebuilt.nDAGScore;
             }
             else
                 ColorBlock(mi->second);
@@ -1995,6 +2064,7 @@ void CDAGManager::RebuildDAGOrderIncremental(int nCleanHeight)
 
     printf("RebuildDAGOrderIncremental: recolored %d blocks above height %d\n",
            (int)vByHeight.size(), nCleanHeight);
+    return fOk;
 }
 
 
@@ -2013,7 +2083,8 @@ bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
 {
     LOCK(cs_dag);
 
-    int nPruneBelow = ClampPruneBoundary(nHeight - DAG_PRUNE_DEPTH);
+    const int nDepth = nRegtestDAGPruneDepth > 0 ? nRegtestDAGPruneDepth : DAG_PRUNE_DEPTH;
+    int nPruneBelow = ClampPruneBoundary(nHeight - nDepth);
     if (nPruneBelow <= 0)
         return true; // nothing to prune
 
@@ -2030,7 +2101,9 @@ bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
         if (mi == mapBlockIndex.end())
             continue;
 
-        if (mi->second->nHeight < nPruneBelow)
+        // Links and records are kept a margin below the floor, so every state at or
+        // above it loads from records.
+        if (mi->second->nHeight < nPruneBelow - DAG_ANCHOR_RECORD_MARGIN)
             vToErase.push_back(pair.first);
     }
 
@@ -2043,7 +2116,7 @@ bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
 
     for (const uint256& hash : vToErase)
     {
-        if (!txdb.EraseDAGLinks(hash))
+        if (!txdb.EraseDAGLinks(hash) || !txdb.EraseDAGAnchorRecord(hash))
         {
             txdb.TxnAbort();
             return false;
@@ -2094,8 +2167,25 @@ bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
     }
 
     nPrunedBelowHeight = nPruneBelow;
-    mapDAGKnightAnchorCache.clear();
-    mapDAGKnightPastCache.clear();
+    // Only the pruned keys leave the caches; retained states equal their records.
+    for (const uint256& hash : vToErase)
+    {
+        mapDAGKnightAnchorCache.erase(hash);
+        mapDAGKnightPastCache.erase(hash);
+        mapAnchorRecords.erase(hash);
+    }
+
+    // Stale side tips past the merge depth can never be merged.
+    for (std::set<uint256>::iterator it = setDAGTips.begin(); it != setDAGTips.end(); )
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator ti = mapBlockIndex.find(*it);
+        if (ti != mapBlockIndex.end() && ti->second && ti->second != pindexBest &&
+            ti->second->nHeight + DAG_MERGE_DEPTH < nBestHeight &&
+            ti->second->nChainTrust <= nBestChainTrust)
+            setDAGTips.erase(it++);
+        else
+            ++it;
+    }
 
     if (nPruned > 0)
         printf("PruneDAGData: pruned %d entries below height %d (%d remaining)\n",
@@ -4170,6 +4260,25 @@ std::vector<uint256> CDAGManager::GetVerticesAbove(int nHeight) const
     return vOut;
 }
 
+std::vector<uint256> CDAGManager::DropPreForkRecordsAbove(int nHeight)
+{
+    LOCK(cs_dag);
+    std::vector<uint256> vOut;
+    for (std::map<uint256, CBlockDAGData>::const_iterator it = mapDAGData.begin();
+         it != mapDAGData.end(); ++it)
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(it->first);
+        if (mi == mapBlockIndex.end() || !mi->second || mi->second->nHeight <= nHeight ||
+            IsDAGWorkActiveAtHeight(mi->second->nHeight))
+            continue;
+        mapAnchorRecords.erase(it->first);
+        mapDAGKnightAnchorCache.erase(it->first);
+        mapDAGKnightPastCache.erase(it->first);
+        vOut.push_back(it->first);
+    }
+    return vOut;
+}
+
 int CDAGManager::GetMinRebuiltVertexHeight() const
 {
     LOCK(cs_dag);
@@ -4203,6 +4312,14 @@ void CDAGManager::SetPrunedBelowHeight(int nHeight)
 uint256 CDAGManager::GetDAGKnightSelectedParent(
     const std::vector<uint256>& vParents) const
 {
+    if (vParents.empty())
+        return uint256();
+    // Anchor height follows the primary parent.
+    std::map<uint256, CBlockIndex*>::const_iterator pmi = mapBlockIndex.find(vParents[0]);
+    if (pmi != mapBlockIndex.end() && pmi->second &&
+        IsDAGWorkActiveAtHeight(pmi->second->nHeight + 1))
+        return GetDAGWorkSelectedParent(vParents);
+
     uint256 hashBest;
     uint256 nBestScore = 0;
     bool fBestPrimary = false;
@@ -4236,6 +4353,36 @@ uint256 CDAGManager::GetDAGKnightSelectedParent(
         }
     }
     return hashBest;
+}
+
+// From the work fork: greatest (blue work, lower hash) among post-fork parents; a
+// post-fork parent outranks any pre-fork one; all pre-fork means the primary.
+uint256 CDAGManager::GetDAGWorkSelectedParent(
+    const std::vector<uint256>& vParents) const
+{
+    uint256 hashBest;
+    uint256 nBestScore = 0;
+    for (size_t i = 0; i < vParents.size(); ++i)
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(vParents[i]);
+        if (mi == mapBlockIndex.end() || !mi->second ||
+            !IsDAGWorkActiveAtHeight(mi->second->nHeight))
+            continue;
+        uint256 nScore = mi->second->nChainTrust;
+        std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(vParents[i]);
+        std::map<uint256, CBlockDAGData>::const_iterator dit = mapDAGData.find(vParents[i]);
+        if (rit != mapAnchorRecords.end())
+            nScore = rit->second.nScore;
+        else if (dit != mapDAGData.end() && dit->second.nDAGScore != 0)
+            nScore = dit->second.nDAGScore;
+        if (hashBest == 0 || nScore > nBestScore ||
+            (nScore == nBestScore && vParents[i] < hashBest))
+        {
+            hashBest = vParents[i];
+            nBestScore = nScore;
+        }
+    }
+    return hashBest == 0 ? vParents[0] : hashBest;
 }
 
 bool CDAGManager::IsDAGAncestor(const uint256& hashAncestor,
@@ -4482,6 +4629,7 @@ bool CDAGManager::CheckMergesetParentSet(
         strError = "mergeset anchor has no primary parent";
         return false;
     }
+    // From the work fork an all-pre-fork parent set selects its primary as declared.
     if (GetDAGKnightSelectedParent(vParents) != vParents[0])
     {
         strError = "selected parent is not the primary parent";
@@ -4506,6 +4654,12 @@ bool CDAGManager::GetDAGMergeSet(
 {
     LOCK(cs_dag);
     vMergeSet.clear();
+    std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(hashBlock);
+    if (rit != mapAnchorRecords.end())
+    {
+        vMergeSet = rit->second.vMergeSet;
+        return true;
+    }
     if (!EnsureDAGKnightAnchorState(hashBlock))
     {
         strError = "DAGKNIGHT anchor state unavailable";
@@ -4518,6 +4672,30 @@ bool CDAGManager::GetDAGMergeSet(
         strError = "DAGKNIGHT order delta does not end at its anchor";
         return false;
     }
+    vMergeSet.assign(vDelta.begin(), vDelta.end() - 1);
+    return true;
+}
+
+// Cache only; never builds anchor state.
+bool CDAGManager::GetCachedDAGMergeSet(
+    const uint256& hashBlock,
+    std::vector<std::pair<uint256, bool> >& vMergeSet) const
+{
+    LOCK(cs_dag);
+    vMergeSet.clear();
+    std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(hashBlock);
+    if (rit != mapAnchorRecords.end())
+    {
+        vMergeSet = rit->second.vMergeSet;
+        return true;
+    }
+    std::map<uint256, CDAGKnightAnchorState>::const_iterator it =
+        mapDAGKnightAnchorCache.find(hashBlock);
+    if (it == mapDAGKnightAnchorCache.end())
+        return false;
+    const std::vector<std::pair<uint256, bool> >& vDelta = it->second.vOrderDelta;
+    if (vDelta.empty() || vDelta.back().first != hashBlock)
+        return false;
     vMergeSet.assign(vDelta.begin(), vDelta.end() - 1);
     return true;
 }
@@ -4636,9 +4814,13 @@ bool CDAGManager::BuildDAGKnightAnchorStateFrom(
         else if (!fParentIndexed ||
                  pi->second->nHeight < nPrunedBelowHeight)
         {
-            // This block is the first retained vertex on its selected-parent
-            // chain. Its persisted cumulative score/k seed the disposable
-            // cache; descendants extend it.
+            // Records cover every vertex at or above the floor, so a seed is only
+            // allowed below it, or during the one-time record build.
+            if (!fAllowFrontierSeed && pindexAnchor->nHeight >= nPrunedBelowHeight)
+            {
+                strError = "DAGKNIGHT anchor above the state floor has no selected-parent record";
+                return false;
+            }
             if (data.nDAGScore == 0 ||
                 data.nInferredK < DAGKNIGHT_K_FLOOR ||
                 data.nInferredK > DAGKNIGHT_K_CEILING)
@@ -4660,6 +4842,40 @@ bool CDAGManager::BuildDAGKnightAnchorStateFrom(
             strError = "DAGKNIGHT selected-parent frontier is corrupt";
             return false;
         }
+    }
+
+    const bool fDAGWork = IsDAGWorkActiveAtHeight(pindexAnchor->nHeight);
+    if (fDAGWork)
+    {
+        // Blue work restarts at the fork. The window keeps post-fork blues and the
+        // anchor's own pre-fork pprev chain; pre-fork side blocks are not carried.
+        std::map<uint256, CBlockIndex*>::const_iterator spi =
+            mapBlockIndex.find(stateOut.hashSelectedParent);
+        if (spi == mapBlockIndex.end() || !spi->second ||
+            !IsDAGWorkActiveAtHeight(spi->second->nHeight))
+            stateOut.nScore = DAG_WORK_BASE;
+        std::set<uint256> setChain;
+        for (const CBlockIndex* p = pindexAnchor->pprev;
+             p && p->nHeight >= pindexAnchor->nHeight - DAGKNIGHT_MAX_ANTICONE_WINDOW - 1;
+             p = p->pprev)
+            setChain.insert(p->GetBlockHash());
+        std::vector<uint256> vWindow;
+        for (size_t i = 0; i < stateOut.vBlueWindow.size(); ++i)
+        {
+            std::map<uint256, CBlockIndex*>::const_iterator wi =
+                mapBlockIndex.find(stateOut.vBlueWindow[i]);
+            if (wi == mapBlockIndex.end() || !wi->second)
+                continue;
+            if (IsDAGWorkActiveAtHeight(wi->second->nHeight) ||
+                setChain.count(stateOut.vBlueWindow[i]))
+                vWindow.push_back(stateOut.vBlueWindow[i]);
+        }
+        // Chain ancestors come from pprev, not the cache, so a seeded state matches an arrival one.
+        const std::set<uint256> setHave(vWindow.begin(), vWindow.end());
+        for (std::set<uint256>::const_iterator ci = setChain.begin(); ci != setChain.end(); ++ci)
+            if (!setHave.count(*ci) && mapDAGData.count(*ci))
+                vWindow.push_back(*ci);
+        stateOut.vBlueWindow.swap(vWindow);
     }
 
     std::vector<uint256> vCandidates;
@@ -4749,7 +4965,8 @@ bool CDAGManager::BuildDAGKnightAnchorStateFrom(
                 strError = "DAGKNIGHT candidate block index is invalid";
                 return false;
             }
-            stateOut.nScore = stateOut.nScore + ci->second->GetBlockTrust();
+            stateOut.nScore = stateOut.nScore +
+                (fDAGWork ? ci->second->GetDAGBlockWork() : ci->second->GetBlockTrust());
         }
     }
 
@@ -4771,7 +4988,8 @@ bool CDAGManager::BuildDAGKnightAnchorStateFrom(
     stateOut.vOrderDelta = vColored;
     stateOut.vOrderDelta.push_back(std::make_pair(hashAnchor, true));
     stateOut.vBlueWindow.push_back(hashAnchor);
-    stateOut.nScore = stateOut.nScore + pindexAnchor->GetBlockTrust();
+    stateOut.nScore = stateOut.nScore +
+        (fDAGWork ? pindexAnchor->GetDAGBlockWork() : pindexAnchor->GetBlockTrust());
 
     const int nMinBlueHeight =
         pindexAnchor->nHeight - DAGKNIGHT_MAX_ANTICONE_WINDOW;
@@ -4798,12 +5016,25 @@ bool CDAGManager::EnsureDAGKnightAnchorState(
     if (mapDAGKnightAnchorCache.count(hashAnchor))
         return true;
 
+    // Walk down only through vertices that have neither a cached state nor a record.
     std::vector<uint256> vBuild;
     std::set<uint256> setVisited;
     uint256 hash = hashAnchor;
-    while (mapDAGData.count(hash) &&
-           !mapDAGKnightAnchorCache.count(hash))
+    while (mapDAGData.count(hash) && !mapDAGKnightAnchorCache.count(hash))
     {
+        if (mapAnchorRecords.count(hash))
+        {
+            CDAGKnightAnchorState state;
+            std::string strError;
+            if (!LoadAnchorState(hash, state, strError))
+            {
+                printf("EnsureDAGKnightAnchorState: %s for %s\n",
+                       strError.c_str(), hash.ToString().substr(0,20).c_str());
+                return false;
+            }
+            CacheDAGKnightAnchorState(hash, state);
+            break;
+        }
         if (!setVisited.insert(hash).second)
             return false;
         vBuild.push_back(hash);
@@ -4830,8 +5061,283 @@ bool CDAGManager::EnsureDAGKnightAnchorState(
             return false;
         }
         CacheDAGKnightAnchorState(*it, state);
+        if (state.nScore != 0)
+        {
+            std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(*it);
+            if (mi != mapBlockIndex.end() && mi->second)
+                RecordFromState(*it, state, mi->second->nHeight, mapAnchorRecords[*it]);
+        }
     }
     return mapDAGKnightAnchorCache.count(hashAnchor) != 0;
+}
+
+void CDAGManager::RecordFromState(const uint256& hashAnchor, const CDAGKnightAnchorState& state,
+                                  int nHeight, CDAGAnchorRecord& recOut) const
+{
+    recOut = CDAGAnchorRecord();
+    recOut.nVersion = IsDAGWorkActiveAtHeight(nHeight) ? DAG_ANCHOR_RECORD_WORK
+                                                       : DAG_ANCHOR_RECORD_LEGACY;
+    recOut.hashSelectedParent = state.hashSelectedParent;
+    recOut.nScore = state.nScore;
+    recOut.nK = (unsigned char)std::max(0, std::min(255, state.nInferredK));
+    recOut.nSampleK = state.vPressureSamples.empty() ? recOut.nK : state.vPressureSamples.back();
+    if (!state.vOrderDelta.empty() && state.vOrderDelta.back().first == hashAnchor)
+        recOut.vMergeSet.assign(state.vOrderDelta.begin(), state.vOrderDelta.end() - 1);
+    else
+        recOut.vMergeSet = state.vOrderDelta;
+}
+
+int CDAGManager::GetAnchorStateFloor() const
+{
+    return nPrunedBelowHeight;
+}
+
+// The state an anchor had on arrival, from records alone: the blue window is the union of
+// each selected-parent ancestor and its blue merged blocks above the window floor (the
+// colouring only counts window members, so set equality suffices); samples are the last
+// DAGKNIGHT_K_SAMPLE_DEPTH sample bytes down the same chain. From the work fork, a
+// pre-fork merged block survives only in the window of the anchor that merged it.
+bool CDAGManager::LoadAnchorState(const uint256& hashAnchor, CDAGKnightAnchorState& stateOut,
+                                  std::string& strError) const
+{
+    stateOut = CDAGKnightAnchorState();
+    std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(hashAnchor);
+    std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashAnchor);
+    if (rit == mapAnchorRecords.end() || mi == mapBlockIndex.end() || !mi->second)
+    {
+        strError = "anchor record unavailable";
+        return false;
+    }
+    const CDAGAnchorRecord& rec = rit->second;
+    const int nHeight = mi->second->nHeight;
+    const bool fWork = IsDAGWorkActiveAtHeight(nHeight);
+    const int nMinBlue = nHeight - DAGKNIGHT_MAX_ANTICONE_WINDOW;
+    stateOut.hashSelectedParent = rec.hashSelectedParent;
+    stateOut.nScore = rec.nScore;
+    stateOut.nInferredK = rec.nK;
+    stateOut.vOrderDelta = rec.vMergeSet;
+    stateOut.vOrderDelta.push_back(std::make_pair(hashAnchor, true));
+
+    std::set<uint256> setWindow;
+    std::vector<unsigned char> vSamples; // newest first
+    uint256 hash = hashAnchor;
+    const CDAGAnchorRecord* pRec = &rec;
+    int nH = nHeight;
+    for (int nSteps = 0; ; ++nSteps)
+    {
+        if (nSteps > DAG_ANCHOR_RECORD_MARGIN + DAGKNIGHT_K_SAMPLE_DEPTH + 2)
+            break;
+        const bool fWindow = nH >= nMinBlue;
+        if (!fWindow && vSamples.size() >= (size_t)DAGKNIGHT_K_SAMPLE_DEPTH)
+            break;
+        if (fWindow)
+        {
+            setWindow.insert(hash);
+            for (size_t i = 0; i < pRec->vMergeSet.size(); ++i)
+            {
+                if (!pRec->vMergeSet[i].second)
+                    continue;
+                std::map<uint256, CBlockIndex*>::const_iterator bi =
+                    mapBlockIndex.find(pRec->vMergeSet[i].first);
+                if (bi == mapBlockIndex.end() || !bi->second || bi->second->nHeight < nMinBlue)
+                    continue;
+                if (fWork && hash != hashAnchor && !IsDAGWorkActiveAtHeight(bi->second->nHeight))
+                    continue;
+                setWindow.insert(pRec->vMergeSet[i].first);
+            }
+        }
+        if (vSamples.size() < (size_t)DAGKNIGHT_K_SAMPLE_DEPTH)
+            vSamples.push_back(pRec->nSampleK);
+
+        uint256 hashNext = pRec->hashSelectedParent;
+        // Pre-fork records carry node-local selected parents; follow pprev as the arrival window does.
+        if (fWork)
+        {
+            std::map<uint256, CBlockIndex*>::const_iterator ci = mapBlockIndex.find(hash);
+            const CBlockIndex* pPrev = (ci != mapBlockIndex.end() && ci->second) ? ci->second->pprev : NULL;
+            if (pPrev && !IsDAGWorkActiveAtHeight(pPrev->nHeight))
+                hashNext = pPrev->GetBlockHash();
+        }
+        if (hashNext == 0 || !mapDAGData.count(hashNext))
+            break; // chain start: below the DAG fork, or past the retained data
+        std::map<uint256, CDAGAnchorRecord>::const_iterator nit = mapAnchorRecords.find(hashNext);
+        std::map<uint256, CBlockIndex*>::const_iterator ni = mapBlockIndex.find(hashNext);
+        if (nit == mapAnchorRecords.end() || ni == mapBlockIndex.end() || !ni->second)
+        {
+            // A retained vertex without a record cannot be reconstructed; never reseed.
+            strError = "anchor record missing for retained ancestor " +
+                       hashNext.ToString().substr(0,20);
+            return false;
+        }
+        hash = hashNext;
+        pRec = &nit->second;
+        nH = ni->second->nHeight;
+    }
+    stateOut.vPressureSamples.assign(vSamples.rbegin(), vSamples.rend());
+    stateOut.vBlueWindow.assign(setWindow.begin(), setWindow.end());
+    return true;
+}
+
+bool CDAGManager::LoadAnchorRecords(CTxDB& txdb)
+{
+    LOCK(cs_dag);
+    std::map<uint256, CDAGAnchorRecord> mapLoaded;
+    if (!txdb.IterateDAGAnchorRecords(mapLoaded))
+        return false;
+    mapAnchorRecords.clear();
+    for (std::map<uint256, CDAGAnchorRecord>::const_iterator it = mapLoaded.begin();
+         it != mapLoaded.end(); ++it)
+        if (mapDAGData.count(it->first))
+            mapAnchorRecords.insert(*it);
+    mapDAGKnightAnchorCache.clear();
+    int nMarker = 0;
+    fAllowFrontierSeed = !txdb.ReadDAGAnchorRecordsBuilt(nMarker) || nMarker != 1;
+    printf("LoadAnchorRecords: %d anchor records for %d vertices%s\n",
+           (int)mapAnchorRecords.size(), (int)mapDAGData.size(),
+           fAllowFrontierSeed ? " (one-time record build pending)" : "");
+    return true;
+}
+
+// One-time build: every DAGKNIGHT-era vertex without a persisted record gets one from the
+// colouring the startup rebuild just produced. After this nothing is recoloured.
+bool CDAGManager::MigrateAnchorRecords(CTxDB& txdb)
+{
+    LOCK(cs_dag);
+    std::map<uint256, CDAGAnchorRecord> mapPersisted;
+    if (!txdb.IterateDAGAnchorRecords(mapPersisted))
+        return false;
+    std::vector<std::pair<int, uint256> > vByHeight;
+    for (std::map<uint256, CBlockDAGData>::const_iterator it = mapDAGData.begin();
+         it != mapDAGData.end(); ++it)
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(it->first);
+        if (mi != mapBlockIndex.end() && mi->second && mi->second->nHeight >= FORK_HEIGHT_DAGKNIGHT)
+            vByHeight.push_back(std::make_pair(mi->second->nHeight, it->first));
+    }
+    std::sort(vByHeight.begin(), vByHeight.end());
+    for (size_t i = 0; i < vByHeight.size(); ++i)
+    {
+        const uint256& hash = vByHeight[i].second;
+        if (mapAnchorRecords.count(hash) || !EnsureDAGKnightAnchorState(hash))
+            continue;
+        std::map<uint256, CDAGKnightAnchorState>::const_iterator cit =
+            mapDAGKnightAnchorCache.find(hash);
+        if (cit != mapDAGKnightAnchorCache.end() && cit->second.nScore != 0)
+            RecordFromState(hash, cit->second, vByHeight[i].first, mapAnchorRecords[hash]);
+    }
+    int nWritten = 0;
+    if (!txdb.TxnBegin())
+        return false;
+    for (size_t i = 0; i < vByHeight.size(); ++i)
+    {
+        std::map<uint256, CDAGAnchorRecord>::const_iterator rit =
+            mapAnchorRecords.find(vByHeight[i].second);
+        if (rit == mapAnchorRecords.end())
+            continue;
+        std::map<uint256, CDAGAnchorRecord>::const_iterator pit = mapPersisted.find(rit->first);
+        if (pit != mapPersisted.end() && pit->second == rit->second)
+            continue;
+        if (!txdb.WriteDAGAnchorRecord(rit->first, rit->second))
+        {
+            txdb.TxnAbort();
+            return false;
+        }
+        nWritten++;
+    }
+    if (!txdb.WriteDAGAnchorRecordsBuilt(1) || !txdb.TxnCommit())
+    {
+        txdb.TxnAbort();
+        return false;
+    }
+    fAllowFrontierSeed = false;
+    // Every later state comes from records, never from a seeded cache entry.
+    mapDAGKnightAnchorCache.clear();
+    printf("MigrateAnchorRecords: wrote %d anchor records\n", nWritten);
+    return true;
+}
+
+bool CDAGManager::GetAnchorRecord(const uint256& hash, CDAGAnchorRecord& recOut) const
+{
+    LOCK(cs_dag);
+    std::map<uint256, CDAGAnchorRecord>::const_iterator it = mapAnchorRecords.find(hash);
+    if (it == mapAnchorRecords.end())
+        return false;
+    recOut = it->second;
+    return true;
+}
+
+size_t CDAGManager::GetAnchorRecordCount() const
+{
+    LOCK(cs_dag);
+    return mapAnchorRecords.size();
+}
+
+void CDAGManager::TestClearAnchorCaches() const
+{
+    LOCK(cs_dag);
+    mapDAGKnightAnchorCache.clear();
+    mapDAGKnightPastCache.clear();
+}
+
+bool CDAGManager::TestLoadedStateMatchesCached(const uint256& hash, std::string& strWhy) const
+{
+    LOCK(cs_dag);
+    std::map<uint256, CDAGKnightAnchorState>::const_iterator cit = mapDAGKnightAnchorCache.find(hash);
+    if (cit == mapDAGKnightAnchorCache.end())
+    {
+        strWhy = "no cached state";
+        return false;
+    }
+    CDAGKnightAnchorState loaded;
+    if (!LoadAnchorState(hash, loaded, strWhy))
+        return false;
+    const CDAGKnightAnchorState& a = cit->second;
+    std::set<uint256> wa(a.vBlueWindow.begin(), a.vBlueWindow.end());
+    std::set<uint256> wb(loaded.vBlueWindow.begin(), loaded.vBlueWindow.end());
+    if (a.hashSelectedParent != loaded.hashSelectedParent) strWhy = "selected parent";
+    else if (a.nScore != loaded.nScore) strWhy = "score";
+    else if (a.nInferredK != loaded.nInferredK) strWhy = "k";
+    else if (a.vPressureSamples != loaded.vPressureSamples) strWhy = "samples";
+    else if (wa != wb) strWhy = "blue window";
+    else if (a.vOrderDelta != loaded.vOrderDelta) strWhy = "order";
+    else return true;
+    return false;
+}
+
+void CDAGManager::TestSetRecordSelectedParent(const uint256& hash, const uint256& hashParent)
+{
+    LOCK(cs_dag);
+    std::map<uint256, CDAGAnchorRecord>::iterator it = mapAnchorRecords.find(hash);
+    if (it != mapAnchorRecords.end())
+        it->second.hashSelectedParent = hashParent;
+}
+
+void CDAGManager::TestEraseAnchorRecord(const uint256& hash)
+{
+    LOCK(cs_dag);
+    mapAnchorRecords.erase(hash);
+    mapDAGKnightAnchorCache.erase(hash);
+}
+
+bool CDAGManager::TestEnsureAnchorState(const uint256& hash) const
+{
+    LOCK(cs_dag);
+    return EnsureDAGKnightAnchorState(hash);
+}
+
+uint256 CDAGManager::TestSelectedParent(const std::vector<uint256>& vParents) const
+{
+    LOCK(cs_dag);
+    return GetDAGKnightSelectedParent(vParents);
+}
+
+bool CDAGManager::TestGetAnchorScore(const uint256& hash, uint256& nScore) const
+{
+    LOCK(cs_dag);
+    if (!EnsureDAGKnightAnchorState(hash))
+        return false;
+    nScore = mapDAGKnightAnchorCache[hash].nScore;
+    return true;
 }
 
 int CDAGManager::InferLocalK(const uint256& hashBlock) const
@@ -4967,12 +5473,25 @@ bool CDAGManager::ColorBlockDAGKnight(CBlockIndex* pindex)
     if (it == mapDAGData.end())
         return false;
 
+    // A record is the anchor's colouring for good; only a vertex without one is coloured.
+    std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(hash);
+    if (rit != mapAnchorRecords.end())
+    {
+        if (rit->second.nScore == 0)
+            return false;
+        it->second.fBlue = true;
+        it->second.nDAGScore = rit->second.nScore;
+        it->second.nInferredK = rit->second.nK;
+        return true;
+    }
     mapDAGKnightAnchorCache.erase(hash);
     if (!EnsureDAGKnightAnchorState(hash))
         return false;
     std::map<uint256, CDAGKnightAnchorState>::const_iterator sit =
         mapDAGKnightAnchorCache.find(hash);
     if (sit == mapDAGKnightAnchorCache.end())
+        return false;
+    if (sit->second.nScore == 0)
         return false;
     it->second.fBlue = true;
     it->second.nDAGScore = sit->second.nScore;

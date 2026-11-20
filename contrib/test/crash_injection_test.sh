@@ -1052,6 +1052,52 @@ if [ "${REORG_RESTARTED:-0}" = "1" ]; then
 fi
 
 # ===========================================================================
+header "6. Exit inside the DAG link and anchor-record batch"
+# ===========================================================================
+# The victim exits after its Nth DAG link write, before the batch that also carries the
+# anchor record commits. Neither may reach disk alone: the restart must load, refetch and
+# agree with the control on every committed value.
+
+DAG_KILL_AT="${CRASH_DAG_RECORD_KILL_AT:-25}"
+stop_node 1 >/dev/null 2>&1 || kill_node 1 >/dev/null 2>&1 || true
+rm -f "$(node_dir 1)/innovad.pid" 2>/dev/null
+daemon_pids 0 >/dev/null 2>&1 || start_node 0 || { fail "producer did not restart"; exit 1; }
+daemon_pids 2 >/dev/null 2>&1 || start_node 2 || { fail "control did not restart"; exit 1; }
+H_DAGREC=$(( $(height 0) + 60 ))
+mine_to 0 "$H_DAGREC" || { fail "producer could not reach $H_DAGREC"; exit 1; }
+launch_node_with 1 "-regtestkillatdagrecord=$DAG_KILL_AT"
+for i in $(seq 1 300); do
+    daemon_pids 1 >/dev/null 2>&1 || break
+    sleep 1
+done
+rm -f "$(node_dir 1)/innovad.pid" 2>/dev/null
+if grep -q "regtestkillatdagrecord: exiting" "$(victim_log)" 2>/dev/null; then
+    success "victim exited inside DAG link write $DAG_KILL_AT"
+else
+    fail "the DAG record kill point was never reached"
+    kill_node 1 >/dev/null 2>&1 || true
+fi
+if start_node 1; then
+    success "victim restarted after the DAG record kill"
+    connect_peers 1
+    if wait_converge 1 0 && wait_converge 2 0; then
+        if grep -q "anchor record missing\|no selected-parent record\|has no anchor record" "$(victim_log)"; then
+            fail "the victim reported a missing anchor record after the kill"
+        else
+            success "no anchor record went missing across the kill"
+        fi
+        capture 1 dagrec-victim
+        capture 2 dagrec-control
+        compare_states dagrec-victim dagrec-control "DAG record kill"
+    else
+        fail "victim and control never converged after the DAG record kill"
+    fi
+else
+    diagnose_failed_start "DAG record kill"
+    fail "victim did not restart after the DAG record kill"
+fi
+
+# ===========================================================================
 header "Evidence"
 # ===========================================================================
 
