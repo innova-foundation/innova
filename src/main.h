@@ -756,6 +756,11 @@ struct ReorgGuardRepairBypassScope
 class CTxDB;
 /** The best chain is past the fork and no 5.2.0.5 binary connected it. */
 bool IsRules5205LateUpgradePending(CTxDB& txdb);
+/** Rewind target, or NULL. Also catches a downgrade that connected blocks past the fork. */
+CBlockIndex* GetRules5205RewindTarget(CTxDB& txdb);
+/** Committed rewind heights from nTip down to nTarget, at most nChunk apart. */
+std::vector<int> GetRules5205RewindSteps(int nTip, int nTarget, int nChunk);
+static const int RULES5205_REWIND_STEP = 2000;
 /** A datadir past the fork that no 5.2.0.5 binary connected is rewound to fork - 1 and
  *  reconnected from disk under these rules. False with strError on failure. */
 bool ApplyRules5205LateUpgrade(std::string& strError);

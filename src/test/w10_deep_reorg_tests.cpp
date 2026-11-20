@@ -348,6 +348,81 @@ BOOST_AUTO_TEST_CASE(late_upgrade_pending_only_past_an_unmarked_fork)
     nRegtestPrivateFinalityHeight = nSaved;
 }
 
+BOOST_AUTO_TEST_CASE(late_upgrade_rewind_steps_are_bounded)
+{
+    std::vector<int> v = GetRules5205RewindSteps(10000, 4999, 2000);
+    BOOST_REQUIRE_EQUAL(v.size(), 3U);
+    BOOST_CHECK_EQUAL(v[0], 8000);
+    BOOST_CHECK_EQUAL(v[1], 6000);
+    BOOST_CHECK_EQUAL(v[2], 4999);
+    v = GetRules5205RewindSteps(5000, 4999, 2000);
+    BOOST_REQUIRE_EQUAL(v.size(), 1U);
+    BOOST_CHECK_EQUAL(v[0], 4999);
+    BOOST_CHECK(GetRules5205RewindSteps(4999, 4999, 2000).empty());
+    BOOST_CHECK_EQUAL(GetRules5205RewindSteps(10, 0, 0).size(), 10U);
+}
+
+// A downgrade that connects past the fork and an upgrade back are rewound to the last
+// block these rules connected; a disconnect alone needs no rewind.
+BOOST_AUTO_TEST_CASE(late_upgrade_target_follows_the_recorded_tip)
+{
+    LOCK(cs_main);
+    const int nSaved = nRegtestPrivateFinalityHeight;
+    CBlockIndex* tip = Tip(FORK_HEIGHT_DAG + 40);
+    const int nFork = FORK_HEIGHT_DAG + 10;
+    nRegtestPrivateFinalityHeight = nFork;
+    CTxDB txdb;
+    const bool fMarked = txdb.HaveRules5205Marker();
+    uint256 hashSaved;
+    const bool fHadTip = txdb.ReadRules5205Tip(hashSaved);
+
+    // No marker: rewind to fork - 1.
+    BOOST_REQUIRE(txdb.EraseRules5205Marker());
+    BOOST_REQUIRE(txdb.EraseRules5205Tip());
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == tip->GetAncestor(nFork - 1));
+    // Marker without a tip record: trusted.
+    BOOST_REQUIRE(txdb.WriteRules5205Marker());
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == NULL);
+    // Recorded tip is the tip: nothing to do.
+    BOOST_REQUIRE(txdb.WriteRules5205Tip(tip->GetBlockHash()));
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == NULL);
+    BOOST_CHECK(!IsRules5205LateUpgradePending(txdb));
+    {
+        std::string strApply;
+        BOOST_CHECK(ApplyRules5205LateUpgrade(strApply));
+        BOOST_CHECK(strApply.empty());
+    }
+    BOOST_CHECK(pindexBest == tip);
+    // Another binary extended the recorded tip by 5 blocks.
+    CBlockIndex* recorded = tip->GetAncestor(FORK_HEIGHT_DAG + 35);
+    BOOST_REQUIRE(txdb.WriteRules5205Tip(recorded->GetBlockHash()));
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == recorded);
+    // It reorged below the record onto another branch.
+    CBlockIndex* branch = chain.Extend(tip->GetAncestor(FORK_HEIGHT_DAG + 20), 30);
+    pindexBest = branch;
+    nBestHeight = branch->nHeight;
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == branch->GetAncestor(FORK_HEIGHT_DAG + 20));
+    // The common block is below the fork: rewind to fork - 1.
+    CBlockIndex* deep = chain.Extend(tip->GetAncestor(nFork - 5), 40);
+    pindexBest = deep;
+    nBestHeight = deep->nHeight;
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == deep->GetAncestor(nFork - 1));
+    // Only disconnected since the record.
+    pindexBest = recorded->GetAncestor(FORK_HEIGHT_DAG + 30);
+    nBestHeight = pindexBest->nHeight;
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == NULL);
+    // An unknown recorded block rewinds to fork - 1.
+    pindexBest = tip;
+    nBestHeight = tip->nHeight;
+    BOOST_REQUIRE(txdb.WriteRules5205Tip(uint256(0xDEADu)));
+    BOOST_CHECK(GetRules5205RewindTarget(txdb) == tip->GetAncestor(nFork - 1));
+
+    if (fHadTip) BOOST_REQUIRE(txdb.WriteRules5205Tip(hashSaved));
+    else BOOST_REQUIRE(txdb.EraseRules5205Tip());
+    if (!fMarked) BOOST_REQUIRE(txdb.EraseRules5205Marker());
+    nRegtestPrivateFinalityHeight = nSaved;
+}
+
 BOOST_AUTO_TEST_CASE(v3_migration_allows_unfinalized_forks_across_activation)
 {
     LOCK(cs_main);

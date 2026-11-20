@@ -3001,6 +3001,26 @@ bool CTxDB::HaveRules5205Marker()
     return Exists(string("rules5205"));
 }
 
+bool CTxDB::WriteRules5205Tip(const uint256& hashBlock)
+{
+    return Write(string("rules5205tip"), hashBlock);
+}
+
+bool CTxDB::ReadRules5205Tip(uint256& hashBlock)
+{
+    return Exists(string("rules5205tip")) && Read(string("rules5205tip"), hashBlock);
+}
+
+bool CTxDB::EraseRules5205Tip()
+{
+    return Erase(string("rules5205tip"));
+}
+
+bool CTxDB::EraseRules5205Marker()
+{
+    return Erase(string("rules5205"));
+}
+
 bool CTxDB::WriteFinalityLaneHistory(int nIdentityEpoch, int nSkipUntilEpoch)
 {
     return Write(string("finalitylanehist"), make_pair(nIdentityEpoch, nSkipUntilEpoch));

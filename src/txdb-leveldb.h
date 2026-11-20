@@ -818,6 +818,11 @@ public:
     // Set once this binary has connected a block at or above the 5.2.0.5 fork.
     bool WriteRules5205Marker();
     bool HaveRules5205Marker();
+    // Last block connected under 5.2.0.5 rules; a different tip means another binary moved it.
+    bool WriteRules5205Tip(const uint256& hashBlock);
+    bool ReadRules5205Tip(uint256& hashBlock);
+    bool EraseRules5205Tip();
+    bool EraseRules5205Marker();
     // This node's last pre-fork identity-lane vote epoch and its first note-vote epoch.
     bool WriteFinalityLaneHistory(int nIdentityEpoch, int nSkipUntilEpoch);
     bool ReadFinalityLaneHistory(int& nIdentityEpoch, int& nSkipUntilEpoch);

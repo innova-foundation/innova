@@ -14951,8 +14951,9 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
 
     // Records, in the block's own batch, that these rules connected the post-fork chain.
     if (!fJustCheck && GetRules5205Height() != PRIVACY_VNEXT_HEIGHT_UNSET &&
-        pindex->nHeight >= GetRules5205Height() && !txdb.HaveRules5205Marker() &&
-        !txdb.WriteRules5205Marker())
+        pindex->nHeight >= GetRules5205Height() &&
+        ((!txdb.HaveRules5205Marker() && !txdb.WriteRules5205Marker()) ||
+         !txdb.WriteRules5205Tip(pindex->GetBlockHash())))
         return TransientFailure(error("Connect() : rules5205 marker write failed"));
 
     if (fJustCheck)
@@ -17773,11 +17774,60 @@ bool InvalidateBlock(CTxDB& txdb, CBlockIndex* pindex, std::string& strError)
 
 bool fReorgGuardRepairBypass = false;
 
-bool IsRules5205LateUpgradePending(CTxDB& txdb)
+// Highest ancestor of the tip known to have been connected under 5.2.0.5 rules, never
+// below fork - 1; NULL when the tip needs no rewind.
+CBlockIndex* GetRules5205RewindTarget(CTxDB& txdb)
 {
     const int nFork = GetRules5205Height();
-    return nFork != PRIVACY_VNEXT_HEIGHT_UNSET && nFork >= 1 && pindexBest &&
-           pindexBest->nHeight >= nFork && !txdb.HaveRules5205Marker();
+    if (nFork == PRIVACY_VNEXT_HEIGHT_UNSET || nFork < 1 || !pindexBest ||
+        pindexBest->nHeight < nFork)
+        return NULL;
+    int nKeep = nFork - 1;
+    if (txdb.HaveRules5205Marker())
+    {
+        uint256 hashRecorded;
+        // A marker without a tip record predates the record; it is trusted as before.
+        if (!txdb.ReadRules5205Tip(hashRecorded))
+            return NULL;
+        if (hashRecorded == pindexBest->GetBlockHash())
+            return NULL;
+        const std::map<uint256, CBlockIndex*>::const_iterator it = mapBlockIndex.find(hashRecorded);
+        if (it != mapBlockIndex.end() && it->second)
+        {
+            const CBlockIndex* pRecorded = it->second;
+            const int nCommon = std::min(pRecorded->nHeight, pindexBest->nHeight);
+            const CBlockIndex* a = pRecorded->GetAncestor(nCommon);
+            const CBlockIndex* b = pindexBest->GetAncestor(nCommon);
+            while (a && b && a != b)
+            {
+                a = a->pprev;
+                b = b->pprev;
+            }
+            // Only disconnected since the record: nothing an older binary connected.
+            if (b == pindexBest)
+                return NULL;
+            if (b)
+                nKeep = std::max(nKeep, b->nHeight);
+        }
+    }
+    return pindexBest->GetAncestor(nKeep);
+}
+
+bool IsRules5205LateUpgradePending(CTxDB& txdb)
+{
+    return GetRules5205RewindTarget(txdb) != NULL;
+}
+
+std::vector<int> GetRules5205RewindSteps(int nTip, int nTarget, int nChunk)
+{
+    std::vector<int> vSteps;
+    if (nChunk < 1)
+        nChunk = 1;
+    for (int64_t h = (int64_t)nTip - nChunk; h > nTarget; h -= nChunk)
+        vSteps.push_back((int)h);
+    if (nTip > nTarget)
+        vSteps.push_back(nTarget);
+    return vSteps;
 }
 
 bool ApplyRules5205LateUpgrade(std::string& strError)
@@ -17785,31 +17835,35 @@ bool ApplyRules5205LateUpgrade(std::string& strError)
     strError.clear();
     LOCK(cs_main);
     CTxDB txdb;
-    if (!IsRules5205LateUpgradePending(txdb))
+    CBlockIndex* pTarget = GetRules5205RewindTarget(txdb);
+    if (!pTarget)
         return true;
     const int nFork = GetRules5205Height();
-
-    CBlockIndex* pTarget = pindexBest;
-    while (pTarget && pTarget->nHeight > nFork - 1)
-        pTarget = pTarget->pprev;
-    if (!pTarget)
-    {
-        strError = "no block below the 5.2.0.5 fork on the best chain";
-        return false;
-    }
-    printf("Late upgrade: tip %d is past the 5.2.0.5 fork %d but was connected by an older "
+    printf("Late upgrade: tip %d is past the 5.2.0.5 fork %d but was connected by another "
            "binary; rewinding to %d and reconnecting from disk\n",
            pindexBest->nHeight, nFork, pTarget->nHeight);
 
+    // Committed steps bound each rewind; an interrupted run resumes from the remaining tip.
     bool fOK = true;
     {
         // Only the rewind bypasses the guards; the reconnect runs under the normal reorg policy.
         ReorgGuardRepairBypassScope bypass;
-        CBlock block;
-        if (!block.ReadFromDisk(pTarget) || !block.SetBestChain(txdb, pTarget))
+        const std::vector<int> vSteps = GetRules5205RewindSteps(
+            pindexBest->nHeight, pTarget->nHeight,
+            (int)GetArg("-lateupgradestep", RULES5205_REWIND_STEP));
+        for (size_t i = 0; fOK && i < vSteps.size(); i++)
         {
-            strError = "the rewind below the fork failed";
-            fOK = false;
+            CBlockIndex* pStep = pTarget->nHeight == vSteps[i]
+                ? pTarget : pindexBest->GetAncestor(vSteps[i]);
+            CBlock block;
+            if (!pStep || !block.ReadFromDisk(pStep) || !block.SetBestChain(txdb, pStep))
+            {
+                strError = "the rewind below the fork failed";
+                fOK = false;
+                break;
+            }
+            printf("Late upgrade: rewound to %d (%u of %u)\n", pStep->nHeight,
+                   (unsigned int)(i + 1), (unsigned int)vSteps.size());
         }
     }
     if (fOK && !g_finalityTracker.RestoreCommittedStateAfterAbort())
@@ -17826,6 +17880,8 @@ bool ApplyRules5205LateUpgrade(std::string& strError)
         return false;
     if (!txdb.HaveRules5205Marker())
         txdb.WriteRules5205Marker();
+    if (pindexBest && pindexBest->nHeight >= nFork)
+        txdb.WriteRules5205Tip(pindexBest->GetBlockHash());
     printf("Late upgrade: reconnected to height %d\n", pindexBest ? pindexBest->nHeight : -1);
     return true;
 }
