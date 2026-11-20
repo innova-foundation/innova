@@ -345,6 +345,107 @@ bool AssemblePrivacyVNextPayloadPrefix(const PrivacyVNextPrefixHeader& header,
     return true;
 }
 
+bool BuildPrivacyVNextPreparedCoinbasePayload(
+    uint8_t nNetwork,
+    const PrivacyVNextDigest& genesis,
+    const PrivacyVNextDigest& parameterDigest,
+    const PrivacyVNextDigest& finalizedRoot,
+    uint64_t nFinalizedTreeSize,
+    const PrivacyVNextDigest& transparentBinding,
+    const std::vector<PrivacyVNextPrefixOutput>& vOutputs,
+    std::vector<unsigned char>& vchPayloadOut,
+    std::string& strErrorOut)
+{
+    vchPayloadOut.clear();
+    strErrorOut.clear();
+    if (vOutputs.empty() || vOutputs.size() > INNOVA_PRIVACY_VNEXT_MAX_OUTPUTS)
+    {
+        strErrorOut = "a coinbase payout carries between one and sixteen outputs";
+        return false;
+    }
+    uint64_t nTotal = 0;
+    std::vector<unsigned char> excess(32, 0);
+    std::vector<PrivacyVNextValueOutput> vValueOutputs(vOutputs.size());
+    for (size_t i = 0; i < vOutputs.size(); ++i)
+    {
+        if (vOutputs[i].nAmount == 0 ||
+            vOutputs[i].nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
+        {
+            strErrorOut = "coinbase payout amounts are out of range";
+            return false;
+        }
+        nTotal += vOutputs[i].nAmount;
+        vValueOutputs[i].nAmount = vOutputs[i].nAmount;
+        vValueOutputs[i].mask = vOutputs[i].mask;
+        std::vector<unsigned char> negated, sum;
+        if (!Ed25519ScalarNeg(AsVector(vOutputs[i].mask), negated) ||
+            !Ed25519ScalarAdd(excess, negated, sum) || sum.size() != 32)
+        {
+            strErrorOut = "coinbase payout excess mask accumulation failed";
+            return false;
+        }
+        excess = sum;
+    }
+    PrivacyVNextDigest excessMask;
+    std::memcpy(excessMask.data(), &excess[0], 32);
+
+    PrivacyVNextPrefixHeader header;
+    header.nOperation = VNEXT_OPERATION_SHIELD;
+    header.nDisclosureMask = iv5::COINBASE_FEE_NOTE_DISCLOSURE_MASK;
+    header.nNetwork = nNetwork;
+    header.genesis = genesis;
+    header.parameterDigest = parameterDigest;
+    header.finalizedRoot = finalizedRoot;
+    header.nFinalizedTreeSize = nFinalizedTreeSize;
+    header.nTransparentValueBalance = (int64_t)nTotal;
+    header.nFee = 0;
+    header.transparentBinding = transparentBinding;
+    std::vector<unsigned char> prefix;
+    if (!AssemblePrivacyVNextPayloadPrefix(header, std::vector<PrivacyVNextPrefixInput>(),
+                                           vOutputs, prefix, strErrorOut))
+        return false;
+    PrivacyVNextDigest signingHash;
+    if (!HashPrivacyVNextPayloadPrefix(INNOVA_PRIVACY_VNEXT_TRANSACTION_VERSION, prefix,
+                                       signingHash, strErrorOut))
+        return false;
+    PrivacyVNextDigest valueEntropy;
+    if (!RandomScalar(valueEntropy, strErrorOut))
+        return false;
+    PrivacyVNextValueProof valueProof;
+    if (!ProvePrivacyVNextValue(std::vector<PrivacyVNextDigest>(), vValueOutputs,
+                                (int64_t)nTotal, 0, signingHash, valueEntropy, excessMask,
+                                valueProof, strErrorOut))
+        return false;
+    if (valueProof.vOutputCommitments.size() != vOutputs.size())
+    {
+        strErrorOut = "coinbase payout value proof returned the wrong commitment count";
+        return false;
+    }
+    for (size_t i = 0; i < vOutputs.size(); ++i)
+        if (valueProof.vOutputCommitments[i] != vOutputs[i].commitment)
+        {
+            strErrorOut = "coinbase payout commitments do not open to their disclosed amounts";
+            return false;
+        }
+
+    std::vector<unsigned char> payload = prefix;
+    PutVector(payload, std::vector<unsigned char>());
+    PutVector(payload, std::vector<unsigned char>());
+    PutVector(payload, std::vector<unsigned char>(valueProof.balanceProof.begin(),
+                                                  valueProof.balanceProof.end()));
+    PutVector(payload, std::vector<unsigned char>());
+    PutVector(payload, std::vector<unsigned char>());
+    const PrivacyVNextPayloadValidation validation =
+        ValidatePrivacyVNextPayload(INNOVA_PRIVACY_VNEXT_TRANSACTION_VERSION, payload);
+    if (!validation.IsValid())
+    {
+        strErrorOut = "the built coinbase payout does not validate: " + validation.strError;
+        return false;
+    }
+    vchPayloadOut.swap(payload);
+    return true;
+}
+
 static bool BuildPrivacyVNextPayload(
     uint8_t nNetwork,
     uint8_t nOperation,

@@ -34,6 +34,7 @@ extern bool fWalletUnlockStakingOnly;
 extern bool fConfChange;
 class CAccountingEntry;
 struct CEpochState;
+struct PrivacyVNextNewOutput;
 // Drives the IV5 scan-gap close that a wallet unlock only asks for. The work is a
 // rescan from the gap to the tip, and CWallet::Unlock runs under cs_wallet -- and,
 // from the RPC dispatcher, cs_main -- so it cannot be the thread that does it.
@@ -520,6 +521,24 @@ public:
         std::vector<CPrivacyVNextCollateralRegistration>& vRecordsOut) const;
     bool IsPrivacyVNextCollateralLocked(const uint256& keyImage) const;
     bool RefreshPrivacyVNextCollateralLocks(std::string& strErrorOut);
+    // CN payout capsules this wallet opens, by descriptor, and the rewards credited from
+    // them, by carrier coinbase txid. Guarded by cs_shielded.
+    std::map<uint256, CPrivacyVNextCNCapsule> mapPrivacyVNextCNCapsules;
+    std::map<uint256, CPrivacyVNextCNReceipt> mapPrivacyVNextCNReceipts;
+    // An ICNP capsule to a fresh issued address, opened again before it is returned.
+    bool CreatePrivacyVNextCNCapsule(uint8_t nKind, const uint256& id,
+                                     CPrivacyVNextCNCapsule& capsuleOut, std::string& strErrorOut);
+    bool AddPrivacyVNextCNCapsule(const CPrivacyVNextCNCapsule& capsule, std::string& strErrorOut);
+    // Publishes the capsule of a held registration, then attests once it is deep enough.
+    bool AdvancePrivacyVNextCNRegistration(const uint256& keyImage, std::string& strStatusOut);
+    void AdvancePrivacyVNextCNRegistrations();
+    bool ApplyPrivacyVNextCNPayouts(const CBlock& block, const CTransaction& tx,
+                                    const CBlockIndex* pindex,
+                                    const std::vector<PrivacyVNextScanKey>& vKeys, size_t nBaseKeys,
+                                    std::map<uint256, CPrivacyVNextCNCapsule>& mapNewCapsules,
+                                    std::map<uint256, CPrivacyVNextCNReceipt>& mapNewReceipts,
+                                    std::vector<CPrivacyVNextWalletNote>& vNewNotes,
+                                    std::string& strErrorOut);
     std::set<uint256> setPrivacyVNextChainCollateral;
     bool IsFreshCNPayeeKey(const CKeyID& key) const;
     bool ReserveCNPayeeKey(CPubKey& keyOut, std::string& strErrorOut);
@@ -995,6 +1014,12 @@ public:
         const CTransaction& txCoinbase,
         std::vector<unsigned char>& vchPayloadOut,
         std::string& strErrorOut);
+    // The fee output beside a shielded CN payment: same self-pay key the fee note uses.
+    bool CanBuildPrivacyVNextFeeNote() const;
+    bool GetPrivacyVNextFeeNoteRecipient(const CTransaction& txCoinbase,
+                                         PrivacyVNextNewOutput& recipientOut,
+                                         PrivacyVNextDigest& outgoingSecretOut,
+                                         std::string& strErrorOut);
 
     // Spend notes to a shielded recipient; no transparent input or output.
     // `nDisclosureMask`: a set bit hides that field (WALLET_DEFAULT_DISCLOSURE_MASK reveals

@@ -204,6 +204,10 @@ enum PrivacyVNextCollateralKind
     IV5_COLLATERAL_SHIELDED_CN = 1
 };
 
+// Version 2 shielded records bind hashContext to an ICNP capsule digest. Version 1
+// (ICNS P2PKH payout) records load but are never eligible for payment.
+static const uint8_t IV5_COLLATERAL_RECORD_CAPSULE = 2;
+
 class CPrivacyVNextCollateralRegistration : public CPrivacyVNextLegacyCollateralRegistration
 {
 public:
@@ -211,8 +215,16 @@ public:
     uint8_t nKind = IV5_COLLATERAL_LEGACY;
     uint160 payoutKeyId;
 
+    bool IsCapsule() const
+    {
+        return nVersion == IV5_COLLATERAL_RECORD_CAPSULE && nKind == IV5_COLLATERAL_SHIELDED_CN;
+    }
+
     bool IsValid() const
     {
+        if (IsCapsule())
+            return keyImage != 0 && fundingTxHash != 0 && hashContext != 0 && payoutKeyId == 0 &&
+                   strAddr.empty() && strPoolPayout.empty() && vchCollateralPubKey.empty();
         if (nVersion != 1) return false;
         if (nKind == IV5_COLLATERAL_LEGACY)
             return CPrivacyVNextLegacyCollateralRegistration::IsValid();
@@ -235,6 +247,52 @@ public:
         READWRITE(this->nVersion);
         READWRITE(nKind);
         READWRITE(payoutKeyId);
+    )
+};
+
+// A CN payout capsule this wallet opens, keyed by its descriptor. x0 and y are re-derived
+// from the seed by scanning the template, so nothing secret is stored here.
+class CPrivacyVNextCNCapsule
+{
+public:
+    int nVersion;
+    uint256 descriptor;
+    std::vector<unsigned char> vchCapsule;
+    uint32_t nAddressIndex;
+    uint256 publicationTxHash;
+
+    CPrivacyVNextCNCapsule() : nVersion(1), descriptor(0), nAddressIndex(0), publicationTxHash(0) {}
+
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(nVersion);
+        READWRITE(descriptor);
+        READWRITE(vchCapsule);
+        READWRITE(nAddressIndex);
+        READWRITE(publicationTxHash);
+    )
+};
+
+// Provenance of a credited CN reward note, keyed by its carrier coinbase txid. The note
+// sits at output 0; the capsule ciphertext it copies opens only the template.
+class CPrivacyVNextCNReceipt
+{
+public:
+    int nVersion;
+    uint256 descriptor;
+    uint256 hashCarrier;
+    int nHeight;
+    uint32_t nCounter;
+
+    CPrivacyVNextCNReceipt() : nVersion(1), descriptor(0), hashCarrier(0), nHeight(-1), nCounter(0) {}
+
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(nVersion);
+        READWRITE(descriptor);
+        READWRITE(hashCarrier);
+        READWRITE(nHeight);
+        READWRITE(nCounter);
     )
 };
 

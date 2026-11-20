@@ -111,6 +111,19 @@ bool AssemblePrivacyVNextPayloadPrefix(const PrivacyVNextPrefixHeader& header,
                                        std::vector<unsigned char>& vchPrefixOut,
                                        std::string& strErrorOut);
 
+// Output-only coinbase payload (op 0, mask 3) over outputs whose records the caller
+// prepared, each with its disclosed amount and mask. Only the balance proof is made.
+bool BuildPrivacyVNextPreparedCoinbasePayload(
+    uint8_t nNetwork,
+    const PrivacyVNextDigest& genesis,
+    const PrivacyVNextDigest& parameterDigest,
+    const PrivacyVNextDigest& finalizedRoot,
+    uint64_t nFinalizedTreeSize,
+    const PrivacyVNextDigest& transparentBinding,
+    const std::vector<PrivacyVNextPrefixOutput>& vOutputs,
+    std::vector<unsigned char>& vchPayloadOut,
+    std::string& strErrorOut);
+
 // Disclosure mask: a set bit hides that field (7 = nothing disclosed, 0 = senders,
 // recipients and amounts disclosed). Disclosed fields are proved against the commitments;
 // disclosed amounts replace the range proof.

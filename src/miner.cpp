@@ -14,6 +14,8 @@
 #include "subsidy.h"
 #include "cn_payee.h"
 #include "namecoin.h"
+#include "privacy_vnext_builder.h"
+#include <openssl/crypto.h>
 
 #include <cmath>
 #include <limits>
@@ -491,8 +493,27 @@ void StampMsTimestampCommitment(CBlock* pblock, int nHeight)
 }
 
 // CreateNewBlock: create new block (without proof-of-work/proof-of-stake)
-CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int* pnCNPaymentOut)
+static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t* pFees,
+                                  int* pnCNPaymentOut, const CScript* pPayoutScript,
+                                  bool fBurnIV5Fees, bool& fRetryBurningFees);
+
+CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int* pnCNPaymentOut,
+                       const CScript* pPayoutScript)
 {
+    bool fRetry = false;
+    CBlock* pblock = CreateNewBlockInner(pwallet, fProofOfStake, pFees, pnCNPaymentOut,
+                                         pPayoutScript, false, fRetry);
+    if (pblock || !fRetry) return pblock;
+    // The optional fee output failed after the reward was sized; rebuild without it.
+    return CreateNewBlockInner(pwallet, fProofOfStake, pFees, pnCNPaymentOut, pPayoutScript,
+                               true, fRetry);
+}
+
+static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t* pFees,
+                                  int* pnCNPaymentOut, const CScript* pPayoutScript,
+                                  bool fBurnIV5Fees, bool& fRetryBurningFees)
+{
+    fRetryBurningFees = false;
     if (pnCNPaymentOut)
         *pnCNPaymentOut = -1;
     // Create new block
@@ -560,11 +581,16 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
             return NULL;
         }
 
-        CReserveKey reservekey(pwallet);
-        CPubKey pubkey;
-        if (!reservekey.GetReservedKey(pubkey))
-            return NULL;
-        txNew.vout[0].scriptPubKey.SetDestination(pubkey.GetID());
+        if (pPayoutScript && !pPayoutScript->empty())
+            txNew.vout[0].scriptPubKey = *pPayoutScript;
+        else
+        {
+            CReserveKey reservekey(pwallet);
+            CPubKey pubkey;
+            if (!reservekey.GetReservedKey(pubkey))
+                return NULL;
+            txNew.vout[0].scriptPubKey.SetDestination(pubkey.GetID());
+        }
     }
     else
     {
@@ -830,6 +856,10 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
         }
     }
 
+    // A capsule winner is paid by the coinbase payload, not a transparent output.
+    CCNPayeeSelection cnWinner;
+    bool fCNCapsule = false;
+
     // Collect memory pool transactions into the block
     int64_t nFees = 0;
     // Declared IV5 fees of the selected transactions. Post-fork they settle in the pool,
@@ -838,6 +868,9 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
     {
         LOCK2(cs_main, mempool.cs);
         CTxDB txdb("r");
+        // CN payee state at the parent; loaded once, also checks attestation bindings.
+        CCNPayeeState cnPayeeState;
+        bool fCNPayeeStateLoaded = false;
 
         if(bCollateralNodePayment) {
             bool hasPayment = true;
@@ -845,13 +878,25 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
             CScript payee;
             if (IsCNPayeeActiveAtHeight(nHeight))
             {
-                CCNPayeeState state;
-                if (!LoadCNPayeeState(txdb, pindexPrev, state))
+                if (!LoadCNPayeeState(txdb, pindexPrev, cnPayeeState))
                 {
                     printf("CreateNewBlock: CN payee state unavailable\n");
                     return NULL;
                 }
-                hasPayment = SelectCNPayee(state, pindexPrev->nHeight, GetCNPayeeSeed(pindexPrev), payee);
+                fCNPayeeStateLoaded = true;
+                hasPayment = SelectCNPayee(cnPayeeState, pindexPrev->nHeight, GetCNPayeeSeed(pindexPrev), cnWinner);
+                if (cnWinner.kind == CN_PAYEE_CAPSULE)
+                {
+                    fCNCapsule = true;
+                    hasPayment = false;
+                    // The payload is mandatory; transaction selection must not crowd it out.
+                    const unsigned int nReserve = CNCoinbasePayloadSize(2) + 64;
+                    nBlockMaxSize = nBlockMaxSize > nReserve + 1000 ? nBlockMaxSize - nReserve : 1000;
+                    nBlockPrioritySize = std::min(nBlockMaxSize, nBlockPrioritySize);
+                    nBlockMinSize = std::min(nBlockMaxSize, nBlockMinSize);
+                }
+                else
+                    payee = cnWinner.script;
             }
             else if(!collateralnodePayments.GetBlockPayee(pindexPrev->nHeight+1, payee)){
                 found = false;
@@ -1466,6 +1511,32 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
                 if (fCollateralAlreadySpent)
                     continue;
 
+                // A capsule indexed after acceptance can make the attestation invalid.
+                if (!vTxPrivacyVNextAttested.empty() &&
+                    IsCNPayeeActiveAtHeight(nCandidateHeight))
+                {
+                    if (!fCNPayeeStateLoaded)
+                    {
+                        if (!LoadCNPayeeState(txdb, pindexPrev, cnPayeeState))
+                        {
+                            printf("CreateNewBlock: CN payee state unavailable, skipping "
+                                   "IV5 attestation %s\n",
+                                   tx.GetHash().ToString().substr(0,10).c_str());
+                            continue;
+                        }
+                        fCNPayeeStateLoaded = true;
+                    }
+                    std::string strBindingError;
+                    if (!CheckCNPayoutAttestationTx(cnPayeeState, tx, nCandidateHeight,
+                                                    strBindingError))
+                    {
+                        printf("CreateNewBlock: skipping IV5 attestation %s: %s\n",
+                               tx.GetHash().ToString().substr(0,10).c_str(),
+                               strBindingError.c_str());
+                        continue;
+                    }
+                }
+
                 std::string strAnchorError;
                 if (!CheckPrivacyVNextFinalizedAnchor(txdb, pindexPrev, nCandidateHeight,
                                                       tx, strAnchorError))
@@ -1682,7 +1753,20 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
         // could overpay.
         bool fFeeNote = false;
         size_t nFeeNoteBytes = 0;
-        if (!fProofOfStake && fIV5FeeNoteFork && nIV5FeeSum > 0 && pwallet)
+        // Capsule winner: a fixed-size placeholder sizes the penalty; an optional fee
+        // output rides the same payload at index 1.
+        bool fCNFeeOutput = false;
+        if (fCNCapsule)
+        {
+            fCNFeeOutput = !fProofOfStake && fIV5FeeNoteFork && nIV5FeeSum > 0 && pwallet &&
+                           !fBurnIV5Fees && pwallet->CanBuildPrivacyVNextFeeNote();
+            if (!fCNFeeOutput && nIV5FeeSum > 0)
+                printf("CreateNewBlock: not collecting %" PRId64 " of IV5 fees beside the CN payment "
+                       "(they are burned)\n", nIV5FeeSum);
+            pblock->vtx[0].nVersion = SHIELDED_TX_VERSION_DSP;
+            pblock->vtx[0].privacyVNext.vchPayload.assign(CNCoinbasePayloadSize(fCNFeeOutput ? 2 : 1), 0);
+        }
+        else if (!fProofOfStake && fIV5FeeNoteFork && nIV5FeeSum > 0 && pwallet)
         {
             std::vector<unsigned char> vchProvisional;
             std::string strNoteError;
@@ -1796,6 +1880,22 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
         {
             blockValue -= subsidySplit.Collateralnode() + mergesetReward.nExtraCollateralnode;
         }
+        // The validator's allowance and payment; the producer's claim drops by it.
+        int64_t nCNCapsulePayment = 0;
+        if (fCNCapsule)
+        {
+            const int64_t nAllowedCoinbase = blockValue + nFinalitySettlementTotal +
+                                             (fMergesetReward ? mergesetReward.PayoutTotal() : 0);
+            nCNCapsulePayment = CBlockSubsidySplit::CollateralnodeShareOfBase(
+                FinalityCollateralnodePaymentBase(nAllowedCoinbase, nFinalitySettlementTotal));
+            if (nCNCapsulePayment <= 0 || nCNCapsulePayment > blockValue)
+            {
+                printf("CreateNewBlock: shielded CN payment %" PRId64 " does not fit the claim %" PRId64 "\n",
+                       nCNCapsulePayment, blockValue);
+                return NULL;
+            }
+            blockValue -= nCNCapsulePayment;
+        }
 
         if (fDebug && GetBoolArg("-printpriority"))
             printf("CreateNewBlock(): total size %" PRIu64"\n", nBlockSize);
@@ -1820,6 +1920,38 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
         // the output vector. Stamping afterwards leaves the producer's own block
         // failing its own binding check on every node that receives it.
         StampMsTimestampCommitment(pblock.get(), nHeight);
+
+        // Mandatory: a candidate without its CN payment is aborted, never shipped.
+        if (fCNCapsule)
+        {
+            std::string strNoteError;
+            PrivacyVNextNewOutput feeRecipient;
+            PrivacyVNextDigest feeOutgoing;
+            feeOutgoing.fill(0);
+            if (fCNFeeOutput &&
+                !pwallet->GetPrivacyVNextFeeNoteRecipient(pblock->vtx[0], feeRecipient, feeOutgoing,
+                                                          strNoteError))
+            {
+                printf("CreateNewBlock: IV5 fee output unavailable, rebuilding without it: %s\n",
+                       strNoteError.c_str());
+                fRetryBurningFees = true;
+                return NULL;
+            }
+            std::vector<unsigned char> vchFinal;
+            const bool fBuilt = BuildCNCoinbasePayload(
+                pblock->vtx[0], pindexPrev, cnWinner, nCNCapsulePayment,
+                fCNFeeOutput ? nIV5FeeSum : 0, fCNFeeOutput ? &feeRecipient : NULL,
+                fCNFeeOutput ? &feeOutgoing : NULL, vchFinal, strNoteError);
+            OPENSSL_cleanse(feeOutgoing.data(), feeOutgoing.size());
+            if (!fBuilt || vchFinal.size() != pblock->vtx[0].privacyVNext.vchPayload.size())
+            {
+                printf("CreateNewBlock: shielded CN payment could not be built: %s\n",
+                       strNoteError.empty() ? "payload size is not stable" : strNoteError.c_str());
+                fRetryBurningFees = fCNFeeOutput;
+                return NULL;
+            }
+            pblock->vtx[0].privacyVNext.vchPayload.swap(vchFinal);
+        }
 
         // The payload binds vout, so rebuild it against the final coinbase; drop the note
         // if its size changes. Last vout edit: IncrementExtraNonce touches only
@@ -1872,6 +2004,12 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int
             if (!CheckPrivacyVNextTransparentBinding(pblock->vtx[0], effects,
                                                      strBindingError))
                 strDrop = strBindingError;
+        }
+        if (!strDrop.empty() && fCNCapsule)
+        {
+            printf("CreateNewBlock: shielded CN payment failed its own checks: %s\n",
+                   strDrop.c_str());
+            return NULL;
         }
         if (!strDrop.empty())
         {

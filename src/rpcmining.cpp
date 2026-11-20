@@ -792,6 +792,9 @@ Value getblocktemplate(const Array& params, bool fHelp)
             "  \"payee\" : required payee\n"
             "  \"payee_amount\" : required amount to pay\n"
             "  \"payee_script\" : hex scriptPubKey to pay payee_amount to, as the node builds it (may be empty)\n"
+            "  \"coinbasetxn\" : {\"data\" : hex} the whole coinbase when it carries an IV5 payload (a shielded\n"
+            "      CN payment); only the scriptSig after the height push may change. Pass {\"payoutscript\" : hex}\n"
+            "      in the request so the payload binds the producer's own payout script\n"
 			      "  \"collateralnode_payments\" : true|false,         (boolean) true, if collateralnode payments are enabled"
             "  \"enforce_collateralnode_payments\" : true|false  (boolean) true, if collateralnode payments are enforced"
             "  \"masternode_payments\" : true|false,         (boolean) true, if collateralnode payments are enabled"
@@ -799,9 +802,18 @@ Value getblocktemplate(const Array& params, bool fHelp)
             "See https://en.bitcoin.it/wiki/BIP_0022 for full specification.");
 
     std::string strMode = "template";
+    CScript scriptPayout;
     if (params.size() > 0)
     {
         const Object& oparam = params[0].get_obj();
+        const Value& payoutval = find_value(oparam, "payoutscript");
+        if (payoutval.type() == str_type)
+        {
+            const std::vector<unsigned char> vchPayout = ParseHex(payoutval.get_str());
+            if (vchPayout.empty() || vchPayout.size() > 64)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid payoutscript");
+            scriptPayout = CScript(vchPayout.begin(), vchPayout.end());
+        }
         const Value& modeval = find_value(oparam, "mode");
         if (modeval.type() == str_type)
             strMode = modeval.get_str();
@@ -830,7 +842,8 @@ Value getblocktemplate(const Array& params, bool fHelp)
     static int64_t nStart;
     static CBlock* pblock;
     static int nCNPaymentIndex = -1;
-    if (pindexPrev != pindexBest ||
+    static CScript scriptPayoutLast;
+    if (pindexPrev != pindexBest || scriptPayout != scriptPayoutLast ||
         (mempool.GetTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - nStart > 5))
     {
         // Clear pindexPrev so future calls make a new block, despite any failures from here on
@@ -847,7 +860,9 @@ Value getblocktemplate(const Array& params, bool fHelp)
             delete pblock;
             pblock = NULL;
         }
-        pblock = CreateNewBlock(pwalletMain, false, NULL, &nCNPaymentIndex);
+        scriptPayoutLast = scriptPayout;
+        pblock = CreateNewBlock(pwalletMain, false, NULL, &nCNPaymentIndex,
+                                scriptPayout.empty() ? NULL : &scriptPayout);
         if (!pblock)
             throw JSONRPCError(RPC_OUT_OF_MEMORY, "Out of memory");
 
@@ -1064,6 +1079,16 @@ Value getblocktemplate(const Array& params, bool fHelp)
     {
         const CScript& scriptCN = pblock->vtx[0].vout[nCNPaymentIndex].scriptPubKey;
         result.push_back(Pair("payee_script", HexStr(scriptCN.begin(), scriptCN.end())));
+    }
+
+    // The payload binds every coinbase output, so a producer must use this coinbase.
+    if (pblock->vtx[0].IsPrivacyVNext())
+    {
+        CDataStream ssCoinbase(SER_NETWORK, PROTOCOL_VERSION);
+        ssCoinbase << pblock->vtx[0];
+        Object coinbasetxn;
+        coinbasetxn.push_back(Pair("data", HexStr(ssCoinbase.begin(), ssCoinbase.end())));
+        result.push_back(Pair("coinbasetxn", coinbasetxn));
     }
 
 	  result.push_back(Pair("collateralnode_payments", bCollateralnodePayments));

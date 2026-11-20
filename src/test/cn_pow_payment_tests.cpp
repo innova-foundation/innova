@@ -28,6 +28,7 @@
 #include "../txdb.h"
 #include "../util.h"
 #include "../wallet.h"
+#include "cn_capsule_test_util.h"
 
 extern CWallet* pwalletMain;
 
@@ -754,42 +755,43 @@ BOOST_AUTO_TEST_CASE(shielded_payment_is_enforced_by_connect_even_without_gossip
         BOOST_REQUIRE(ProcessBlock(NULL, &cb.block));
     }
     PublicCollateralStateGuard stateGuard;
-    CKey key;
-    key.MakeNewKey(true);
-    const CScript expected = PayToKey(key);
     CCNPayeeState state;
     state.hashTip = pindexBest->GetBlockHash();
-    CCNShieldedPayee coin;
-    coin.height = pindexBest->nHeight - CN_PAYEE_MIN_DEPTH;
-    coin.script = expected;
-    state.shielded[uint256(987655)] = coin;
     {
         CTxDB db;
         BOOST_REQUIRE(db.WriteCNPayeeState(state));
     }
     nRegtestCNPayeeHeight = pindexBest->nHeight + 1;
-    CandidateBlock good;
-    BOOST_REQUIRE(BuildCandidate(good));
-    BOOST_REQUIRE(Seal(good));
-    BOOST_CHECK(ConnectAndRollBack(good) == CBlock::CONNECT_RESULT_OK);
-    CandidateBlock wrong = good;
-    bool changed = false;
-    for (CTxOut& out : wrong.Coinbase().vout)
-        if (out.scriptPubKey == expected)
-        {
-            out.scriptPubKey = BurnPayee();
-            changed = true;
-        }
-    BOOST_REQUIRE(changed);
-    BOOST_REQUIRE(Seal(wrong));
-    BOOST_CHECK(ConnectAndRollBack(wrong) == CBlock::CONNECT_RESULT_INVALID);
-    AnnounceCollateralnode(key, true);
-    BOOST_CHECK(ConnectAndRollBack(wrong) == CBlock::CONNECT_RESULT_INVALID);
-    CandidateBlock omitted = good;
-    for (CTxOut& out : omitted.Coinbase().vout)
-        if (out.scriptPubKey == expected) out.nValue = 0;
-    BOOST_REQUIRE(Seal(omitted));
-    BOOST_CHECK(ConnectAndRollBack(omitted) == CBlock::CONNECT_RESULT_INVALID);
+    // Built with no winner: the producer claims the whole allowance transparently.
+    CandidateBlock plain;
+    BOOST_REQUIRE(BuildCandidate(plain));
+    BOOST_REQUIRE(Seal(plain));
+    BOOST_CHECK(ConnectAndRollBack(plain) == CBlock::CONNECT_RESULT_OK);
+
+    std::vector<unsigned char> bytes;
+    PrivacyVNextDerivedKeys keys;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(MakeTestCNCapsule(uint256(987655), 0x41, CN_PAYOUT_KIND_ATTESTED, bytes, keys,
+                                            error), error);
+    CCNShieldedPayee coin;
+    coin.height = pindexBest->nHeight - CN_PAYEE_MIN_DEPTH;
+    coin.descriptor = CNPayoutDescriptor(bytes);
+    coin.capsule = bytes;
+    state.shielded[uint256(987655)] = coin;
+    {
+        CTxDB db;
+        BOOST_REQUIRE(db.WriteCNPayeeState(state));
+    }
+    // A capsule winner's reward rides the coinbase payload; omitting it is invalid.
+    BOOST_CHECK(ConnectAndRollBack(plain) == CBlock::CONNECT_RESULT_INVALID);
+
+    // A transparent output of any size cannot stand in for the pool output.
+    CandidateBlock substitute = plain;
+    const int64_t nShare = substitute.Coinbase().vout[0].nValue / 2;
+    substitute.Coinbase().vout[0].nValue -= nShare;
+    substitute.Coinbase().vout.push_back(CTxOut(nShare, BurnPayee()));
+    BOOST_REQUIRE(Seal(substitute));
+    BOOST_CHECK(ConnectAndRollBack(substitute) == CBlock::CONNECT_RESULT_INVALID);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

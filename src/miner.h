@@ -11,7 +11,7 @@
 
 /* Generate a new block, without valid proof-of-work. pnCNPaymentOut: CN payment index or -1. */
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake=false, int64_t* pFees = 0,
-                       int* pnCNPaymentOut = 0);
+                       int* pnCNPaymentOut = 0, const CScript* pPayoutScript = 0);
 
 /** Random sort key for tx selection; dUniform in (0,1). */
 double FeeWeightedSelectionKey(double dFeePerKb, double dUniform);

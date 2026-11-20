@@ -13,6 +13,7 @@
 #include "../wallet.h"
 #include "../privacy_vnext_ffi.h"
 #include "../privacy_vnext/iv5_protocol.h"
+#include "cn_capsule_test_util.h"
 
 #include <memory>
 #include <cstdlib>
@@ -532,7 +533,8 @@ BOOST_AUTO_TEST_CASE(registration_state_and_undo_survive_reopening)
     BOOST_REQUIRE(ApplyCNPayeeTx(state, node.Registration(), 0));
     CCNShieldedPayee shielded;
     shielded.height = 0;
-    shielded.script = Payee(3);
+    shielded.descriptor = uint256(3);
+    shielded.capsule.assign(CN_PAYOUT_CAPSULE_BYTES, 3);
     state.shielded[uint256(456)] = shielded;
     state.hashTip = parent->GetBlockHash();
     saved = state;
@@ -686,23 +688,35 @@ BOOST_AUTO_TEST_CASE(shielded_insert_spend_order_and_union_depth)
     nRegtestCNPayeeHeight = 20;
     CCNPayeeState state;
     state.hashTip = uint256(123);
-    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(2)));
-    PrivacyVNextStateEffects attest, spend;
-    std::copy(context.begin(), context.end(), attest.registrationContext.begin());
     PrivacyVNextDigest image;
     image.fill(0x43);
+    const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+    std::vector<unsigned char> capsule;
+    PrivacyVNextDerivedKeys keys;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(MakeTestCNCapsule(key, 0x44, CN_PAYOUT_KIND_ATTESTED, capsule, keys, error), error);
+    const uint256 context = CNPayoutDescriptor(capsule);
+    CCNPayoutPublication publication;
+    publication.height = 10;
+    publication.txid = uint256(10);
+    publication.capsule = capsule;
+    state.publications[context] = publication;
+    PrivacyVNextStateEffects attest, spend;
+    std::copy(context.begin(), context.end(), attest.registrationContext.begin());
     attest.attestationKeyImages.push_back(image);
     spend.keyImages.push_back(image);
-    const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
     CCNPayeeUndo undo;
-    ApplyCNPayeeShieldedEffects(state, attest, 20, &undo);
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, attest, 20, &undo));
     BOOST_REQUIRE_EQUAL(state.shielded.size(), 1U);
     BOOST_CHECK_EQUAL(state.shielded[key].height, 20);
+    BOOST_CHECK(state.shielded[key].descriptor == context);
     BOOST_CHECK_EQUAL(undo.previousShielded[key].height, -1);
     CScript payee;
+    uint256 winnerKey;
     BOOST_CHECK(!SelectCNPayee(state, 119, uint256(456), payee));
-    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee));
-    BOOST_CHECK(payee == Payee(2));
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &winnerKey));
+    BOOST_CHECK(payee.empty());
+    BOOST_CHECK(winnerKey == key);
 
     CCNPayeeCoin visible;
     visible.height = visible.registrationHeight = 20;
@@ -715,24 +729,26 @@ BOOST_AUTO_TEST_CASE(shielded_insert_spend_order_and_union_depth)
     shieldedScore << uint256(456);
     shieldedScore.write("ICNS", 4);
     shieldedScore << key;
-    uint256 winnerKey;
     const bool shieldedWins = shieldedScore.GetHash() < v;
-    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &winnerKey));
-    BOOST_CHECK(payee == (shieldedWins ? Payee(2) : Payee(1)));
-    BOOST_CHECK(winnerKey == (shieldedWins ? key : uint256()));
+    CCNPayeeSelection winner;
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), winner));
+    BOOST_CHECK(winner.kind == (shieldedWins ? CN_PAYEE_CAPSULE : CN_PAYEE_TRANSPARENT));
+    BOOST_CHECK(winner.script == (shieldedWins ? CScript() : Payee(1)));
+    BOOST_CHECK(winner.id == (shieldedWins ? key : CNPayoutVisibleId(point)));
 
     // Accepted merged transactions precede own transactions.
-    ApplyCNPayeeShieldedEffects(state, spend, 21, &undo);
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, spend, 21, &undo));
     BOOST_CHECK(state.shielded.empty());
     BOOST_CHECK_EQUAL(undo.previousShielded[key].height, -1);
     PrivacyVNextStateEffects legacy = attest;
-    legacy.registrationContext.fill(0x23);
-    ApplyCNPayeeShieldedEffects(state, legacy, 21);
+    const uint256 v1 = CNShieldedRegistrationContext(CKeyID(uint160(2)));
+    std::copy(v1.begin(), v1.end(), legacy.registrationContext.begin());
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, legacy, 21));
     BOOST_CHECK(state.shielded.empty());
-    ApplyCNPayeeShieldedEffects(state, attest, 22);
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, attest, 22));
     const CNShieldedPayees saved = state.shielded;
     CCNPayeeUndo spendUndo;
-    ApplyCNPayeeShieldedEffects(state, spend, 23, &spendUndo);
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, spend, 23, &spendUndo));
     BOOST_CHECK_EQUAL(spendUndo.previousShielded[key].height, 22);
     CDataStream bytes(SER_DISK, 0);
     bytes << saved << spendUndo;
@@ -768,32 +784,60 @@ BOOST_AUTO_TEST_CASE(shielded_wins_against_visible_with_lagged_seed)
     state.coins[COutPoint(uint256(5), 7)] = visible;
     CCNShieldedPayee shielded;
     shielded.height = 20;
-    shielded.script = Payee(2);
+    shielded.descriptor = uint256(2);
+    shielded.capsule.assign(CN_PAYOUT_CAPSULE_BYTES, 2);
     state.shielded[uint256(3)] = shielded;
-    CScript payee;
-    uint256 key;
-    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &key));
-    BOOST_CHECK(key == uint256(3));
-    BOOST_CHECK(payee == Payee(2));
+    CCNPayeeSelection winner;
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), winner));
+    BOOST_CHECK(winner.kind == CN_PAYEE_CAPSULE);
+    BOOST_CHECK(winner.id == uint256(3));
+    BOOST_CHECK(winner.descriptor == uint256(2));
+    BOOST_CHECK(winner.script.empty());
     state.hashTip = uint256(999);
-    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), payee, &key));
-    BOOST_CHECK(key == uint256(3));
-    BOOST_CHECK(payee == Payee(2));
+    BOOST_REQUIRE(SelectCNPayee(state, 120, uint256(456), winner));
+    BOOST_CHECK(winner.id == uint256(3));
 }
 
 BOOST_AUTO_TEST_CASE(shielded_activation_and_payload_failure_contract)
 {
     Heights heights;
     nRegtestCNPayeeHeight = 100;
+    PrivacyVNextDigest image;
+    image.fill(0x45);
+    const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+    std::vector<unsigned char> capsule;
+    PrivacyVNextDerivedKeys keys;
+    std::string error;
+    BOOST_REQUIRE(MakeTestCNCapsule(key, 0x46, CN_PAYOUT_KIND_ATTESTED, capsule, keys, error));
+    const uint256 context = CNPayoutDescriptor(capsule);
     PrivacyVNextStateEffects effects;
-    const uint256 context = CNShieldedRegistrationContext(CKeyID(uint160(9)));
     std::copy(context.begin(), context.end(), effects.registrationContext.begin());
-    effects.attestationKeyImages.push_back(PrivacyVNextDigest());
+    effects.attestationKeyImages.push_back(image);
     CCNPayeeState state;
-    ApplyCNPayeeShieldedEffects(state, effects, 99);
+    CCNPayoutPublication publication;
+    publication.height = 50;
+    publication.capsule = capsule;
+    state.publications[context] = publication;
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, effects, 99));
     BOOST_CHECK(state.shielded.empty());
-    ApplyCNPayeeShieldedEffects(state, effects, 100);
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(state, effects, 100));
     BOOST_CHECK_EQUAL(state.shielded.size(), 1U);
+    // The binding refuses a capsule naming another key image only from F.
+    std::vector<unsigned char> foreign;
+    PrivacyVNextDerivedKeys foreignKeys;
+    BOOST_REQUIRE(MakeTestCNCapsule(uint256(0x47), 0x47, CN_PAYOUT_KIND_ATTESTED, foreign,
+                                    foreignKeys, error));
+    const uint256 foreignContext = CNPayoutDescriptor(foreign);
+    CCNPayeeState bound;
+    publication.capsule = foreign;
+    bound.publications[foreignContext] = publication;
+    PrivacyVNextStateEffects mismatched = effects;
+    std::copy(foreignContext.begin(), foreignContext.end(), mismatched.registrationContext.begin());
+    bool fLocal = false;
+    BOOST_CHECK(CheckCNPayoutAttestation(bound, mismatched, 99, fLocal, error));
+    BOOST_CHECK(!CheckCNPayoutAttestation(bound, mismatched, 100, fLocal, error));
+    BOOST_CHECK(!fLocal);
+    BOOST_CHECK(CheckCNPayoutAttestation(bound, effects, 100, fLocal, error));
     CTransaction broken;
     broken.nVersion = SHIELDED_TX_VERSION_DSP;
     broken.privacyVNext.vchPayload.assign(9, 0);

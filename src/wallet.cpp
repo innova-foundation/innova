@@ -19,6 +19,7 @@
 #include "nullsend_driver.h"
 #include "subsidy.h"
 #include "privacy_vnext_builder.h"
+#include "ed25519_zk.h"
 #include "privacy_vnext_store.h"
 #include "privacy_vnext_ffi.h"
 #include "privacy_vnext/rust/include/innova_privacy_vnext.h"
@@ -11388,6 +11389,49 @@ bool CWallet::BuildPrivacyVNextFeeNote(
                                           &vchParameterDigest);
 }
 
+// Called by the miner under cs_main and mempool.cs, like BuildPrivacyVNextFeeNote, so
+// neither takes cs_wallet.
+bool CWallet::CanBuildPrivacyVNextFeeNote() const
+{
+    return vchPrivacyVNextSeed.size() == 32;
+}
+
+bool CWallet::GetPrivacyVNextFeeNoteRecipient(const CTransaction& txCoinbase,
+                                              PrivacyVNextNewOutput& recipientOut,
+                                              PrivacyVNextDigest& outgoingSecretOut,
+                                              std::string& strErrorOut)
+{
+    extern uint8_t PrivacyVNextNetworkIdForWallet();
+    strErrorOut.clear();
+    outgoingSecretOut.fill(0);
+    if (vchPrivacyVNextSeed.size() != 32)
+    {
+        strErrorOut = "the wallet has no unlocked IV5 seed";
+        return false;
+    }
+    PrivacyVNextDigest seedDigest;
+    std::memcpy(seedDigest.data(), &vchPrivacyVNextSeed[0], 32);
+    PrivacyVNextDigest genesis;
+    const uint256 hashGenesis = GetGenesisBlockHash();
+    std::memcpy(genesis.data(), hashGenesis.begin(), 32);
+    const uint8_t nNetwork = PrivacyVNextNetworkIdForWallet();
+    PrivacyVNextDigest transparentBinding;
+    PrivacyVNextBindingOf(txCoinbase, transparentBinding);
+    PrivacyVNextDerivedKeys keys;
+    const uint32_t nChangeIndex = PrivacyVNextChangeIndexFor(
+        genesis, nNetwork, transparentBinding, std::vector<PrivacyVNextDigest>());
+    const bool fDerived = DerivePrivacyVNextChangeKeys(seedDigest, genesis, nNetwork,
+                                                       nChangeIndex, keys, strErrorOut);
+    OPENSSL_cleanse(seedDigest.data(), seedDigest.size());
+    if (!fDerived) return false;
+    recipientOut.recipient.nNetwork = nNetwork;
+    recipientOut.recipient.nAddressType = 0;
+    recipientOut.recipient.spendPublic = keys.spendPublic;
+    recipientOut.recipient.viewPublic = keys.viewPublic;
+    outgoingSecretOut = keys.outgoingViewSecret;
+    return true;
+}
+
 bool PoolMigrationOwnerScript(const CScript& scriptPubKey, CScript& scriptOwnerOut)
 {
     scriptOwnerOut.clear();
@@ -12551,6 +12595,10 @@ static bool LoadPrivacyVNextSpendAnchor(std::vector<unsigned char>& vchStateOut,
         }
         if (finalized.nVNextTreeSize > nStored)
             continue;
+        // From F consensus admits only an anchor a coinbase maturity older than the carrier.
+        if (IsCNPayeeActiveAtHeight(nBestHeight + 1) &&
+            (int64_t)nBestHeight + 1 - finalized.nHeightEnd < nCoinbaseMaturity)
+            continue;
         vchStateOut = finalized.vchVNextTreeState;
         vchRootOut = finalized.vchVNextRoot;
         nTreeSizeOut = finalized.nVNextTreeSize;
@@ -13364,6 +13412,379 @@ bool CWallet::CreatePrivacyVNextCollateralExit(const uint256& keyImage, bool fCo
     return true;
 }
 
+// C0 = G + H: the commitment to the template's one unit under mask one.
+static bool PrivacyVNextCNTemplateCommitment(PrivacyVNextDigest& commitmentOut, std::string& strErrorOut)
+{
+    std::vector<PrivacyVNextCombineTerm> terms(2);
+    terms[0].nSource = PRIVACY_VNEXT_TERM_ED25519_G;
+    terms[0].scalar.fill(0);
+    terms[0].scalar[0] = 1;
+    terms[1].nSource = PRIVACY_VNEXT_TERM_MONERO_H;
+    terms[1].scalar.fill(0);
+    terms[1].scalar[0] = 1;
+    return CombinePrivacyVNextPoints(terms, commitmentOut, strErrorOut);
+}
+
+// Opens a capsule template with one key; the template is never a ledger note.
+static bool OpenPrivacyVNextCNCapsule(const CCNPayoutCapsule& capsule, const PrivacyVNextScanKey& key,
+                                      PrivacyVNextScannedNote& scanned, std::string& strErrorOut)
+{
+    PrivacyVNextEncryptedNote note;
+    note.nOutputIndex = 0;
+    const uint256 hashGenesis = GetGenesisBlockHash();
+    std::memcpy(note.genesis.data(), hashGenesis.begin(), 32);
+    note.leafO = capsule.owner;
+    if (!PrivacyVNextCNTemplateCommitment(note.leafC, strErrorOut))
+        return false;
+    note.noteEphemeral = capsule.noteEphemeral;
+    note.tweakEphemeral = capsule.tweakEphemeral;
+    const uint256 context = CNPayoutTemplateContext(capsule);
+    std::memcpy(note.inputContext.data(), context.begin(), 32);
+    note.vchCiphertext = capsule.vchCiphertext;
+    PrivacyVNextDigest one;
+    one.fill(0);
+    one[0] = 1;
+    if (!ScanPrivacyVNextNote(PRIVACY_VNEXT_SCAN_FULL, capsule.nNetwork, capsule.nAddressType, note,
+                              key.scanSecret, key.spendMaterial, scanned, strErrorOut))
+        return false;
+    if (scanned.nAmount != 1 || scanned.mask != one)
+    {
+        strErrorOut = "CN payout template does not carry the fixed unit opening";
+        return false;
+    }
+    return true;
+}
+
+// x_h = x0 + s and K_h = x_h * I for one derived reward; refuses a degenerate x_h.
+static bool PrivacyVNextCNRewardSecrets(const PrivacyVNextDigest& x0, const PrivacyVNextDigest& s,
+                                        const PrivacyVNextDigest& nullifierBase,
+                                        PrivacyVNextDigest& spendOut, PrivacyVNextDigest& keyImageOut,
+                                        std::string& strErrorOut)
+{
+    std::vector<unsigned char> sum;
+    if (!Ed25519ScalarAdd(std::vector<unsigned char>(x0.begin(), x0.end()),
+                          std::vector<unsigned char>(s.begin(), s.end()), sum) ||
+        sum.size() != 32 || Ed25519ScalarIsZero(sum))
+    {
+        OPENSSL_cleanse(sum.data(), sum.size());
+        strErrorOut = "CN reward spend key is degenerate";
+        return false;
+    }
+    std::memcpy(spendOut.data(), &sum[0], 32);
+    OPENSSL_cleanse(&sum[0], sum.size());
+    std::vector<PrivacyVNextCombineTerm> terms(1);
+    terms[0].nSource = PRIVACY_VNEXT_TERM_SUPPLIED;
+    terms[0].scalar = spendOut;
+    terms[0].point = nullifierBase;
+    const bool fOk = CombinePrivacyVNextPoints(terms, keyImageOut, strErrorOut);
+    OPENSSL_cleanse(terms[0].scalar.data(), terms[0].scalar.size());
+    return fOk;
+}
+
+bool CWallet::CreatePrivacyVNextCNCapsule(uint8_t nKind, const uint256& id,
+                                          CPrivacyVNextCNCapsule& capsuleOut,
+                                          std::string& strErrorOut)
+{
+    capsuleOut = CPrivacyVNextCNCapsule();
+    strErrorOut.clear();
+    if (nKind != CN_PAYOUT_KIND_ATTESTED || id == 0)
+    {
+        strErrorOut = "a CN payout capsule names one attested collateral";
+        return false;
+    }
+    if (PrivacyVNextNetworkId() != PrivacyVNextLocalNetworkId())
+    {
+        strErrorOut = "wallet and node disagree on the IV5 network";
+        return false;
+    }
+    std::string strAddress;
+    uint32_t nIndex = 0;
+    if (!GenerateNewPrivacyVNextAddress(0, strAddress, nIndex, strErrorOut))
+        return false;
+
+    PrivacyVNextDigest seed, genesis;
+    {
+        LOCK(cs_wallet);
+        if (vchPrivacyVNextSeed.size() != 32)
+        {
+            strErrorOut = "unlocked IV5 wallet seed is unavailable";
+            return false;
+        }
+        std::memcpy(seed.data(), &vchPrivacyVNextSeed[0], 32);
+    }
+    const uint256 hashGenesis = GetGenesisBlockHash();
+    std::memcpy(genesis.data(), hashGenesis.begin(), 32);
+    PrivacyVNextDerivedKeys keys;
+    const bool fDerived = DerivePrivacyVNextKeys(seed, genesis, nIndex, PrivacyVNextNetworkId(), 0,
+                                                 keys, strErrorOut);
+    OPENSSL_cleanse(seed.data(), seed.size());
+    if (!fDerived)
+        return false;
+
+    CCNPayoutCapsule capsule;
+    capsule.nNetwork = PrivacyVNextNetworkId();
+    capsule.nAddressType = 0;
+    capsule.nKind = nKind;
+    capsule.id = id;
+    do capsule.nonce = GetRandHash(); while (capsule.nonce == 0);
+    const uint256 context = CNPayoutTemplateContext(capsule);
+    PrivacyVNextDigest inputContext;
+    std::memcpy(inputContext.data(), context.begin(), 32);
+
+    PrivacyVNextDigest outgoing, noteEphemeral, tweakEphemeral, y, one, expectedC;
+    one.fill(0);
+    one[0] = 1;
+    if (!RandomScalar(outgoing, strErrorOut) || !RandomScalar(noteEphemeral, strErrorOut) ||
+        !RandomScalar(tweakEphemeral, strErrorOut) || !RandomScalar(y, strErrorOut) ||
+        !PrivacyVNextCNTemplateCommitment(expectedC, strErrorOut))
+        return false;
+    PrivacyVNextEncryptedOutput encrypted;
+    const bool fEncrypted = EncryptPrivacyVNextNote(
+        capsule.nNetwork, 0, 0, genesis, keys.spendPublic, keys.viewPublic, outgoing,
+        noteEphemeral, tweakEphemeral, 1, y, one, inputContext, encrypted, strErrorOut);
+    OPENSSL_cleanse(outgoing.data(), outgoing.size());
+    OPENSSL_cleanse(noteEphemeral.data(), noteEphemeral.size());
+    OPENSSL_cleanse(tweakEphemeral.data(), tweakEphemeral.size());
+    OPENSSL_cleanse(y.data(), y.size());
+    if (!fEncrypted)
+        return false;
+    if (encrypted.leaf.commitment != expectedC ||
+        encrypted.vchRecipientCiphertext.size() != CN_PAYOUT_CIPHERTEXT_BYTES)
+    {
+        strErrorOut = "CN payout template has an unexpected commitment or ciphertext";
+        return false;
+    }
+    capsule.owner = encrypted.leaf.owner;
+    capsule.noteEphemeral = encrypted.noteEphemeral;
+    capsule.tweakEphemeral = encrypted.tweakEphemeral;
+    capsule.vchCiphertext = encrypted.vchRecipientCiphertext;
+    const std::vector<unsigned char> bytes = capsule.Encode();
+    CCNPayoutCapsule decoded;
+    if (DecodeCNPayoutCapsule(bytes, decoded) != CN_PAYOUT_VALID)
+    {
+        strErrorOut = "CN payout capsule does not decode";
+        return false;
+    }
+
+    // Receive self-check: the template opens, and a sample reward is spendable.
+    PrivacyVNextScanKey key;
+    key.scanSecret = keys.viewSecret;
+    key.spendMaterial = keys.spendSecret;
+    PrivacyVNextScannedNote scanned;
+    const bool fOpened = OpenPrivacyVNextCNCapsule(decoded, key, scanned, strErrorOut);
+    OPENSSL_cleanse(key.scanSecret.data(), key.scanSecret.size());
+    OPENSSL_cleanse(key.spendMaterial.data(), key.spendMaterial.size());
+    if (!fOpened)
+    {
+        strErrorOut = "CN payout capsule failed its receive self-check: " + strErrorOut;
+        return false;
+    }
+    const uint256 descriptor = CNPayoutDescriptor(bytes);
+    CCNPayoutOutput sample;
+    bool fLocalFailure = false;
+    if (!DeriveCNPayoutOutput(decoded, descriptor, GetRandHash(), 1, GetRandHash(), 1, sample,
+                              fLocalFailure, strErrorOut))
+        return false;
+    std::vector<unsigned char> sum;
+    if (!Ed25519ScalarAdd(std::vector<unsigned char>(scanned.spendSecret.begin(), scanned.spendSecret.end()),
+                          std::vector<unsigned char>(sample.s.begin(), sample.s.end()), sum) ||
+        sum.size() != 32 || Ed25519ScalarIsZero(sum))
+    {
+        strErrorOut = "CN payout capsule failed its spend self-check";
+        return false;
+    }
+    OPENSSL_cleanse(&sum[0], sum.size());
+
+    capsuleOut.descriptor = descriptor;
+    capsuleOut.vchCapsule = bytes;
+    capsuleOut.nAddressIndex = nIndex;
+    return true;
+}
+
+bool CWallet::AddPrivacyVNextCNCapsule(const CPrivacyVNextCNCapsule& capsule, std::string& strErrorOut)
+{
+    if (capsule.vchCapsule.size() != CN_PAYOUT_CAPSULE_BYTES ||
+        CNPayoutDescriptor(capsule.vchCapsule) != capsule.descriptor)
+    {
+        strErrorOut = "CN payout capsule record is malformed";
+        return false;
+    }
+    LOCK(cs_shielded);
+    if (fFileBacked && !CWalletDB(strWalletFile, "r+").WritePrivacyVNextCNCapsule(capsule))
+    {
+        strErrorOut = "could not persist the CN payout capsule";
+        return false;
+    }
+    mapPrivacyVNextCNCapsules[capsule.descriptor] = capsule;
+    return true;
+}
+
+bool CWallet::AdvancePrivacyVNextCNRegistration(const uint256& keyImage, std::string& strStatusOut)
+{
+    LOCK2(cs_main, cs_wallet);
+    strStatusOut.clear();
+    CPrivacyVNextCollateralRegistration record;
+    CPrivacyVNextCNCapsule capsule;
+    CPrivacyVNextWalletNote note;
+    bool fNote = false;
+    {
+        LOCK(cs_shielded);
+        const auto it = mapPrivacyVNextCollateral.find(keyImage);
+        if (it == mapPrivacyVNextCollateral.end() || !it->second.IsCapsule())
+        {
+            strStatusOut = "no capsule registration is held for this note";
+            return false;
+        }
+        record = it->second;
+        const auto cap = mapPrivacyVNextCNCapsules.find(record.hashContext);
+        if (cap == mapPrivacyVNextCNCapsules.end())
+        {
+            strStatusOut = "the registration's capsule is missing from this wallet";
+            return false;
+        }
+        capsule = cap->second;
+        for (const auto& candidate : vPrivacyVNextNotes)
+        {
+            uint256 key;
+            if (PrivacyVNextNoteKeyImage(candidate, key) && key == keyImage)
+            {
+                note = candidate;
+                fNote = true;
+                break;
+            }
+        }
+    }
+    if (record.attestationTxHash != 0)
+    {
+        strStatusOut = "attested";
+        return true;
+    }
+    if (!fNote)
+    {
+        strStatusOut = "the collateral note is not in this wallet";
+        return false;
+    }
+    if (!IsCNPayeeActiveAtHeight(nBestHeight + 1))
+    {
+        strStatusOut = "shielded CN registration has not activated";
+        return false;
+    }
+
+    CTxDB txdb("r");
+    CCNPayeeState state;
+    if (!LoadCNPayeeState(txdb, pindexBest, state))
+    {
+        strStatusOut = "CN payee state unavailable";
+        return false;
+    }
+    const CCNPayoutPublication* publication =
+        FindCNPayoutPublication(state, capsule.descriptor, nBestHeight + 1);
+    int nDepth = 0;
+    if (capsule.publicationTxHash != 0)
+    {
+        const auto wtx = mapWallet.find(capsule.publicationTxHash);
+        if (wtx != mapWallet.end())
+            nDepth = wtx->second.GetDepthInMainChain();
+    }
+    // Publish (or republish after a reorg or expiry) when nothing is pending, timed so
+    // the publication matures as the migration delay ends.
+    bool fPending = false;
+    if (capsule.publicationTxHash != 0)
+        fPending = mempool.exists(capsule.publicationTxHash);
+    const int nEarliest = PrivacyVNextCNAttestationHeight(note);
+    if (!publication && !fPending && nDepth == 0 &&
+        nBestHeight + 1 + CN_PAYEE_MIN_DEPTH < nEarliest)
+    {
+        strStatusOut = strprintf("capsule publication scheduled from height %d",
+                                 nEarliest - CN_PAYEE_MIN_DEPTH);
+        return true;
+    }
+    if (!publication && !fPending)
+    {
+        CWalletTx wtx;
+        int64_t nFee = 0;
+        size_t nUsed = 0;
+        std::string strError;
+        if (!CreatePrivacyVNextStamp(CNPayoutCapsuleScript(capsule.vchCapsule),
+                                     iv5::DISCLOSURE_MASK, true, wtx, nFee, nUsed, strError))
+        {
+            strStatusOut = "capsule publication failed: " + strError;
+            return false;
+        }
+        capsule.publicationTxHash = wtx.GetHash();
+        if (!AddPrivacyVNextCNCapsule(capsule, strError))
+        {
+            strStatusOut = strError;
+            return false;
+        }
+        strStatusOut = "capsule published in " + wtx.GetHash().ToString();
+        return true;
+    }
+    if (!publication || nBestHeight + 1 - publication->height < CN_PAYEE_MIN_DEPTH)
+    {
+        strStatusOut = strprintf("waiting for %d confirmations of the capsule publication",
+                                 CN_PAYEE_MIN_DEPTH);
+        return true;
+    }
+    if (publication->capsule != capsule.vchCapsule)
+    {
+        strStatusOut = "the indexed capsule differs from this wallet's";
+        return false;
+    }
+    if (nBestHeight + 1 < nEarliest)
+    {
+        strStatusOut = strprintf("migration delay: attestation from height %d", nEarliest);
+        return true;
+    }
+    CWalletTx wtx;
+    uint256 key;
+    std::string strError;
+    if (!CreatePrivacyVNextCollateralAttestation(note, capsule.descriptor, false, wtx, key, strError))
+    {
+        strStatusOut = strError;
+        return false;
+    }
+    if (key != keyImage)
+    {
+        strStatusOut = "attestation key image differs from the held note";
+        return false;
+    }
+    if (!SetPrivacyVNextCollateralAttestationTx(keyImage, wtx.GetHash(), strError))
+    {
+        strStatusOut = strError;
+        return false;
+    }
+    CReserveKey reserve(this);
+    if (!CommitTransaction(wtx, reserve))
+    {
+        SetPrivacyVNextCollateralAttestationTx(keyImage, 0, strError);
+        strStatusOut = "the attestation could not be committed";
+        return false;
+    }
+    strStatusOut = "attested in " + wtx.GetHash().ToString();
+    return true;
+}
+
+void CWallet::AdvancePrivacyVNextCNRegistrations()
+{
+    std::vector<uint256> vPending;
+    {
+        LOCK(cs_shielded);
+        for (const auto& entry : mapPrivacyVNextCollateral)
+            if (entry.second.IsCapsule() && entry.second.attestationTxHash == 0)
+                vPending.push_back(entry.first);
+    }
+    if (vPending.empty() || !IsPrivacyVNextSeedUnlocked())
+        return;
+    for (const uint256& keyImage : vPending)
+    {
+        std::string strStatus;
+        if (!AdvancePrivacyVNextCNRegistration(keyImage, strStatus))
+            printf("CN capsule registration %s: %s\n", keyImage.ToString().substr(0, 16).c_str(),
+                   strStatus.c_str());
+    }
+}
+
 bool CWallet::CreatePrivacyVNextStamp(
     const CScript& scriptStamp,
     uint8_t nDisclosureMask,
@@ -13394,8 +13815,10 @@ bool CWallet::CreatePrivacyVNextStamp(
     txnouttype whichType;
     std::vector<std::vector<unsigned char> > vSolutions;
     CMixRendezvousRecord rendezvous;
+    std::vector<unsigned char> vchCapsule;
     if ((!Solver(scriptStamp, whichType, vSolutions) || whichType != TX_NULL_DATA) &&
-        !DecodeMixRendezvousScript(scriptStamp, rendezvous))
+        !DecodeMixRendezvousScript(scriptStamp, rendezvous) &&
+        ReadCNPayoutCapsuleScript(scriptStamp, vchCapsule) != CN_PAYOUT_VALID)
     {
         strErrorOut = "an IV5 stamp output must be a standard OP_RETURN";
         return false;
@@ -13621,8 +14044,12 @@ bool CWallet::CreatePrivacyVNextCollateralAttestation(
                       "25000 INN";
         return false;
     }
-    CKeyID payout;
-    if (DecodeCNShieldedRegistrationContext(hashContext, payout))
+    bool fCapsuleContext = false;
+    {
+        LOCK(cs_shielded);
+        fCapsuleContext = mapPrivacyVNextCNCapsules.count(hashContext) != 0;
+    }
+    if (fCapsuleContext)
     {
         LOCK(cs_main);
         if (!IsCNPayeeActiveAtHeight(nBestHeight + 1))
@@ -14057,6 +14484,14 @@ bool ProducePrivacyVNextNoteVote(CTxDB& txdb,
         nIncludingHeight >= nBoundaryHeight + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
     {
         strErrorOut = "the epoch's inclusion window is not open at this height";
+        return false;
+    }
+    // From F the predecessor root must be a coinbase maturity old; retried next poll.
+    if (IsCNPayeeActiveAtHeight(nIncludingHeight) &&
+        (int64_t)nIncludingHeight < (int64_t)nBoundaryHeight - 1 + nCoinbaseMaturity)
+    {
+        strErrorOut = strprintf("the vote anchor matures at height %d",
+                                nBoundaryHeight - 1 + nCoinbaseMaturity);
         return false;
     }
     if (PrivacyVNextNoteVotePending(*pwalletMain, nBoundaryHeight))
@@ -14952,6 +15387,8 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
 
     std::vector<CPrivacyVNextWalletNote> vNewNotes;
     std::vector<size_t> vSpentIndices;
+    std::map<uint256, CPrivacyVNextCNCapsule> mapNewCapsules;
+    std::map<uint256, CPrivacyVNextCNReceipt> mapNewReceipts;
     for (unsigned int i = 0; i < vApplied.size(); ++i)
     {
         const CTransaction& tx = vApplied[i];
@@ -14959,6 +15396,13 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
             continue;
         if (setAppliedSkips.count(tx.GetHash()))
             continue;
+
+        if (!ApplyPrivacyVNextCNPayouts(block, tx, pindex, vKeys, nBaseKeys, mapNewCapsules,
+                                        mapNewReceipts, vNewNotes, strErrorOut))
+        {
+            MarkPrivacyVNextScanGap(pindex->nHeight);
+            return false;
+        }
 
         // The index this payload's own self-pay outputs derive at. A payload whose
         // rotated key is missing from the list opens none of them, and change nothing
@@ -15066,7 +15510,8 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
         }
     }
 
-    if (vNewNotes.empty() && vSpentIndices.empty())
+    if (vNewNotes.empty() && vSpentIndices.empty() && mapNewCapsules.empty() &&
+        mapNewReceipts.empty())
         return true;
 
     if (fFileBacked)
@@ -15077,6 +15522,20 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
             strErrorOut = "could not begin IV5 wallet connect transaction";
             return false;
         }
+        for (const auto& capsule : mapNewCapsules)
+            if (!walletdb.WritePrivacyVNextCNCapsule(capsule.second))
+            {
+                walletdb.TxnAbort();
+                strErrorOut = "failed to persist a CN payout capsule";
+                return false;
+            }
+        for (const auto& receipt : mapNewReceipts)
+            if (!walletdb.WritePrivacyVNextCNReceipt(receipt.first, receipt.second))
+            {
+                walletdb.TxnAbort();
+                strErrorOut = "failed to persist a CN payout receipt";
+                return false;
+            }
         for (size_t i = 0; i < vNewNotes.size(); ++i)
         {
             if (!walletdb.WritePrivacyVNextNote(vNewNotes[i].txhash,
@@ -15111,6 +15570,165 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
         vPrivacyVNextNotes[vSpentIndices[i]].fSpent = true;
     for (size_t i = 0; i < vNewNotes.size(); ++i)
         vPrivacyVNextNotes.push_back(vNewNotes[i]);
+    for (const auto& capsule : mapNewCapsules)
+        mapPrivacyVNextCNCapsules[capsule.first] = capsule.second;
+    for (const auto& receipt : mapNewReceipts)
+        mapPrivacyVNextCNReceipts[receipt.first] = receipt.second;
+    return true;
+}
+
+// Capsules this wallet opens from publications, and its rewards in the carrier's own
+// coinbase. A raw DAG sibling's coinbase is never a merged transaction, so never a receipt.
+bool CWallet::ApplyPrivacyVNextCNPayouts(const CBlock& block, const CTransaction& tx,
+                                         const CBlockIndex* pindex,
+                                         const std::vector<PrivacyVNextScanKey>& vKeys,
+                                         size_t nBaseKeys,
+                                         std::map<uint256, CPrivacyVNextCNCapsule>& mapNewCapsules,
+                                         std::map<uint256, CPrivacyVNextCNReceipt>& mapNewReceipts,
+                                         std::vector<CPrivacyVNextWalletNote>& vNewNotes,
+                                         std::string& strErrorOut)
+{
+    AssertLockHeld(cs_shielded);
+    const uint256 hashTx = tx.GetHash();
+    const size_t nAddressKeys = nBaseKeys > 0 ? nBaseKeys - 1 : 0;
+    std::vector<unsigned char> vchCapsule;
+    if (IsCNPayoutPublicationShape(tx, &vchCapsule))
+    {
+        const uint256 descriptor = CNPayoutDescriptor(vchCapsule);
+        CCNPayoutCapsule capsule;
+        const CNPayoutDecode decoded = DecodeCNPayoutCapsule(vchCapsule, capsule);
+        if (decoded == CN_PAYOUT_LOCAL_FAILURE)
+        {
+            strErrorOut = "CN payout capsule could not be decoded locally";
+            return false;
+        }
+        if (decoded == CN_PAYOUT_VALID && !mapPrivacyVNextCNCapsules.count(descriptor) &&
+            !mapNewCapsules.count(descriptor))
+            for (size_t k = 0; k < nAddressKeys && k < vKeys.size(); ++k)
+            {
+                PrivacyVNextScannedNote scanned;
+                std::string strOpen;
+                if (!OpenPrivacyVNextCNCapsule(capsule, vKeys[k], scanned, strOpen))
+                    continue;
+                CPrivacyVNextCNCapsule record;
+                record.descriptor = descriptor;
+                record.vchCapsule = vchCapsule;
+                record.nAddressIndex = (uint32_t)k;
+                record.publicationTxHash = hashTx;
+                mapNewCapsules[descriptor] = record;
+                RaisePrivacyVNextScanIndexForMatch((uint16_t)k, nAddressKeys);
+                break;
+            }
+    }
+
+    if (!tx.IsCoinBase() || block.vtx.empty() || hashTx != block.vtx[0].GetHash() ||
+        !pindex->pprev || (mapPrivacyVNextCNCapsules.empty() && mapNewCapsules.empty()))
+        return true;
+    std::vector<CPrivacyVNextOutputRecord> outputs;
+    // Only the fixed capsule shapes project; any other coinbase carries no CN reward.
+    if (!ProjectPrivacyVNextCoinbasePrefix(tx.privacyVNext.vchPayload, outputs) ||
+        outputs[0].nAmount == 0 || outputs[0].nAmount > (uint64_t)MAX_MONEY)
+        return true;
+    PrivacyVNextStateEffects effects;
+    const PrivacyVNextPayloadValidation decoded =
+        ExtractPrivacyVNextConnectedPayloadEffects((uint32_t)tx.nVersion, tx.privacyVNext.vchPayload,
+                                                   effects);
+    if (!decoded.IsValid() || effects.outputLeaves.size() != outputs.size())
+    {
+        strErrorOut = "IV5 wallet scan could not decode a connected coinbase: " + decoded.strError;
+        return false;
+    }
+    if (mapPrivacyVNextCNReceipts.count(hashTx) || mapNewReceipts.count(hashTx))
+        return true;
+    const uint256 binding = GetPrivacyVNextTransparentBinding(tx);
+    std::vector<const CPrivacyVNextCNCapsule*> vCapsules;
+    for (const auto& entry : mapPrivacyVNextCNCapsules) vCapsules.push_back(&entry.second);
+    for (const auto& entry : mapNewCapsules) vCapsules.push_back(&entry.second);
+    for (const CPrivacyVNextCNCapsule* record : vCapsules)
+    {
+        CCNPayoutCapsule capsule;
+        const CNPayoutDecode capsuleDecoded = DecodeCNPayoutCapsule(record->vchCapsule, capsule);
+        if (capsuleDecoded != CN_PAYOUT_VALID)
+        {
+            strErrorOut = "a stored CN payout capsule no longer decodes";
+            return false;
+        }
+        if (capsule.nKind != CN_PAYOUT_KIND_ATTESTED) continue;
+        CCNPayoutOutput expected;
+        bool fLocalFailure = false;
+        std::string strDerive;
+        if (!DeriveCNPayoutOutput(capsule, record->descriptor, pindex->pprev->GetBlockHash(),
+                                  pindex->nHeight, binding, (int64_t)outputs[0].nAmount, expected,
+                                  fLocalFailure, strDerive))
+        {
+            if (fLocalFailure)
+            {
+                strErrorOut = "CN reward derivation failed: " + strDerive;
+                return false;
+            }
+            continue;
+        }
+        if (expected.owner != outputs[0].owner || expected.commitment != outputs[0].commitment ||
+            expected.owner != effects.outputLeaves[0].owner)
+            continue;
+
+        PrivacyVNextScannedNote scanned;
+        std::string strOpen;
+        bool fOpened = record->nAddressIndex < nAddressKeys &&
+                       OpenPrivacyVNextCNCapsule(capsule, vKeys[record->nAddressIndex], scanned, strOpen);
+        for (size_t k = 0; !fOpened && k < nAddressKeys && k < vKeys.size(); ++k)
+            fOpened = OpenPrivacyVNextCNCapsule(capsule, vKeys[k], scanned, strOpen);
+        if (!fOpened)
+        {
+            // Paid to this wallet's capsule, but no issued key opens it here.
+            strErrorOut = "a CN reward matched a stored capsule that no wallet key opens";
+            return false;
+        }
+        PrivacyVNextDigest spend, keyImage;
+        std::string strSecrets;
+        if (!PrivacyVNextCNRewardSecrets(scanned.spendSecret, expected.s,
+                                         effects.outputLeaves[0].nullifierBase, spend, keyImage,
+                                         strSecrets))
+        {
+            printf("IV5 wallet: CN reward %s is not spendable: %s\n",
+                   hashTx.ToString().substr(0, 16).c_str(), strSecrets.c_str());
+            OPENSSL_cleanse(spend.data(), spend.size());
+            return true;
+        }
+        CPrivacyVNextWalletNote note;
+        note.txhash = hashTx;
+        note.nOutputIndex = 0;
+        note.nHeight = pindex->nHeight;
+        note.fSpent = false;
+        note.nAmount = outputs[0].nAmount;
+        note.nLeafIndex = 0;
+        note.fLeafIndexKnown = false;
+        note.vchOwner.assign(expected.owner.begin(), expected.owner.end());
+        note.vchNullifierBase.assign(effects.outputLeaves[0].nullifierBase.begin(),
+                                     effects.outputLeaves[0].nullifierBase.end());
+        note.vchCommitment.assign(expected.commitment.begin(), expected.commitment.end());
+        note.vchSpendSecret.assign(spend.begin(), spend.end());
+        note.vchY.assign(scanned.y.begin(), scanned.y.end());
+        note.vchMask.assign(expected.r.begin(), expected.r.end());
+        note.vchKeyImage.assign(keyImage.begin(), keyImage.end());
+        OPENSSL_cleanse(spend.data(), spend.size());
+        bool fDuplicate = false;
+        for (size_t n = 0; !fDuplicate && n < vPrivacyVNextNotes.size(); ++n)
+            fDuplicate = vPrivacyVNextNotes[n].vchKeyImage == note.vchKeyImage ||
+                         (vPrivacyVNextNotes[n].txhash == hashTx && vPrivacyVNextNotes[n].nOutputIndex == 0);
+        for (size_t n = 0; !fDuplicate && n < vNewNotes.size(); ++n)
+            fDuplicate = vNewNotes[n].vchKeyImage == note.vchKeyImage;
+        if (fDuplicate || !note.IsComplete())
+            return true;
+        vNewNotes.push_back(note);
+        CPrivacyVNextCNReceipt receipt;
+        receipt.descriptor = record->descriptor;
+        receipt.hashCarrier = pindex->GetBlockHash();
+        receipt.nHeight = pindex->nHeight;
+        receipt.nCounter = expected.nCounter;
+        mapNewReceipts[hashTx] = receipt;
+        return true;
+    }
     return true;
 }
 
@@ -15579,7 +16197,9 @@ bool CWallet::DisconnectPrivacyVNextBlock(const CBlock& block,
              it != setCreated.end(); ++it)
         {
             const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[*it];
-            if (!walletdb.ErasePrivacyVNextNote(note.txhash, note.nOutputIndex))
+            if (!walletdb.ErasePrivacyVNextNote(note.txhash, note.nOutputIndex) ||
+                (mapPrivacyVNextCNReceipts.count(note.txhash) &&
+                 !walletdb.ErasePrivacyVNextCNReceipt(note.txhash)))
             {
                 walletdb.TxnAbort();
                 strErrorOut = "failed to erase a disconnected IV5 note";
@@ -15608,7 +16228,10 @@ bool CWallet::DisconnectPrivacyVNextBlock(const CBlock& block,
         vPrivacyVNextNotes[vRestored[i]].fSpent = false;
     for (std::set<size_t>::const_reverse_iterator it = setCreated.rbegin();
          it != setCreated.rend(); ++it)
+    {
+        mapPrivacyVNextCNReceipts.erase(vPrivacyVNextNotes[*it].txhash);
         vPrivacyVNextNotes.erase(vPrivacyVNextNotes.begin() + *it);
+    }
     return true;
 }
 
