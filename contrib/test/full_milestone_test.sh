@@ -588,7 +588,7 @@ echo "  Block 2: DSP, NullSend, FCMP++, Lelantus Serial V2"
 echo "  Block 3: NullStake V1 (Private PoS)"
 echo "  Block 5: NullStake V2 (ZK Kernel Privacy)"
 echo "  Block 7: NullStake V3 (Private Cold Staking)"
-echo -e "${CYAN}Not reached here:${NC} POEM 9, DAG 11, DELEGSET 12, DAGKnight 13, B2C 14,"
+echo -e "${CYAN}Not reached here:${NC} POEM 9, DAG 11, DAGKnight 13,"
 echo "  Boundary B 311. iv5_combined_fleet_regtest_test.sh covers those."
 
 if [ $FAILED -gt 0 ]; then

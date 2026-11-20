@@ -76,11 +76,10 @@ can reproduce internally.
 ### 2.2 Pedersen commitments and binding signatures — `zkproof.*`
 
 `zkproof.*` is the commitment and value-conservation core. `CZKContext` holds
-the three nothing-up-my-sleeve generators used throughout the pool:
+the two nothing-up-my-sleeve generators used throughout the pool:
 
 - `G` — blinding-factor generator,
-- `H` — value generator,
-- `J` — an independent generator for the M-of-N delegation term (Section 6).
+- `H` — value generator.
 
 A Pedersen commitment (`CPedersenCommitment`, 33-byte compressed point) is
 `value*H + blind*G`; it perfectly hides the value while binding it. The module
@@ -93,8 +92,7 @@ A **binding signature** (`CBindingSignature`, `CreateBindingSignature` /
 output blinds for a given value balance, tying the whole transaction's
 commitments to its signature hash without revealing any individual blind. A
 MuSig-style multi-party variant (`GenerateMuSigNonce`, `AggregateNoncePoints`,
-`ComputeMuSigChallenge`, `CreatePartialBindingSig`, `AggregatePartialSigs`,
-`AggregatePartialSigsRLC`) lets several NullSend participants jointly produce one
+`ComputeMuSigChallenge`, `CreatePartialBindingSig`, `AggregatePartialSigs`) lets several NullSend participants jointly produce one
 binding signature.
 
 Two further pieces live here:
@@ -270,21 +268,16 @@ which output is being consumed.
 
 Value conservation across a shielded transaction is enforced by the binding
 signature (`CShieldedBindingSig`) over the value balance. Transaction versions
-`SHIELDED_TX_VERSION` (2000) through `SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM`
-(2007) select the feature set (base, DSP mode mask, FCMP, the NullStake
-variants, the M-of-N mint, and the owner-override reclaim). The global
+`SHIELDED_TX_VERSION` (2000) through `SHIELDED_TX_VERSION_RETIRED_RECLAIM`
+(2007) identify legacy encodings. Versions 2006 and 2007 remain reserved
+and are permanently rejected, as are version-2005 threshold kernels. The global
 `nShieldedPoolValue` tracks the transparent value that has entered the pool.
 
-### 6.4 Cold staking and M-of-N delegation
+### 6.4 Single-key cold staking
 
-`CColdStakeDelegation` lets an owner delegate staking authority (an encrypted
-staking key) to a hot node while retaining spend control — the hot key can stake
-but not spend. `CMofNDelegation` generalizes this to an M-of-N staker set: the
-delegation hash `D = SetHash(set, M, ownerPubKey)` becomes the `J`-coefficient
-of a three-generator leaf commitment `cv3 = value*H + blind*G + D*J`, hiding the
-delegation set while still binding it. `DeriveStakingKey` /
-`DeriveStakingPubKey` derive the staking subkey. This delegation machinery is
-the bridge into NullStake (Section 7).
+`CColdStakeDelegation` records the owner and staking keys for single-key
+cold staking. `DeriveStakingKey` and `DeriveStakingPubKey` derive the staking
+subkey. Threshold delegation is retired.
 
 ---
 
@@ -309,7 +302,7 @@ generations exist:
 - **V2 `CNullStakeKernelProofV2`** — replaces the sigma proof with a
   Bulletproof arithmetic-circuit proof (`BuildNullStakeV2Circuit`) over a value
   commitment plus a link proof tying the circuit's committed value to the note.
-- **V3 `CNullStakeKernelProofV3`** — the current form. It adds the delegation
+- **V3 `CNullStakeKernelProofV3`** — the single-key cold-stake form. It adds the delegation
   hash and staker/owner public keys, so the circuit proves kernel satisfaction
   *and* delegation binding (`BuildNullStakeV3Circuit`,
   `CheckShieldedStakeKernelHashV3`).
@@ -319,68 +312,20 @@ output, the reward output, and the kernel proof for a staking transaction.
 
 Because PoS block minting is disabled post-DAG, a satisfied stake kernel no
 longer mints a block. A NullStake proof could instead feed a committee-based
-private finality vote/certificate (Section 7.3); that committee is never
+private finality vote/certificate; that committee is never
 drawn in v5 (`GetCanonicalFinalityCommittee` always answers none), so this
 path cannot count toward finality. The live post-DAG finality vote is the
 separate note-vote lane: an op-10 transaction that spends and reissues an
 IV5 note.
 
-### 7.2 M-of-N authorization tiers
+### 7.2 Retired threshold encodings
 
-For a delegated (M-of-N) note, V3 must additionally prove that at least `M` of
-the `N` set members authorized the stake. Two tiers exist, selected by
-`nAuthMode`:
-
-- **Public half-aggregated signers (`NULLSTAKE_AUTHMODE_HALFAGG`).**
-  Each of `M` members signs the stake digest with its own key; the `s`-scalars
-  are summed into one aggregate while the `M` `R`-points are kept, and
-  verification checks a single Schnorr relation
-  (`SignHalfAggStakeShare`, `AggregatePartialSigsRLC`,
-  `VerifyHalfAggStakeSignature` in `zkproof.*`;
-  `ComputeNullStakeV3DelegationSetHash`, `VerifyNullStakeMofNAuthorization`,
-  `ComputeNullStakeMofNStakeDigest` in `bulletproof_ac.*`). Signer identities
-  are public. `CreateNullStakeMofNKernelProofV3` builds it.
-- **Hidden signers (`NULLSTAKE_AUTHMODE_B2C_HIDDEN`).** A ring-DLEQ
-  construction (`CNullStakeMofNHiddenAuthProof`,
-  `CNullStakeMofNHiddenAuthRingSlotProof`,
-  `CreateNullStakeMofNHiddenAuthProof` / `VerifyNullStakeMofNHiddenAuthProof`,
-  built by `CreateNullStakeB2CHiddenKernelProofV3`) hides *which* `M` of the `N`
-  members signed, at a larger proof size. `EstimateNullStakeB2CHiddenAuthBPACBudget`
-  sizes the alternative in-circuit variant. Each tier requires the other tier's
-  authorization material to be empty.
-
-Set-size and signer caps (`MAX_NULLSTAKE_MOFN_MEMBERS`,
-`MAX_NULLSTAKE_MOFN_SIGNERS` in `zkproof.h`; auth-blob caps in `nullstake.h`) are
-enforced before any expensive elliptic-curve work.
-
-### 7.3 Delegation-binding commitment and the cv_plain carve-out
-
-The three-generator commitment `cv3 = value*H + blind*G + delegationHash*J`
-(`CreateNullStakeMofNCommitment`) hides the delegation set inside the leaf. The
-existing two-generator machinery (range proof, kernel link, nullifier binding)
-runs on the *derived* plain commitment `cv_plain = cv3 - delegationHash*J`
-(`NullStakeMofNDeriveValueCommitment`), while the FCMP membership proof runs on
-`cv3`; a wrong delegation hash yields a `cv_plain` the range proof rejects.
-`NullStakeMofNReconstructLeaf` rebuilds `cv3` from a `J`-free value commitment
-carried on a private finality vote, so the `J` term never needs to be persisted
-in a tally artifact.
-
-At **mint** (tx version 2006), an output may carry a fresh two-generator value
-commitment `Vv` (range-proven) plus an Okamoto `(G,J)` link proof
-(`CreateNullStakeMofNMintLink` / `VerifyNullStakeMofNMintLink`,
-`NULLSTAKE_MOFN_MINTLINK_SIZE = 97`) proving `cv3` and `Vv` carry the same value
-— so the value is range-bound while the delegation stays hidden at mint time.
-
-An **owner-override reclaim** (tx version 2007, `CNullStakeReclaimAuth`) lets the
-owner recover an idle delegated note after a staking-inactivity timelock: the
-owner reveals the set, `M`, and owner pubkey, consensus recomputes
-`SetHash(set, M, owner)` and requires it to equal the note's delegation hash, and
-the reclaim's mandatory spend-auth signature must use `rk == ownerPubKey`.
-
-Because private-finality validation must anchor deterministically (a node-local
-finalized-height anchor would let the same block be valid on some nodes and
-invalid on others), NullStake V3 vote/cert validation uses a deterministic
-anchor; this is a consensus-critical property of the layer.
+DelegSet notes, owner reclaim, and hidden-signer kernels have been removed.
+Legacy versions 2006 and 2007 remain reserved. Their bounded serializers,
+and the retired threshold extension of version 2005, remain only to read
+stored local data and preserve transaction hashes. These legacy forms are
+permanently rejected on every network. IV5 protocol operation identifiers
+remain reserved independently of the removed implementation.
 
 ---
 
@@ -487,15 +432,13 @@ once:
 3. Spending it publishes a nullifier and an FCMP++ membership proof over the
    curve tree (or a Lelantus proof), with value conservation enforced by the
    binding signature (Sections 2.2, 4, 5, 6).
-4. If the value is staked, a NullStake kernel proof — optionally with M-of-N
-   delegation — authorizes a finality vote without revealing the amount
-   (Section 7).
+4. The live private finality lane uses an op-10 IV5 note vote. Legacy
+   NullStake kernel votes are permanently refused (Section 7).
 5. Multiple participants may combine their spends via NullSend
    (Section 8), and the resulting transaction is relayed through Dandelion++ to
    obscure its origin (Section 10).
 
 Each layer is independently fork-gated (`FORK_HEIGHT_FCMP`,
 `FORK_HEIGHT_SERIAL_V2`, `FORK_HEIGHT_NULLIFIER_BINDING`,
-`FORK_HEIGHT_CHAUMIAN_CJ`, and the NullStake delegation/hidden-signer gates), so
-the privacy stack can be activated and upgraded through coordinated height-gated
-transitions while older transaction versions remain valid.
+`FORK_HEIGHT_CHAUMIAN_CJ`), while retired legacy transaction forms remain
+permanently invalid.

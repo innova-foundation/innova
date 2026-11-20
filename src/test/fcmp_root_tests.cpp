@@ -82,46 +82,46 @@ CTransaction BuildBindingHashCoverageTx(int nVersion)
     return tx;
 }
 
-// A SHIELDED_TX_VERSION_MOFN_MINT tx with one M-of-N mint output (marker 1: cv3 leaf
+// A SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT tx with one retired delegated-note mint output (marker 1: cv3 leaf
 // + fresh value commitment Vv + 97-byte Okamoto link, hidden-amount) and one ordinary change output
-// (marker 0, carries no M-of-N fields).
-CTransaction BuildMofNMintTx()
+// (marker 0, carries no retired delegated-note fields).
+CTransaction BuildRetiredDelegatedMintTx()
 {
     CTransaction tx;
-    tx.nVersion = SHIELDED_TX_VERSION_MOFN_MINT;
+    tx.nVersion = SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT;
     tx.nTime = 123456;
     tx.nLockTime = 0;
     tx.nPrivacyMode = PRIVACY_MODE_FULL;
     tx.nValueBalance = 0;
 
-    CShieldedOutputDescription mofn;
-    mofn.cv.vchCommitment.assign(33, 0x02);
-    mofn.cmu = uint256(15);
-    mofn.vchEphemeralKey.push_back(0x31);
-    mofn.vchEncCiphertext.push_back(0x32);
-    mofn.vchOutCiphertext.push_back(0x33);
-    mofn.rangeProof.vchProof.push_back(0x34);
-    mofn.nPlaintextValue = -1;
-    mofn.nMofNType = 1;
-    mofn.valueCommitmentVv.vchCommitment.assign(33, 0x03);
-    mofn.vchMofNLink.assign(97, 0x44);
-    tx.vShieldedOutput.push_back(mofn);
+    CShieldedOutputDescription retiredOutput;
+    retiredOutput.cv.vchCommitment.assign(33, 0x02);
+    retiredOutput.cmu = uint256(15);
+    retiredOutput.vchEphemeralKey.push_back(0x31);
+    retiredOutput.vchEncCiphertext.push_back(0x32);
+    retiredOutput.vchOutCiphertext.push_back(0x33);
+    retiredOutput.rangeProof.vchProof.push_back(0x34);
+    retiredOutput.nPlaintextValue = -1;
+    retiredOutput.nRetiredMintType = 1;
+    retiredOutput.retiredMintValueCommitment.vchCommitment.assign(33, 0x03);
+    retiredOutput.vchRetiredMintLink.assign(97, 0x44);
+    tx.vShieldedOutput.push_back(retiredOutput);
 
     CShieldedOutputDescription change;
     change.cv.vchCommitment.assign(33, 0x05);
     change.cmu = uint256(16);
     change.nPlaintextValue = -1;
-    change.nMofNType = 0;
+    change.nRetiredMintType = 0;
     tx.vShieldedOutput.push_back(change);
 
     return tx;
 }
 
-// A SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM tx with an owner reclaim-auth struct.
-CTransaction BuildReclaimTx()
+// A SHIELDED_TX_VERSION_RETIRED_RECLAIM tx with an owner reclaim-auth struct.
+CTransaction BuildRetiredReclaimTx()
 {
     CTransaction tx;
-    tx.nVersion = SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM;
+    tx.nVersion = SHIELDED_TX_VERSION_RETIRED_RECLAIM;
     tx.nTime = 123456;
     tx.nLockTime = 0;
     tx.nPrivacyMode = PRIVACY_MODE_FULL;
@@ -133,11 +133,11 @@ CTransaction BuildReclaimTx()
     spend.vchRk.assign(33, 0x09);
     tx.vShieldedSpend.push_back(spend);
 
-    tx.reclaimAuth.delegationHash = uint256(4242);
-    tx.reclaimAuth.nThresholdM = 2;
-    tx.reclaimAuth.vStakerSet.push_back(std::vector<unsigned char>(33, 0x11));
-    tx.reclaimAuth.vStakerSet.push_back(std::vector<unsigned char>(33, 0x22));
-    tx.reclaimAuth.vchPkOwner.assign(33, 0x09);
+    tx.retiredReclaimAuth.delegationHash = uint256(4242);
+    tx.retiredReclaimAuth.nThresholdM = 2;
+    tx.retiredReclaimAuth.vStakerSet.push_back(std::vector<unsigned char>(33, 0x11));
+    tx.retiredReclaimAuth.vStakerSet.push_back(std::vector<unsigned char>(33, 0x22));
+    tx.retiredReclaimAuth.vchPkOwner.assign(33, 0x09);
 
     return tx;
 }
@@ -294,94 +294,55 @@ BOOST_AUTO_TEST_CASE(binding_sighash_covers_dsp_fields_for_versions_2001_to_2005
     }
 }
 
-// The version-gated M-of-N mint output fields must round-trip through serialization,
+// The version-gated retired delegated-note mint output fields must round-trip through serialization,
 // and a marker-0 output in the same tx must carry none of them.
-BOOST_AUTO_TEST_CASE(mofn_mint_output_serialization_roundtrip)
+BOOST_AUTO_TEST_CASE(retired_delegated_mint_serialization_roundtrip)
 {
-    CTransaction tx = BuildMofNMintTx();
+    CTransaction tx = BuildRetiredDelegatedMintTx();
 
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << tx;
     CTransaction tx2;
     ss >> tx2;
 
-    BOOST_REQUIRE_EQUAL(tx2.nVersion, SHIELDED_TX_VERSION_MOFN_MINT);
+    BOOST_REQUIRE_EQUAL(tx2.nVersion, SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT);
     BOOST_REQUIRE_EQUAL(tx2.vShieldedOutput.size(), 2u);
 
-    // marked M-of-N output: fields round-trip exactly.
-    BOOST_CHECK_EQUAL((int)tx2.vShieldedOutput[0].nMofNType, 1);
-    BOOST_CHECK(tx2.vShieldedOutput[0].valueCommitmentVv.vchCommitment
-                == tx.vShieldedOutput[0].valueCommitmentVv.vchCommitment);
-    BOOST_CHECK(tx2.vShieldedOutput[0].vchMofNLink == tx.vShieldedOutput[0].vchMofNLink);
-    BOOST_CHECK_EQUAL(tx2.vShieldedOutput[0].vchMofNLink.size(), 97u);
+    // The marked stored output retains its fields exactly.
+    BOOST_CHECK_EQUAL((int)tx2.vShieldedOutput[0].nRetiredMintType, 1);
+    BOOST_CHECK(tx2.vShieldedOutput[0].retiredMintValueCommitment.vchCommitment
+                == tx.vShieldedOutput[0].retiredMintValueCommitment.vchCommitment);
+    BOOST_CHECK(tx2.vShieldedOutput[0].vchRetiredMintLink == tx.vShieldedOutput[0].vchRetiredMintLink);
+    BOOST_CHECK_EQUAL(tx2.vShieldedOutput[0].vchRetiredMintLink.size(), 97u);
 
-    // unmarked output: no M-of-N fields on the wire (marker round-trips 0; Vv stays at its 33-zero
-    // construction default since it is not serialized; the link vector stays empty).
-    BOOST_CHECK_EQUAL((int)tx2.vShieldedOutput[1].nMofNType, 0);
-    BOOST_CHECK(tx2.vShieldedOutput[1].valueCommitmentVv.vchCommitment
-                == tx.vShieldedOutput[1].valueCommitmentVv.vchCommitment);
-    BOOST_CHECK(tx2.vShieldedOutput[1].vchMofNLink.empty());
+    // An unmarked output carries no extension: its marker remains zero,
+    // commitment stays at its default, and link stays empty.
+    BOOST_CHECK_EQUAL((int)tx2.vShieldedOutput[1].nRetiredMintType, 0);
+    BOOST_CHECK(tx2.vShieldedOutput[1].retiredMintValueCommitment.vchCommitment
+                == tx.vShieldedOutput[1].retiredMintValueCommitment.vchCommitment);
+    BOOST_CHECK(tx2.vShieldedOutput[1].vchRetiredMintLink.empty());
 
     // whole-tx hash is stable across the round-trip.
     BOOST_CHECK(tx.GetHash() == tx2.GetHash());
 }
 
-// The binding-sig hash MUST commit the M-of-N marker, Vv, and the link, or an in-flight
-// adversary could re-randomize them and permanently brick the minted note.
-BOOST_AUTO_TEST_CASE(binding_sighash_covers_mofn_mint_fields)
-{
-    CTransaction tx = BuildMofNMintTx();
-    uint256 hashBase = tx.GetBindingSigHash();
-
-    CTransaction mMarker = tx;
-    mMarker.vShieldedOutput[0].nMofNType = 0;
-    BOOST_CHECK(hashBase != mMarker.GetBindingSigHash());
-
-    CTransaction mVv = tx;
-    mVv.vShieldedOutput[0].valueCommitmentVv.vchCommitment[0] ^= 0x01;
-    BOOST_CHECK(hashBase != mVv.GetBindingSigHash());
-
-    CTransaction mLink = tx;
-    mLink.vShieldedOutput[0].vchMofNLink[0] ^= 0x01;
-    BOOST_CHECK(hashBase != mLink.GetBindingSigHash());
-}
-
 // The version-gated reclaim-auth fields must round-trip through serialization.
-BOOST_AUTO_TEST_CASE(reclaim_auth_serialization_roundtrip)
+BOOST_AUTO_TEST_CASE(retired_reclaim_serialization_roundtrip)
 {
-    CTransaction tx = BuildReclaimTx();
+    CTransaction tx = BuildRetiredReclaimTx();
 
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << tx;
     CTransaction tx2;
     ss >> tx2;
 
-    BOOST_REQUIRE_EQUAL(tx2.nVersion, SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM);
-    BOOST_CHECK(tx2.reclaimAuth.delegationHash == tx.reclaimAuth.delegationHash);
-    BOOST_CHECK_EQUAL(tx2.reclaimAuth.nThresholdM, 2u);
-    BOOST_REQUIRE_EQUAL(tx2.reclaimAuth.vStakerSet.size(), 2u);
-    BOOST_CHECK(tx2.reclaimAuth.vStakerSet[0] == tx.reclaimAuth.vStakerSet[0]);
-    BOOST_CHECK(tx2.reclaimAuth.vchPkOwner == tx.reclaimAuth.vchPkOwner);
+    BOOST_REQUIRE_EQUAL(tx2.nVersion, SHIELDED_TX_VERSION_RETIRED_RECLAIM);
+    BOOST_CHECK(tx2.retiredReclaimAuth.delegationHash == tx.retiredReclaimAuth.delegationHash);
+    BOOST_CHECK_EQUAL(tx2.retiredReclaimAuth.nThresholdM, 2u);
+    BOOST_REQUIRE_EQUAL(tx2.retiredReclaimAuth.vStakerSet.size(), 2u);
+    BOOST_CHECK(tx2.retiredReclaimAuth.vStakerSet[0] == tx.retiredReclaimAuth.vStakerSet[0]);
+    BOOST_CHECK(tx2.retiredReclaimAuth.vchPkOwner == tx.retiredReclaimAuth.vchPkOwner);
     BOOST_CHECK(tx.GetHash() == tx2.GetHash());
-}
-
-// The owner spend-auth sig binds the reclaim only if the reclaim-auth is in the binding-sig hash.
-BOOST_AUTO_TEST_CASE(binding_sighash_covers_reclaim_auth)
-{
-    CTransaction tx = BuildReclaimTx();
-    uint256 hashBase = tx.GetBindingSigHash();
-
-    CTransaction mD = tx;
-    mD.reclaimAuth.delegationHash = uint256(9999);
-    BOOST_CHECK(hashBase != mD.GetBindingSigHash());
-
-    CTransaction mOwner = tx;
-    mOwner.reclaimAuth.vchPkOwner[0] ^= 0x01;
-    BOOST_CHECK(hashBase != mOwner.GetBindingSigHash());
-
-    CTransaction mSet = tx;
-    mSet.reclaimAuth.vStakerSet[0][0] ^= 0x01;
-    BOOST_CHECK(hashBase != mSet.GetBindingSigHash());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

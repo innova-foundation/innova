@@ -82,8 +82,7 @@ BOOST_AUTO_TEST_CASE(auto_is_the_identity_lane_and_never_the_anonymous_one)
     BOOST_CHECK(!FinalityVoteEmissionLaneAllows(FINALITY_VOTE_LANE_ANONYMOUS));
 
     // The legacy private selector agrees: auto never enters private proof generation.
-    BOOST_CHECK(!FinalityVoteModeAllowsPrivateNote("auto", false));
-    BOOST_CHECK(!FinalityVoteModeAllowsPrivateNote("auto", true));
+    BOOST_CHECK(!FinalityVoteModeAllowsPrivateNote("auto"));
 }
 
 // The mode string is normalised before the lane is read, so case cannot smuggle a

@@ -38,16 +38,11 @@ static const int SHIELDED_TX_VERSION_NULLSTAKE_V2 = 2004;
 
 static const int SHIELDED_TX_VERSION_NULLSTAKE_COLD = 2005;
 
-// A shielded send that may mint M-of-N cold-stake notes. Its outputs may carry the
-// M-of-N mint extension (a cv3 leaf + a fresh value commitment Vv + an Okamoto (G,J) link), so the
-// delegation set stays hidden at mint while the value is range-proven over Vv.
-static const int SHIELDED_TX_VERSION_MOFN_MINT = 2006;
-
-// An OWNER-OVERRIDE RECLAIM of an idle M-of-N cold-stake note. The owner reveals the
-// staker set + M + owner pubkey (recomputed to the note's delegation hash D), proves control of the
-// owner key (the mandatory spend-auth sig with rk == ownerPubKey), and spends the cv3 note via the
-// cv_plain carve-out -- but ONLY after the note has been staking-inactive for the reclaim timelock.
-static const int SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM = 2007;
+// Retired legacy versions. Keep these numbers reserved and their stored-data
+// encodings intact; neither legacy form can validate on any network.
+static const int SHIELDED_TX_VERSION_RETIRED_DELEGATED_MINT = 2006;
+static const int SHIELDED_TX_VERSION_RETIRED_RECLAIM = 2007;
+static const size_t RETIRED_NULLSTAKE_MINT_LINK_SIZE = 97;
 
 // Dynamic Selective Privacy: the sole production shielded envelope. A self-describing
 // payload declares its operation and 3-bit disclosure mask in a fixed header (see
@@ -179,7 +174,7 @@ public:
 inline bool IsLegacyShieldedTransactionVersion(int nVersion)
 {
     return nVersion >= SHIELDED_TX_VERSION &&
-           nVersion <= SHIELDED_TX_VERSION_NULLSTAKE_RECLAIM;
+           nVersion <= SHIELDED_TX_VERSION_RETIRED_RECLAIM;
 }
 
 // Boundary-B product contract.  These operation identifiers are independent
@@ -531,25 +526,18 @@ public:
     std::vector<unsigned char> vchPlaintextBlind;
     std::vector<unsigned char> vchRecipientScript;
 
-    // M-of-N cold-stake mint. nMofNType == 1 marks an output whose curve-tree leaf
-    // cv == cv3 = value*H + blind*G + delegationHash*J hides the delegation: the value is bound by a
-    // fresh 2-generator value commitment valueCommitmentVv (range-proven) plus vchMofNLink, a 97-byte
-    // Okamoto (G,J) proof that (cv - Vv) in <G,J> (same value). Consensus runs the range proof + the
-    // binding signature over Vv (NEVER cv); the leaf/tree/FCMP use cv. These fields are NOT in the
-    // shared serializer below; they are version-gated in the CTransaction serializer + GetBindingSigHash
-    // (like the DSP plaintext fields), so existing shielded versions are byte-for-byte unchanged.
-    unsigned char nMofNType;
-    CPedersenCommitment valueCommitmentVv;
-    std::vector<unsigned char> vchMofNLink;
+    // Version-2006 compatibility fields, serialized only by CTransaction.
+    // They carry no authorization or value-balance semantics.
+    unsigned char nRetiredMintType;
+    CPedersenCommitment retiredMintValueCommitment;
+    std::vector<unsigned char> vchRetiredMintLink;
 
     CShieldedOutputDescription()
     {
         cmu = 0;
         nPlaintextValue = -1;
-        nMofNType = 0;
+        nRetiredMintType = 0;
     }
-
-    bool IsMofNMint() const { return nMofNType == 1; }
 
     IMPLEMENT_SERIALIZE
     (
@@ -850,32 +838,6 @@ public:
     uint256 GetDelegationHash() const;
 
     bool VerifyOwnerSignature(const std::vector<unsigned char>& vchOwnerPubKey) const;
-};
-
-// M-of-N cold-stake delegation a wallet has minted, keyed by delegationHash D = SetHash(set, M, owner).
-// Lets note-scanning recognize the wallet's M-of-N notes (leaf cv3 = value*H + blind*G + D*J) and lets the
-// finality-vote / owner-reclaim builders reconstruct the staker set + owner. Persisted to walletdb ("mofndeleg").
-class CMofNDelegation
-{
-public:
-    uint256 delegationHash;                                   // D = SetHash(set, M, ownerPubKey)
-    std::vector<std::vector<unsigned char> > vStakerSet;      // sorted, dedup, 33-byte members
-    unsigned int nThresholdM;
-    std::vector<unsigned char> vchPkOwner;                    // 33 bytes, = ownerSecretKey*G
-    CShieldedPaymentAddress ownerAddr;                        // notes encrypted here for reclaim
-    uint256 ownerOvk;
-
-    CMofNDelegation() { nThresholdM = 0; }
-
-    IMPLEMENT_SERIALIZE
-    (
-        READWRITE(delegationHash);
-        READWRITE(vStakerSet);
-        READWRITE(nThresholdM);
-        READWRITE(vchPkOwner);
-        READWRITE(ownerAddr);
-        READWRITE(ownerOvk);
-    )
 };
 
 bool DeriveStakingKey(const uint256& skSpend, uint256& skStakeOut);

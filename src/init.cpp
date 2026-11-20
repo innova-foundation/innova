@@ -2748,10 +2748,6 @@ bool AppInit2()
     printf("%s", strErrors.str().c_str());
     printf("Innova Wallet %15" PRId64"ms\n", GetTimeMillis() - nStart);
 
-    if (!pwalletMain->mapMofNDelegations.empty() || !pwalletMain->mapMofNMemberKeys.empty())
-        printf("Loaded %zu M-of-N delegation(s) and %zu staker member key(s) from wallet\n",
-               pwalletMain->mapMofNDelegations.size(), pwalletMain->mapMofNMemberKeys.size());
-
     bool fPendingShieldedWalletAcknowledgement = false;
     CShieldedWalletRecoveryRecord pendingShieldedWalletAcknowledgement;
     if (nLoadWalletRet == DB_LOAD_OK && !fBlockDataRepair)

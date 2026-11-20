@@ -628,7 +628,7 @@ public:
                                                std::string& strError);
     bool ClearShieldedCommitmentIndexV3(std::string& strError);
     // Erase the per-leaf height ('sch') + cv->index ('sci') entries on reorg, so a
-    // disconnected block's leaves cannot leave stale data that mis-dates the owner-reclaim timelock.
+    // disconnected block's leaves cannot leave stale height or index data.
     bool EraseShieldedCommitmentHeight(uint64_t nIndex);
     bool EraseShieldedCommitmentIndex(const std::vector<unsigned char>& vchCommitment);
 

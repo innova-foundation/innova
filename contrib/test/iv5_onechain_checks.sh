@@ -835,18 +835,18 @@ print("%s %s %s %s" % (v.get("txid",""), v.get("vout"), v.get("amount"), v.get("
     done
     info "cold outputs per node:$detail"
 
-    # The M-of-N cold-stake side: a minted delegation the wallet can name.
-    local mofn; mofn="$(rpc "${NODE_NAMES[0]}" n_coldstakeinfo 2>&1)"
-    local nmofn; nmofn="$(printf '%s' "$mofn" | python3 -c 'import json,sys
+    # The single-key private cold-stake side: a delegation the wallet can name.
+    local cold_delegations; cold_delegations="$(rpc "${NODE_NAMES[0]}" n_coldstakeinfo 2>&1)"
+    local delegation_count; delegation_count="$(printf '%s' "$cold_delegations" | python3 -c 'import json,sys
 try:
     v=json.load(sys.stdin)
     print(v.get("count", len(v.get("delegations", []))))
 except Exception: print(0)')"
-    is_int "${nmofn:-x}" || nmofn=0
-    [ "$nmofn" -gt 0 ] && info "n_coldstakeinfo reports $nmofn M-of-N delegation(s)"
+    is_int "${delegation_count:-x}" || delegation_count=0
+    [ "$delegation_count" -gt 0 ] && info "n_coldstakeinfo reports $delegation_count single-key delegation(s)"
 
-    if [ -z "$first" ] && [ "$nmofn" -eq 0 ]; then
-        fail "no cold-staked output and no M-of-N delegation exist on this chain"
+    if [ -z "$first" ] && [ "$delegation_count" -eq 0 ]; then
+        fail "no cold-staked output and no single-key delegation exist on this chain"
         feature "cold-staking" BLOCKED "-" \
             "cold staking is gated open from height $fork but nothing was delegated; a gate is not exercise"
         return 1
@@ -868,7 +868,7 @@ except Exception: print(0)')"
             SPENT_NOTE="minted and then spent or revoked"
         fi
     fi
-    feature "cold-staking" EXERCISED "${ctx:0:16}:${cvout:-} ${nmofn:+(+$nmofn M-of-N)}" \
+    feature "cold-staking" EXERCISED "${ctx:0:16}:${cvout:-} ${delegation_count:+(+$delegation_count single-key)}" \
         "cold staking open from height $fork; $SPENT_NOTE; balance $bal across $nstaker staker / $nowner owner output(s)"
 }
 

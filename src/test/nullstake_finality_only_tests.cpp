@@ -59,8 +59,6 @@ std::vector<int> LadderProbeHeights()
         FORK_HEIGHT_NULLSTAKE, FORK_HEIGHT_NULLSTAKE_V2, FORK_HEIGHT_NULLSTAKE_V3,
         FORK_HEIGHT_CHAUMIAN_CJ, FORK_HEIGHT_POEM, FORK_HEIGHT_FINALITY,
         FORK_HEIGHT_DAG, FORK_HEIGHT_BOUNDARY_A, FORK_HEIGHT_DAGKNIGHT,
-        FORK_HEIGHT_NULLSTAKE_DELEGSET, FORK_HEIGHT_NULLSTAKE_RECLAIM,
-        FORK_HEIGHT_NULLSTAKE_B2C
     };
 
     std::vector<int> vHeights;
@@ -256,57 +254,6 @@ BOOST_AUTO_TEST_CASE(checktransaction_refuses_every_nullstake_generation_publicl
         BOOST_CHECK_MESSAGE(tx.CheckTransaction(),
             "regtest lost the version " << nVersions[i] << " rehearsal");
     }
-}
-
-// The hidden-signer bound is reachable only in [FORK_HEIGHT_NULLSTAKE_DELEGSET,
-// FORK_HEIGHT_NULLSTAKE_B2C), above the DAG gate; on mainnet the window is empty.
-BOOST_AUTO_TEST_CASE(the_b2c_hidden_coinstake_bound_has_no_height_to_decide_at)
-{
-    NetworkGuard guard;
-
-    for (int nPass = 0; nPass < 3; nPass++)
-    {
-        if (nPass == 0)
-            SelectMainnet();
-        else if (nPass == 1)
-            SelectTestnet();
-        else
-            SelectRegtest();
-
-        const std::string strNet = nPass == 0 ? "mainnet"
-                                 : nPass == 1 ? "testnet" : "regtest";
-
-        BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_B2C >= FORK_HEIGHT_NULLSTAKE_DELEGSET,
-            strNet + ": the B2C gate moved below DELEGSET, which opens a window where "
-            "the hidden-signer bound decides and so needs its own case");
-        BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_DELEGSET >= FORK_HEIGHT_DAG,
-            strNet + ": the DELEGSET gate moved below the DAG gate, so a proof-of-stake "
-            "block now reaches the coinstake dispatch inside the hidden-signer window");
-    }
-
-    // Which mechanism carries which network. Public networks retire the gates to the
-    // sentinel, so the window is empty there; regtest still opens one, which keeps the
-    // DAG-ordering check above non-vacuous.
-    SelectMainnet();
-    BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_DELEGSET == FORK_HEIGHT_NULLSTAKE_B2C,
-        "mainnet no longer co-activates DELEGSET and B2C, so the window is no longer "
-        "empty and only the DAG ordering closes it");
-    BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_DELEGSET == PRIVACY_VNEXT_HEIGHT_UNSET,
-        "mainnet scheduled a retired M-of-N gate, so the window is no longer empty "
-        "by retirement and rests on the DAG ordering alone");
-
-    SelectTestnet();
-    BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_DELEGSET == FORK_HEIGHT_NULLSTAKE_B2C,
-        "testnet no longer co-activates DELEGSET and B2C, so the window is no longer "
-        "empty and only the DAG ordering closes it");
-    BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_DELEGSET == PRIVACY_VNEXT_HEIGHT_UNSET,
-        "testnet scheduled a retired M-of-N gate, so the window is no longer empty "
-        "by retirement and rests on the DAG ordering alone");
-
-    SelectRegtest();
-    BOOST_CHECK_MESSAGE(FORK_HEIGHT_NULLSTAKE_B2C > FORK_HEIGHT_NULLSTAKE_DELEGSET,
-        "regtest lost its non-empty hidden-signer window, so the DAG ordering check "
-        "above passes vacuously on every network");
 }
 
 // No public-network height may have Boundary B live and the fee-note fork not yet live:

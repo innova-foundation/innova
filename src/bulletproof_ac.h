@@ -225,41 +225,6 @@ bool ComputeNullStakeV3DelegationHash(int64_t nValue,
                                       const std::vector<unsigned char>& vchPkOwner,
                                       uint256& delegationHashOut);
 
-// Delegation commitment for an M-of-N staker set (public-signer tier). Binds the
-// sorted, de-duplicated set of N staker pubkeys, the threshold M, and the owner key into
-// delegationHash. Value-decoupled (per-set authority) so the verifier can recompute it
-// from public data; order-independent and rejects duplicate members. Distinct from the
-// 1-of-1 ComputeNullStakeV3DelegationHash above.
-bool ComputeNullStakeV3DelegationSetHash(std::vector<std::vector<unsigned char> > vStakerPubKeys,
-                                         unsigned int nThresholdM,
-                                         const std::vector<unsigned char>& vchPkOwner,
-                                         uint256& delegationHashOut);
-
-// Verify M-of-N authorization of a stake digest by the set committed in delegationHash.
-// Checks set<->hash consistency, distinct M-of-N membership, and the half-aggregated signature.
-// Does NOT bind delegationHash to the staked note (the shielded spend path does that); pass a
-// delegationHash taken from the committed note.
-bool VerifyNullStakeMofNAuthorization(const std::vector<std::vector<unsigned char> >& vStakerSet,
-                                      unsigned int nThresholdM,
-                                      const std::vector<unsigned char>& vchPkOwner,
-                                      const uint256& delegationHash,
-                                      const std::vector<std::vector<unsigned char> >& vSignerPubKeys,
-                                      const std::vector<std::vector<unsigned char> >& vSignerRPoints,
-                                      const std::vector<unsigned char>& vchAggregatedSScalar,
-                                      const uint256& stakeDigest,
-                                      std::string& strError);
-
-// Deterministic stake-authorization digest signed by the M-of-N set. Binds the
-// delegation, the stake kernel parameters, and the value commitment (anti cross-stake/note replay).
-uint256 ComputeNullStakeMofNStakeDigest(const uint256& delegationHash,
-                                        uint64_t nStakeModifier,
-                                        unsigned int nBlockTimeFrom,
-                                        unsigned int nTxPrevOffset,
-                                        unsigned int nTxTimePrev,
-                                        unsigned int nVoutN,
-                                        unsigned int nTimeTx,
-                                        const std::vector<unsigned char>& vchValueCommitment);
-
 bool AssignNullStakeV3Witness(const CR1CSCircuit& circuit,
                               uint64_t nStakeModifier,
                               unsigned int nBlockTimeFrom,

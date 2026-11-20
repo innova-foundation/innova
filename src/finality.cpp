@@ -9452,14 +9452,9 @@ void ResetFinalityVoteEmissionLane()
     g_nEmittedVoteLaneEpoch = -1;
 }
 
-bool FinalityVoteModeAllowsPrivateNote(const std::string& strVoteMode,
-                                       bool fIsMofN)
+bool FinalityVoteModeAllowsPrivateNote(const std::string& strVoteMode)
 {
-    if (strVoteMode == "nullstake")
-        return !fIsMofN;
-    if (strVoteMode == "nullstakecold")
-        return fIsMofN;
-    return false;
+    return strVoteMode == "nullstake";
 }
 
 static bool SerializeBindingProof(const CBindingSignature& sig,
@@ -9566,59 +9561,10 @@ static bool ProducePrivateNullStakeFinalityVote(CTxDB& txdb,
             if (!wnote.note.GetPedersenCommitment(stakeCommitment))
                 continue;
 
-            // Detect whether this note is an M-of-N cold-stake note -- its curve-tree leaf is
-            // cv3 = cv_plain + D*J for some delegation D this wallet minted -- and whether this wallet
-            // holds >= M of that delegation's staker-set member secret keys (needed to co-produce the
-            // half-aggregated vote). membershipLeaf is the REAL leaf (cv3 for M-of-N, cv_plain for the
-            // 1-of-1/V2 case); the vote's stakeWeightCommitment stays cv_plain either way, so the J term
-            // never enters the tally. The note carries no D, so trial-match the wallet's delegations.
-            bool fIsMofN = false;
-            CPedersenCommitment membershipLeaf = stakeCommitment;
-            uint256 mofnD;
-            std::vector<std::vector<unsigned char> > mofnSet;
-            unsigned int mofnM = 0;
-            std::vector<unsigned char> mofnOwner;
-            std::vector<uint256> mofnSecrets;
-            for (std::map<uint256, CMofNDelegation>::const_iterator itD =
-                     pwalletMain->mapMofNDelegations.begin();
-                 itD != pwalletMain->mapMofNDelegations.end(); ++itD)
-            {
-                if (itD->second.nThresholdM == 0)
-                    continue;
-                CPedersenCommitment cv3try;
-                if (!CreateNullStakeMofNCommitment(wnote.note.nValue, wnote.note.vchBlind,
-                                                   itD->first, cv3try))
-                    continue;
-                if (finalizedCurveTree.FindLeafIndex(cv3try) < 0)
-                    continue;
-                std::vector<uint256> secrets;
-                for (size_t s = 0; s < itD->second.vStakerSet.size(); s++)
-                {
-                    std::map<std::vector<unsigned char>, uint256>::const_iterator itK =
-                        pwalletMain->mapMofNMemberKeys.find(itD->second.vStakerSet[s]);
-                    if (itK != pwalletMain->mapMofNMemberKeys.end())
-                        secrets.push_back(itK->second);
-                }
-                if (secrets.size() < itD->second.nThresholdM)
-                    continue;
-                secrets.resize(itD->second.nThresholdM);
-                fIsMofN = true;
-                membershipLeaf = cv3try;
-                mofnD = itD->first;
-                mofnSet = itD->second.vStakerSet;
-                mofnM = itD->second.nThresholdM;
-                mofnOwner = itD->second.vchPkOwner;
-                mofnSecrets = secrets;
-                break;
-            }
-
-            // Explicit modes select exactly one proof generation: NullStake
-            // uses a plain shielded note and V2, while NullStake cold uses an
-            // M-of-N delegated note and V3. Auto may select either note kind.
-            if (!FinalityVoteModeAllowsPrivateNote(strVoteMode, fIsMofN))
+            if (!FinalityVoteModeAllowsPrivateNote(strVoteMode))
                 continue;
 
-            int64_t nLeafIdx = finalizedCurveTree.FindLeafIndex(membershipLeaf);
+            int64_t nLeafIdx = finalizedCurveTree.FindLeafIndex(stakeCommitment);
             if (nLeafIdx < 0)
                 continue;
 
@@ -9644,40 +9590,14 @@ static bool ProducePrivateNullStakeFinalityVote(CTxDB& txdb,
             {
                 unsigned int nTimeTx = fPinnedKernel ? pEpochBlock->nTime : (nBaseTime + n);
                 int64_t nWeight = GetWeight((int64_t)nBlockTimeFrom, (int64_t)nTimeTx);
-                bool fKernelOk = fIsMofN
-                    ? CheckShieldedStakeKernelHashV3(pEpochBlock->nBits, nStakeModifier, nBlockTimeFrom,
-                                                     nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx,
-                                                     wnote.note.nValue, nWeight)
-                    : CheckShieldedStakeKernelHashV2(pEpochBlock->nBits, nStakeModifier, nBlockTimeFrom,
+                bool fKernelOk = CheckShieldedStakeKernelHashV2(pEpochBlock->nBits, nStakeModifier, nBlockTimeFrom,
                                                      nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx,
                                                      wnote.note.nValue, nWeight);
                 if (!fKernelOk)
                     continue;
 
-                // M-of-N builds the half-aggregated V3 kernel proof over the cv3 leaf (it re-derives
-                // cv_plain internally); the 1-of-1 path builds the V2 proof over cv_plain. Either way the
-                // vote's stakeWeightCommitment below is cv_plain.
                 CNullStakeKernelProofV2 nullStakeProof;
-                CNullStakeKernelProofV3 nullStakeProofV3;
-                if (fIsMofN)
-                {
-                    // Hidden-signer tier: opt-in (-b2chidden) once the chain is past the B2C fork.
-                    // mofnSecrets already holds exactly mofnM member secrets (resized above).
-                    bool fB2CHidden = GetBoolArg("-b2chidden", false) &&
-                                      pEpochBlock->nHeight >= FORK_HEIGHT_NULLSTAKE_B2C;
-                    bool fBuilt = fB2CHidden
-                        ? CreateNullStakeB2CHiddenKernelProofV3(wnote.note.nValue, wnote.note.vchBlind,
-                              membershipLeaf, pEpochBlock->nBits, nStakeModifier, nBlockTimeFrom,
-                              nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, mofnSet, mofnM, mofnOwner,
-                              mofnD, mofnSecrets, nullStakeProofV3)
-                        : CreateNullStakeMofNKernelProofV3(wnote.note.nValue, wnote.note.vchBlind,
-                              membershipLeaf, pEpochBlock->nBits, nStakeModifier, nBlockTimeFrom,
-                              nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, mofnSet, mofnM, mofnOwner,
-                              mofnD, mofnSecrets, nullStakeProofV3);
-                    if (!fBuilt)
-                        continue;
-                }
-                else if (!CreateNullStakeKernelProofV2(wnote.note.nValue,
+                if (!CreateNullStakeKernelProofV2(wnote.note.nValue,
                                                        wnote.note.vchBlind,
                                                        stakeCommitment,
                                                        pEpochBlock->nBits,
@@ -9700,8 +9620,7 @@ static bool ProducePrivateNullStakeFinalityVote(CTxDB& txdb,
                 if (!CreatePedersenCommitment(nPrivateReward, vchRewardBlind, rewardCommitment))
                     continue;
 
-                int nVoteMode = fIsMofN ? FINALITY_PROOF_NULLSTAKE_V3_COLD
-                                        : FINALITY_PROOF_NULLSTAKE_V2;
+                int nVoteMode = FINALITY_PROOF_NULLSTAKE_V2;
                 CFinalityVote vote;
                 vote.nProofMode = nVoteMode;
                 vote.nEpoch = nCurrentEpoch;
@@ -9719,15 +9638,10 @@ static bool ProducePrivateNullStakeFinalityVote(CTxDB& txdb,
                 vote.privateProof.hashCurveRoot = finalizedEpochState.hashCurveRoot;
                 vote.privateProof.hashNullifierRoot = finalizedEpochState.hashNullifierRoot;
                 vote.privateProof.nullifier = vote.nullifier;
-                // cv_plain (J-free) for BOTH modes: keeps the whole tally + nullifier-binding + share path
-                // identical to V2 for M-of-N. The cv3 leaf is reconstructed only at verify-time membership.
                 vote.privateProof.stakeWeightCommitment = stakeCommitment;
                 vote.privateProof.rewardCommitment = rewardCommitment;
                 vote.privateProof.fcmpProof = fcmpProof;
-                if (fIsMofN)
-                    vote.privateProof.nullStakeV3Proof = nullStakeProofV3;
-                else
-                    vote.privateProof.nullStakeV2Proof = nullStakeProof;
+                vote.privateProof.nullStakeV2Proof = nullStakeProof;
                 vote.privateProof.vchRewardOutputCommitment = rewardCommitment.vchCommitment;
 
                 // Bind the nullifier to the staked note (NF tied to stakeCommitment).

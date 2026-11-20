@@ -80,9 +80,10 @@ Versions 2000 through 2007 are compatibility selectors, not separate proof
 systems. Version 2000 permits shield/unshield/transfer in mode 7. Version 2001
 permits those operations in modes 0 through 7. Version 2002 permits transfer
 and NullSend. Versions 2003, 2004, and 2005 select NullStake V1, V2, and V3;
-2005 also carries delegation creation. Version 2006 selects M-of-N mint and
-authorization, and 2007 selects owner reclaim. Version 2008 exposes every
-typed capability. The complete executable matrix is in the JSON contract and
+2005 also reserves delegation creation. Versions 2006 and 2007 reserve
+threshold mint and reclaim selectors. Their legacy C++ implementations have
+been removed; extended IV5 operations still require an implemented typed
+frame and verifier. Version 2008 exposes the implemented typed capabilities. The complete executable matrix is in the JSON contract and
 `iv5::EnvelopeAllows`.
 
 ## Transcripts and parameter digest

@@ -432,7 +432,7 @@ BOOST_AUTO_TEST_CASE(proof_deserialization_rejects_oversized_shapes_before_alloc
                                 emptyGenerators, transcript, tooManyRounds));
 
     CNullStakeKernelProofV3 oversizedThreshold;
-    oversizedThreshold.nThresholdM = MAX_NULLSTAKE_MOFN_MEMBERS + 1;
+    oversizedThreshold.nThresholdM = RETIRED_NULLSTAKE_MAX_MEMBERS + 1;
     CDataStream encodedThreshold(SER_NETWORK, PROTOCOL_VERSION);
     encodedThreshold << oversizedThreshold;
     CNullStakeKernelProofV3 decodedThreshold;
@@ -440,7 +440,7 @@ BOOST_AUTO_TEST_CASE(proof_deserialization_rejects_oversized_shapes_before_alloc
 
     CNullStakeKernelProofV3 oversizedSet;
     oversizedSet.nThresholdM = 1;
-    oversizedSet.vStakerSet.assign(MAX_NULLSTAKE_MOFN_MEMBERS + 1,
+    oversizedSet.vStakerSet.assign(RETIRED_NULLSTAKE_MAX_MEMBERS + 1,
                                    std::vector<unsigned char>(33, 0x02));
     CDataStream encodedSet(SER_NETWORK, PROTOCOL_VERSION);
     encodedSet << oversizedSet;
@@ -463,22 +463,22 @@ BOOST_AUTO_TEST_CASE(proof_deserialization_rejects_oversized_shapes_before_alloc
     CNullStakeKernelProofV3 decodedMode;
     BOOST_CHECK_THROW(encodedMode >> decodedMode, std::ios_base::failure);
 
-    CNullStakeKernelProofV3 maxMofN;
-    maxMofN.nThresholdM = 1;
-    for (unsigned int i = 0; i < MAX_NULLSTAKE_MOFN_MEMBERS; ++i)
+    CNullStakeKernelProofV3 maxRetired;
+    maxRetired.nThresholdM = 1;
+    for (unsigned int i = 0; i < RETIRED_NULLSTAKE_MAX_MEMBERS; ++i)
     {
         std::vector<unsigned char> point(33, (unsigned char)(i + 1));
-        maxMofN.vStakerSet.push_back(point);
+        maxRetired.vStakerSet.push_back(point);
     }
-    maxMofN.vSignerPubKeys.push_back(maxMofN.vStakerSet[0]);
-    maxMofN.vSignerRPoints.push_back(std::vector<unsigned char>(33, 0x03));
-    maxMofN.vchAggregatedSScalar.assign(32, 0x04);
-    CDataStream encodedMaxMofN(SER_NETWORK, PROTOCOL_VERSION);
-    encodedMaxMofN << maxMofN;
-    CNullStakeKernelProofV3 decodedMaxMofN;
-    encodedMaxMofN >> decodedMaxMofN;
-    BOOST_CHECK_EQUAL(decodedMaxMofN.vStakerSet.size(),
-                      (size_t)MAX_NULLSTAKE_MOFN_MEMBERS);
+    maxRetired.vSignerPubKeys.push_back(maxRetired.vStakerSet[0]);
+    maxRetired.vSignerRPoints.push_back(std::vector<unsigned char>(33, 0x03));
+    maxRetired.vchAggregatedSScalar.assign(32, 0x04);
+    CDataStream encodedMaxRetired(SER_NETWORK, PROTOCOL_VERSION);
+    encodedMaxRetired << maxRetired;
+    CNullStakeKernelProofV3 decodedMaxRetired;
+    encodedMaxRetired >> decodedMaxRetired;
+    BOOST_CHECK_EQUAL(decodedMaxRetired.vStakerSet.size(),
+                      (size_t)RETIRED_NULLSTAKE_MAX_MEMBERS);
 
     // The outer FCMP envelope is consensus-capped at 4 KiB.  Reject the
     // advertised size before allocating it, while preserving the exact maximum.
@@ -722,8 +722,8 @@ BOOST_AUTO_TEST_CASE(nullstake_v2_v3_bpac_paths_create_and_verify)
     // Output objects may be reused by wallet/finality callers.  Construction
     // must not inherit the previous authorization tier or inactive fields.
     proofV3.nThresholdM = 2;
-    proofV3.nAuthMode = NULLSTAKE_AUTHMODE_B2C_HIDDEN;
-    proofV3.hiddenAuth.nAuthType = NULLSTAKE_B2C_AUTH_TYPE_RINGXM_DLEQ;
+    proofV3.nAuthMode = RETIRED_NULLSTAKE_AUTH_HIDDEN;
+    proofV3.hiddenAuth.nAuthType = 2;
     proofV3.hiddenAuth.vchTagBaseNonce.assign(32, 0x7a);
     BOOST_REQUIRE(CreateNullStakeKernelProofV3(5000000000LL, blind, commit,
                                                nBits, nStakeModifier,
@@ -732,10 +732,26 @@ BOOST_AUTO_TEST_CASE(nullstake_v2_v3_bpac_paths_create_and_verify)
                                                skStake, pkOwner,
                                                delegationHash, proofV3));
     BOOST_CHECK_EQUAL(proofV3.nThresholdM, 0u);
-    BOOST_CHECK_EQUAL(proofV3.nAuthMode, NULLSTAKE_AUTHMODE_HALFAGG);
+    BOOST_CHECK_EQUAL(proofV3.nAuthMode, RETIRED_NULLSTAKE_AUTH_PUBLIC);
     BOOST_CHECK(proofV3.hiddenAuth.IsNull());
     BOOST_CHECK(proofV3.hiddenAuth.vchTagBaseNonce.empty());
     BOOST_CHECK(VerifyNullStakeKernelProofV3(proofV3, commit, nBits, 0 /* below every gate */));
+
+    // Neither retired authorization tag may reuse an accepted single-key proof.
+    for (unsigned int mode = RETIRED_NULLSTAKE_AUTH_PUBLIC;
+         mode <= RETIRED_NULLSTAKE_AUTH_HIDDEN; ++mode)
+    {
+        CNullStakeKernelProofV3 retired = proofV3;
+        retired.nThresholdM = 1;
+        retired.nAuthMode = mode;
+        BOOST_CHECK(!VerifyNullStakeKernelProofV3(retired, commit, nBits, 0));
+        CDataStream encoded(SER_NETWORK, PROTOCOL_VERSION);
+        encoded << retired;
+        CNullStakeKernelProofV3 decoded;
+        encoded >> decoded;
+        BOOST_CHECK(encoded.empty());
+        BOOST_CHECK(!VerifyNullStakeKernelProofV3(decoded, commit, nBits, 0));
+    }
 
     uint256 wrongDelegationHash = FieldAdd(delegationHash, FieldFromUint64(1));
     CNullStakeKernelProofV3 mismatchedDelegationProofV3;
@@ -929,207 +945,6 @@ BOOST_AUTO_TEST_CASE(nullstake_v2_v3_bpac_paths_create_and_verify)
                                               delegationHash, losingProofV3));
 }
 
-// M-of-N (half-aggregated Schnorr) cold-stake kernel proof, end-to-end create->verify
-// plus adversarial cases (the consensus crypto wiring; FCMP membership is enforced separately
-// in ConnectBlock and binds the 3-generator leaf cv3 to the tree).
-BOOST_AUTO_TEST_CASE(nullstake_mofn_kernel_proof_create_verify)
-{
-    BOOST_REQUIRE(CZKContext::Initialize());
-    if (!CPoseidon2Params::IsInitialized())
-        CPoseidon2Params::Initialize();
-
-    typedef std::vector<unsigned char> valtype;
-    const int64_t nValue = 5000000000LL;
-    valtype blind(32, 0);
-    blind[0] = 0x11; blind[31] = 0x07;   // nonzero blinding factor
-    const unsigned int nBits = 0x207fffff;
-    const uint64_t nStakeModifier = 0x1122334455667788ULL;
-    const unsigned int nBlockTimeFrom = 100000;
-    const unsigned int nTxPrevOffset = 7;
-    const unsigned int nTxTimePrev = 100010;
-    const unsigned int nVoutN = 3;
-    const unsigned int nTimeTx = nBlockTimeFrom + nStakeMinAge + 7200;
-
-    // 2-of-3 staker set (canonical) + an owner key.
-    std::vector<uint256> setSk;
-    setSk.push_back(uint256(70001ULL)); setSk.push_back(uint256(70002ULL)); setSk.push_back(uint256(70003ULL));
-    std::vector<valtype> set;
-    for (size_t i = 0; i < setSk.size(); i++)
-    {
-        valtype pk; BOOST_REQUIRE(HalfAggStakeDerivePubKey(setSk[i], pk)); set.push_back(pk);
-    }
-    std::sort(set.begin(), set.end());
-    valtype owner; BOOST_REQUIRE(HalfAggStakeDerivePubKey(uint256(79999ULL), owner));
-
-    uint256 delegationHash;
-    BOOST_REQUIRE(ComputeNullStakeV3DelegationSetHash(set, 2, owner, delegationHash));
-
-    // The cold-stake note leaf is the 3-generator commitment.
-    CPedersenCommitment cv3;
-    BOOST_REQUIRE(CreateNullStakeMofNCommitment(nValue, blind, delegationHash, cv3));
-
-    std::vector<uint256> signers;
-    signers.push_back(uint256(70001ULL)); signers.push_back(uint256(70002ULL));   // 2 of 3
-
-    CNullStakeKernelProofV3 proof;
-    proof.nAuthMode = NULLSTAKE_AUTHMODE_B2C_HIDDEN;
-    proof.hiddenAuth.nAuthType = NULLSTAKE_B2C_AUTH_TYPE_RINGXM_DLEQ;
-    proof.hiddenAuth.vchTagBaseNonce.assign(32, 0x6b);
-    BOOST_REQUIRE(CreateNullStakeMofNKernelProofV3(nValue, blind, cv3, nBits, nStakeModifier,
-        nBlockTimeFrom, nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, set, 2, owner,
-        delegationHash, signers, proof));
-    BOOST_CHECK_EQUAL(proof.nAuthMode, NULLSTAKE_AUTHMODE_HALFAGG);
-    BOOST_CHECK(proof.hiddenAuth.IsNull());
-    BOOST_CHECK(proof.hiddenAuth.vchTagBaseNonce.empty());
-    BOOST_CHECK_MESSAGE(VerifyNullStakeKernelProofV3(proof, cv3, nBits, 0 /* below every gate */),
-                        "a valid 2-of-3 M-of-N kernel proof should verify");
-    BOOST_CHECK_EQUAL(proof.nThresholdM, 2u);
-    BOOST_CHECK_MESSAGE(proof.vchPkStake.empty(), "M-of-N proof must not carry a single pkStake");
-    BOOST_CHECK_EQUAL(proof.vStakerSet.size(), 3u);
-
-    // (a) tampered aggregated s-scalar -> reject.
-    {
-        CNullStakeKernelProofV3 bad = proof;
-        bad.vchAggregatedSScalar[0] ^= 0x01;
-        BOOST_CHECK_MESSAGE(!VerifyNullStakeKernelProofV3(bad, cv3, nBits, 0 /* below every gate */),
-                            "a tampered aggregated s-scalar must be rejected");
-    }
-    // (b) substituted staker set (attacker keys) against the committed delegationHash -> reject.
-    {
-        CNullStakeKernelProofV3 bad = proof;
-        std::vector<uint256> aSk;
-        aSk.push_back(uint256(80001ULL)); aSk.push_back(uint256(80002ULL)); aSk.push_back(uint256(80003ULL));
-        bad.vStakerSet.clear();
-        for (size_t i = 0; i < aSk.size(); i++)
-        {
-            valtype pk; BOOST_REQUIRE(HalfAggStakeDerivePubKey(aSk[i], pk)); bad.vStakerSet.push_back(pk);
-        }
-        std::sort(bad.vStakerSet.begin(), bad.vStakerSet.end());
-        BOOST_CHECK_MESSAGE(!VerifyNullStakeKernelProofV3(bad, cv3, nBits, 0 /* below every gate */),
-                            "a substituted staker set must not match the committed delegation hash");
-    }
-    // (c) downgrade: submit the M-of-N leaf/proof as nThresholdM == 0 -> 1-of-1 path rejects it.
-    {
-        CNullStakeKernelProofV3 bad = proof;
-        bad.nThresholdM = 0;
-        BOOST_CHECK_MESSAGE(!VerifyNullStakeKernelProofV3(bad, cv3, nBits, 0 /* below every gate */),
-                            "an M-of-N leaf submitted as 1-of-1 must be rejected");
-    }
-    // (d) verify against a DIFFERENT leaf (different delegationHash) -> cv_plain/link/digest reject.
-    {
-        uint256 dh2;
-        BOOST_REQUIRE(ComputeNullStakeV3DelegationSetHash(set, 3, owner, dh2));   // M=3 -> different hash
-        CPedersenCommitment cv3b;
-        BOOST_REQUIRE(CreateNullStakeMofNCommitment(nValue, blind, dh2, cv3b));
-        BOOST_CHECK_MESSAGE(!VerifyNullStakeKernelProofV3(proof, cv3b, nBits, 0 /* below every gate */),
-                            "the proof must not verify against a different note leaf");
-    }
-    // (e) creating a proof with fewer than M signer secrets must fail.
-    {
-        std::vector<uint256> one; one.push_back(uint256(70001ULL));
-        CNullStakeKernelProofV3 p2;
-        BOOST_CHECK_MESSAGE(!CreateNullStakeMofNKernelProofV3(nValue, blind, cv3, nBits, nStakeModifier,
-            nBlockTimeFrom, nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, set, 2, owner,
-            delegationHash, one, p2),
-            "creating an M-of-N proof with fewer than M signers must fail");
-    }
-    // (f) a leaf with the wrong value cannot be built into a proof (commitment mismatch).
-    {
-        CPedersenCommitment cvWrongValue;
-        BOOST_REQUIRE(CreateNullStakeMofNCommitment(nValue + 1, blind, delegationHash, cvWrongValue));
-        CNullStakeKernelProofV3 p3;
-        BOOST_CHECK_MESSAGE(!CreateNullStakeMofNKernelProofV3(nValue, blind, cvWrongValue, nBits, nStakeModifier,
-            nBlockTimeFrom, nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, set, 2, owner,
-            delegationHash, signers, p3),
-            "a leaf that does not commit to (value,blind,delegationHash) must fail to build");
-    }
-    // (g) duplicate or non-member secrets must fail construction instead of
-    // returning a proof that the verifier will later reject.
-    {
-        std::vector<uint256> duplicate;
-        duplicate.push_back(uint256(70001ULL));
-        duplicate.push_back(uint256(70001ULL));
-        CNullStakeKernelProofV3 p4;
-        BOOST_CHECK(!CreateNullStakeMofNKernelProofV3(nValue, blind, cv3, nBits, nStakeModifier,
-            nBlockTimeFrom, nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, set, 2, owner,
-            delegationHash, duplicate, p4));
-
-        std::vector<uint256> nonMember;
-        nonMember.push_back(uint256(70001ULL));
-        nonMember.push_back(uint256(90001ULL));
-        BOOST_CHECK(!CreateNullStakeMofNKernelProofV3(nValue, blind, cv3, nBits, nStakeModifier,
-            nBlockTimeFrom, nTxPrevOffset, nTxTimePrev, nVoutN, nTimeTx, set, 2, owner,
-            delegationHash, nonMember, p4));
-    }
-}
-
-// MINT LINK: the 2-generator Okamoto (G,J) representation proof binding the 3-generator leaf
-// cv3 to a fresh 2-generator value commitment Vv. This is the load-bearing mint value-binding (it
-// FAILS OPEN if omitted), so the adversarial cases are the inflation/forgery guards.
-BOOST_AUTO_TEST_CASE(nullstake_mofn_mint_link_create_verify)
-{
-    BOOST_REQUIRE(CZKContext::Initialize());
-
-    typedef std::vector<unsigned char> valtype;
-    const int64_t nValue = 5000000000LL;
-
-    valtype blindCv3, blindVv;
-    BOOST_REQUIRE(GenerateBlindingFactor(blindCv3));
-    BOOST_REQUIRE(GenerateBlindingFactor(blindVv));
-
-    std::vector<uint256> setSk;
-    setSk.push_back(uint256(70001ULL)); setSk.push_back(uint256(70002ULL)); setSk.push_back(uint256(70003ULL));
-    std::vector<valtype> set;
-    for (size_t i = 0; i < setSk.size(); i++) { valtype pk; BOOST_REQUIRE(HalfAggStakeDerivePubKey(setSk[i], pk)); set.push_back(pk); }
-    std::sort(set.begin(), set.end());
-    valtype owner; BOOST_REQUIRE(HalfAggStakeDerivePubKey(uint256(79999ULL), owner));
-    uint256 D; BOOST_REQUIRE(ComputeNullStakeV3DelegationSetHash(set, 2, owner, D));
-
-    // cv3 = value*H + blindCv3*G + D*J ; Vv = value*H + blindVv*G  (same value, fresh blind).
-    CPedersenCommitment cv3, Vv;
-    BOOST_REQUIRE(CreateNullStakeMofNCommitment(nValue, blindCv3, D, cv3));
-    BOOST_REQUIRE(CreatePedersenCommitment(nValue, blindVv, Vv));
-
-    valtype link;
-    BOOST_REQUIRE(CreateNullStakeMofNMintLink(cv3, Vv, blindCv3, blindVv, D, link));
-    BOOST_CHECK_EQUAL(link.size(), (size_t)97);
-    BOOST_CHECK_MESSAGE(VerifyNullStakeMofNMintLink(cv3, Vv, link),
-                        "an honest mint link (cv3 and Vv share the value) must verify");
-
-    // (a) INFLATION GUARD: Vv commits to a DIFFERENT value than cv3 -> the difference has an
-    // H-component, so no (G,J) representation exists -> verify must reject.
-    {
-        CPedersenCommitment VvWrong;
-        BOOST_REQUIRE(CreatePedersenCommitment(nValue + 1, blindVv, VvWrong));
-        valtype linkW;
-        BOOST_REQUIRE(CreateNullStakeMofNMintLink(cv3, VvWrong, blindCv3, blindVv, D, linkW));
-        BOOST_CHECK_MESSAGE(!VerifyNullStakeMofNMintLink(cv3, VvWrong, linkW),
-                            "a Vv that commits to a different value than cv3 must be rejected (inflation guard)");
-    }
-    // (b) tampered s_a -> reject.
-    { valtype bad = link; bad[33] ^= 0x01; BOOST_CHECK(!VerifyNullStakeMofNMintLink(cv3, Vv, bad)); }
-    // (c) tampered s_b -> reject.
-    { valtype bad = link; bad[65] ^= 0x01; BOOST_CHECK(!VerifyNullStakeMofNMintLink(cv3, Vv, bad)); }
-    // (d) tampered R -> reject.
-    { valtype bad = link; bad[1] ^= 0x01; BOOST_CHECK(!VerifyNullStakeMofNMintLink(cv3, Vv, bad)); }
-    // (e) the link proves a DIFFERENT delegationHash than the leaf's J term -> reject.
-    {
-        uint256 D2; BOOST_REQUIRE(ComputeNullStakeV3DelegationSetHash(set, 3, owner, D2));   // M=3 -> different hash
-        valtype linkW;
-        BOOST_REQUIRE(CreateNullStakeMofNMintLink(cv3, Vv, blindCv3, blindVv, D2, linkW));
-        BOOST_CHECK_MESSAGE(!VerifyNullStakeMofNMintLink(cv3, Vv, linkW),
-                            "a link proving a different delegationHash than the leaf's J term must be rejected");
-    }
-    // (f) non-canonical s_a (>= n) -> reject.
-    { valtype bad = link; for (int i = 33; i < 65; i++) bad[i] = 0xFF; BOOST_CHECK(!VerifyNullStakeMofNMintLink(cv3, Vv, bad)); }
-    // (g) wrong size -> reject.
-    { valtype bad = link; bad.push_back(0x00); BOOST_CHECK(!VerifyNullStakeMofNMintLink(cv3, Vv, bad)); }
-    // (h) swapped cv3/Vv (the link is bound to the ordered pair) -> reject.
-    { BOOST_CHECK(!VerifyNullStakeMofNMintLink(Vv, cv3, link)); }
-}
-
-// The Pippenger multiexp must equal the naive sum bit-for-bit, including edge
-// cases (zero scalar, identity point), across sizes up to the AC verifier's.
 BOOST_AUTO_TEST_CASE(multiscalarmul_matches_naive)
 {
     EC_GROUP* group = EC_GROUP_new_by_curve_name(NID_secp256k1);

@@ -472,13 +472,12 @@ macOS. The consensus-critical suites are wired as individual `make` targets:
 
 ```sh
 cd src
-make -f makefile.unix release-check      # builds innovad + runs all 131 test translation units
+make -f makefile.unix release-check      # builds innovad + runs all test translation units
 # or run individual suites:
 make -f makefile.unix check-finality-tally
 make -f makefile.unix check-idag-validation
 make -f makefile.unix check-coinstake-guard
 make -f makefile.unix check-finality-committee-sig
-make -f makefile.unix check-halfagg-stake
 make -f makefile.unix check-epoch-state-determinism
 # ...see the check-* targets in makefile.unix for the full list
 ```

@@ -31,10 +31,7 @@
 enum VerifyCacheDomain
 {
     VERIFYCACHE_NULLSTAKE_V2   = 1,
-    VERIFYCACHE_NULLSTAKE_V3   = 2,   // also carries hidden-signer proofs: keyed on the FULL serialized
-                                      // CNullStakeKernelProofV3 bytes (incl. the entire hiddenAuth blob),
-                                      // never on a recomputed statement hash -- a statement-keyed cache
-                                      // would false-accept a distinct invalid proof over the same statement.
+    VERIFYCACHE_NULLSTAKE_V3   = 2,   // keyed on the full single-key proof bytes
     VERIFYCACHE_FCMP           = 3,
     VERIFYCACHE_NULLIFIER_BIND = 4,
     VERIFYCACHE_IV5_PAYLOAD    = 5    // keyed on the outer wire version and the FULL payload

@@ -107,7 +107,7 @@ Three more jobs are required release/audit gates, all depending on
 - `audit-linux-sanitizers` — matrix over `address` and `undefined`: a clean
   sanitizer build, two targeted `test_innova` runs
   (`range_proof_malformed_ipa_point_returns_false_without_crash`,
-  `nullstake_mofn_kernel_proof_create_verify`), and the `release-check`
+  `nullstake_v2_v3_bpac_paths_create_and_verify`), and the `release-check`
   aggregate.
 - `audit-rust-vnext` — installs the pinned Rust `1.94.1` toolchain, restores
   `vendor/` with `CARGO_NET_OFFLINE=false cargo vendor --locked
