@@ -1,6 +1,7 @@
 #include <boost/test/unit_test.hpp>
 #include <boost/preprocessor/stringize.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -44,21 +45,34 @@ struct RollbackRecordGuard
         BOOST_REQUIRE(reconnectStatus != TXDB_READ_ERROR);
         BOOST_REQUIRE(db.EraseStartupRollback());
         BOOST_REQUIRE(db.EraseStartupReconnect());
+        std::string reason;
+        BOOST_REQUIRE_MESSAGE(VerifyAndRecoverStartupChain(reason), reason);
     }
     ~RollbackRecordGuard()
     {
         CTxDB db;
-        if (status == TXDB_READ_FOUND)
-            db.WriteStartupRollback(height);
-        else
-            db.EraseStartupRollback();
+        bool restored = db.EraseStartupRollback();
         if (db.TxnBegin())
         {
             if (db.WriteStartupReconnect(reconnect))
-                db.TxnCommit(true);
+                restored = db.TxnCommit(true) && restored;
             else
+            {
                 db.TxnAbort();
+                restored = false;
+            }
         }
+        else
+            restored = false;
+        BOOST_CHECK(restored);
+        // Reload the in-memory targets without executing the saved rollback.
+        if (restored)
+        {
+            std::string reason;
+            BOOST_CHECK_MESSAGE(VerifyAndRecoverStartupChain(reason), reason);
+        }
+        if (status == TXDB_READ_FOUND)
+            BOOST_CHECK(db.WriteStartupRollback(height));
     }
 };
 
@@ -86,14 +100,12 @@ struct BlockPrefixGuard
     }
 };
 
-std::unique_ptr<CBlock> BuildRecoveryBlock(unsigned int& extraNonce)
+void SolveRecoveryBlock(CBlock* block, unsigned int& extraNonce)
 {
-    BOOST_REQUIRE(fRegTest);
-    CBlockIndex* prev = pindexBest;
-    std::unique_ptr<CBlock> block(CreateNewBlock(pwalletMain));
-    BOOST_REQUIRE(block.get() != NULL);
-    BOOST_REQUIRE(block->hashPrevBlock == prev->GetBlockHash());
-    IncrementExtraNonce(block.get(), prev, extraNonce);
+    const auto prev = mapBlockIndex.find(block->hashPrevBlock);
+    BOOST_REQUIRE(prev != mapBlockIndex.end());
+    BOOST_REQUIRE(prev->second != NULL);
+    IncrementExtraNonce(block, prev->second, extraNonce);
     CBigNum target;
     target.SetCompact(block->nBits);
     unsigned int hashes = 0;
@@ -102,6 +114,24 @@ std::unique_ptr<CBlock> BuildRecoveryBlock(unsigned int& extraNonce)
         ++block->nNonce;
         BOOST_REQUIRE(++hashes < 4000000U);
     }
+}
+
+std::unique_ptr<CBlock> BuildRecoveryBlock(unsigned int& extraNonce)
+{
+    BOOST_REQUIRE(fRegTest);
+    std::unique_ptr<CBlock> block(CreateNewBlock(pwalletMain));
+    BOOST_REQUIRE(block.get() != NULL);
+    SolveRecoveryBlock(block.get(), extraNonce);
+    return block;
+}
+
+std::unique_ptr<CBlock> BuildRecoverySibling(const CBlock& original, unsigned int& extraNonce)
+{
+    // Keep the parent and its commitments after a rollback changes the miner's choice.
+    std::unique_ptr<CBlock> block(new CBlock(original));
+    SolveRecoveryBlock(block.get(), extraNonce);
+    BOOST_REQUIRE(block->hashPrevBlock == original.hashPrevBlock);
+    BOOST_REQUIRE(block->GetHash() != original.GetHash());
     return block;
 }
 
@@ -118,13 +148,14 @@ void MineRecoveryBlocks(int count)
 
 void BuildRecoverySiblings(std::unique_ptr<CBlock>& higher, std::unique_ptr<CBlock>& lower)
 {
-    if (nBestHeight < FORK_HEIGHT_POEM - 1)
-        MineRecoveryBlocks(FORK_HEIGHT_POEM - 1 - nBestHeight);
+    // Extend the selected tip even if an earlier case left a heavier side branch.
+    MineRecoveryBlocks(std::max(1, FORK_HEIGHT_POEM - 1 - nBestHeight));
     unsigned int extraNonce = 0;
     higher = BuildRecoveryBlock(extraNonce);
+    BOOST_REQUIRE(higher->hashPrevBlock == pindexBest->GetBlockHash());
     for (int i = 0; i < 100; ++i)
     {
-        lower = BuildRecoveryBlock(extraNonce);
+        lower = BuildRecoverySibling(*higher, extraNonce);
         if (GetBlockEntropy(higher->GetHash()) != GetBlockEntropy(lower->GetHash()))
             break;
     }
@@ -642,6 +673,7 @@ BOOST_AUTO_TEST_CASE(startup_reconnect_refuses_invalidated_blocks_and_descendant
     BOOST_REQUIRE(ReadStartupBlock(firstBlock, first));
     unsigned int extraNonce = 100;
     std::unique_ptr<CBlock> child = BuildRecoveryBlock(extraNonce);
+    BOOST_REQUIRE(child->hashPrevBlock == tip->GetBlockHash());
     CTxDB db;
     std::string reason;
     BOOST_REQUIRE(PlanStartupRollback(db, parent));
@@ -667,13 +699,19 @@ BOOST_AUTO_TEST_CASE(startup_reconnect_refuses_invalidated_blocks_and_descendant
         BOOST_CHECK(durableTip == parent->GetBlockHash());
     }
 
-    std::unique_ptr<CBlock> sibling = BuildRecoveryBlock(extraNonce);
+    std::unique_ptr<CBlock> sibling = BuildRecoverySibling(firstBlock, extraNonce);
+    BOOST_REQUIRE(sibling->hashPrevBlock == parent->GetBlockHash());
     BOOST_REQUIRE(sibling->GetHash() != first->GetBlockHash());
     BOOST_REQUIRE(ProcessBlock(NULL, sibling.get()));
     BOOST_CHECK(pindexBest->GetBlockHash() == sibling->GetHash());
     BOOST_REQUIRE_MESSAGE(ReconsiderBlock(db, first, reason), reason);
     BOOST_CHECK(!first->IsInvalid());
     BOOST_CHECK(!tip->IsInvalid());
+    BOOST_REQUIRE(pindexBest == tip);
+    // Reconsideration reselects the tip; restore the sibling before testing replay.
+    CBlockIndex* siblingTip = mapBlockIndex.at(sibling->GetHash());
+    BOOST_REQUIRE(sibling->SetBestChain(db, siblingTip));
+    BOOST_REQUIRE(pindexBest == siblingTip);
     BOOST_REQUIRE(ProcessBlock(NULL, &tipBlock));
     BOOST_REQUIRE(pindexBest == tip);
     BOOST_REQUIRE(ProcessBlock(NULL, child.get()));
@@ -717,16 +755,18 @@ BOOST_AUTO_TEST_CASE(startup_reconnect_allows_new_blocks_to_complete_the_target)
     CBlockIndex* parent = pindexBest;
     unsigned int extraNonce = 0;
     std::unique_ptr<CBlock> retained = BuildRecoveryBlock(extraNonce);
+    BOOST_REQUIRE(retained->hashPrevBlock == parent->GetBlockHash());
     BOOST_REQUIRE(ProcessBlock(NULL, retained.get()));
     CBlockIndex* tip = pindexBest;
+    BOOST_REQUIRE(tip->GetBlockHash() == retained->GetHash());
     std::unique_ptr<CBlock> child = BuildRecoveryBlock(extraNonce);
+    BOOST_REQUIRE(child->hashPrevBlock == tip->GetBlockHash());
     CTxDB db;
     BOOST_REQUIRE(PlanStartupRollback(db, parent));
     std::string reason;
     BOOST_REQUIRE_MESSAGE(VerifyAndRecoverStartupChain(reason), reason);
-    std::unique_ptr<CBlock> sibling = BuildRecoveryBlock(extraNonce);
-    if (sibling->GetHash() == retained->GetHash())
-        sibling = BuildRecoveryBlock(extraNonce);
+    std::unique_ptr<CBlock> sibling = BuildRecoverySibling(*retained, extraNonce);
+    BOOST_REQUIRE(sibling->hashPrevBlock == parent->GetBlockHash());
     BOOST_REQUIRE(sibling->GetHash() != retained->GetHash());
     BOOST_REQUIRE(ProcessBlock(NULL, sibling.get()));
     BOOST_REQUIRE(pindexBest->GetBlockHash() == sibling->GetHash());
