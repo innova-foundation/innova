@@ -700,7 +700,7 @@ inline int GetForkHeightMergeset()
 
 extern int nRegtestCNPayeeHeight;
 // The 5.2.0.5 fork: every consensus change in this release activates here on mainnet.
-static const int MAINNET_FORK_5205_HEIGHT = 9070000;
+static const int MAINNET_FORK_5205_HEIGHT = 9450000;
 static const int MAINNET_CN_PAYEE_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 static const int CN_PAYEE_MIN_DEPTH = 100;
 
