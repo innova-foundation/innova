@@ -143,6 +143,11 @@ bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStat
 // The same check on a transaction's own payload.
 bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,
                                 std::string& error, bool* pfLocalFailure = NULL);
+// Policy: whether a capsule publication for this descriptor is still in the mempool, so an
+// attestation naming it must wait. Caller holds mempool.cs.
+bool IsCNPayoutPublicationPooled(const uint256& descriptor);
+bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects);
+bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx);
 // Whether an output-only IV5 transaction is a canonical capsule publication.
 bool IsCNPayoutPublicationShape(const CTransaction& tx, std::vector<unsigned char>* pCapsule = NULL);
 

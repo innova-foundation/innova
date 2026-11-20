@@ -4360,6 +4360,12 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             if (!CheckCNPayoutAttestation(state, effects, nEffectiveMempoolHeight, fBindingLocal,
                                           strBindingError))
                 return error("CTxMemPool::accept() : %s", strBindingError.c_str());
+            // Its publication must be mined first, or the key is consumed with no payee.
+            {
+                LOCK(mempool.cs);
+                if (IsCNPayoutAttestationAwaitingPublication(effects))
+                    return error("CTxMemPool::accept() : CN payout capsule publication is not yet mined");
+            }
         }
 
     }
@@ -11017,10 +11023,21 @@ bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStat
 {
     fLocalFailure = false;
     error.clear();
-    if (!IsCNPayeeActiveAtHeight(nHeight) || effects.attestationKeyImages.empty()) return true;
-    const CCNPayoutPublication* publication =
-        FindCNPayoutPublication(state, CNDigestToUint256(effects.registrationContext), nHeight);
-    if (!publication) return true;
+    if (!IsCNPayeeActiveAtHeight(nHeight) || effects.attestationKeyImages.empty() ||
+        effects.HasMemberKey())
+        return true;
+    const uint256 descriptor = CNDigestToUint256(effects.registrationContext);
+    const CCNPayoutPublication* publication = FindCNPayoutPublication(state, descriptor, nHeight);
+    if (!publication)
+    {
+        // A known capsule that is no longer live would consume the key with no payee.
+        if (state.publications.count(descriptor))
+        {
+            error = "CN payout capsule publication is not live";
+            return false;
+        }
+        return true;
+    }
     CCNPayoutCapsule capsule;
     // Indexed capsules were decoded when published; a failure now is local.
     if (DecodeCNPayoutCapsule(publication->capsule, capsule) != CN_PAYOUT_VALID)
@@ -11036,6 +11053,34 @@ bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStat
         return false;
     }
     return true;
+}
+
+bool IsCNPayoutPublicationPooled(const uint256& descriptor)
+{
+    AssertLockHeld(mempool.cs);
+    std::vector<unsigned char> capsule;
+    for (const auto& entry : mempool.mapTx)
+        if (IsCNPayoutPublicationShape(entry.second, &capsule) &&
+            CNPayoutDescriptor(capsule) == descriptor)
+            return true;
+    return false;
+}
+
+bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects)
+{
+    if (effects.attestationKeyImages.size() != 1 || effects.HasMemberKey())
+        return false;
+    return IsCNPayoutPublicationPooled(CNDigestToUint256(effects.registrationContext));
+}
+
+bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx)
+{
+    if (!tx.IsPrivacyVNext() || tx.IsCoinBase()) return false;
+    PrivacyVNextStateEffects effects;
+    if (!ExtractPrivacyVNextPayloadEffects(static_cast<uint32_t>(tx.nVersion),
+                                           tx.privacyVNext.vchPayload, effects).IsValid())
+        return false;
+    return IsCNPayoutAttestationAwaitingPublication(effects);
 }
 
 bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,
@@ -11157,8 +11202,13 @@ bool ApplyCNPayeeTx(CCNPayeeState& state, const CTransaction& tx, int nHeight,
                 const CNPayoutDecode decoded = DecodeCNPayoutCapsule(capsuleBytes, capsule);
                 if (decoded == CN_PAYOUT_LOCAL_FAILURE) return false;
                 const uint256 descriptor = CNPayoutDescriptor(capsuleBytes);
-                // Identical republications keep the first record.
-                if (decoded == CN_PAYOUT_VALID && !state.publications.count(descriptor))
+                // Identical republications keep the earliest live record, the lower txid
+                // at equal height; an expired record is replaced.
+                const auto prior = state.publications.find(descriptor);
+                const bool fReplace = prior == state.publications.end() ||
+                    (int64_t)nHeight - prior->second.height > CN_PAYOUT_PUBLICATION_LIFETIME ||
+                    (prior->second.height == nHeight && tx.GetHash() < prior->second.txid);
+                if (decoded == CN_PAYOUT_VALID && fReplace)
                 {
                     RememberCNPayoutPublication(state, descriptor, undo);
                     CCNPayoutPublication publication;
@@ -11213,7 +11263,12 @@ void FinishCNPayeeBlock(CCNPayeeState& state, int nHeight, CCNPayeeUndo* undo)
     if (!IsCNPayeeActiveAtHeight(nHeight)) return;
     for (auto it = state.publications.begin(); it != state.publications.end();)
     {
-        if ((int64_t)nHeight + 1 - it->second.height <= CN_PAYOUT_PUBLICATION_LIFETIME) { ++it; continue; }
+        // Kept a second lifetime so an attestation naming an expired capsule is refused.
+        if ((int64_t)nHeight + 1 - it->second.height <= 2 * (int64_t)CN_PAYOUT_PUBLICATION_LIFETIME)
+        {
+            ++it;
+            continue;
+        }
         RememberCNPayoutPublication(state, it->first, undo);
         it = state.publications.erase(it);
     }

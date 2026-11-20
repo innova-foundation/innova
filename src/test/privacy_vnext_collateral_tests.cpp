@@ -2007,15 +2007,42 @@ BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
     BOOST_CHECK(effects.registrationContext == connected.registrationContext);
     BOOST_CHECK(CheckCNPayoutAttestation(state, effects, 1000, fLocal, error));
     BOOST_CHECK(CheckCNPayoutAttestationTx(state, attest, 1000, error, &fLocal));
-    // A publication in the attestation's own block cannot authorize it.
+    // A publication in the attestation's own block cannot authorize it, and Check refuses it.
     CCNPayeeState sameBlock = state;
     sameBlock.publications[context].height = 1000;
+    BOOST_CHECK(!CheckCNPayoutAttestation(sameBlock, effects, 1000, fLocal, error));
+    BOOST_CHECK(!fLocal);
     BOOST_REQUIRE(ApplyCNPayeeTx(sameBlock, attest, 1000));
     BOOST_CHECK(sameBlock.shielded.empty());
-    // Nor can one older than its lifetime.
+    // Nor can one older than its lifetime; it is still known, so Check refuses it.
     CCNPayeeState expired = state;
-    BOOST_REQUIRE(ApplyCNPayeeTx(expired, attest, 900 + CN_PAYOUT_PUBLICATION_LIFETIME + 1));
+    const int nExpired = 900 + CN_PAYOUT_PUBLICATION_LIFETIME + 1;
+    BOOST_CHECK(CheckCNPayoutAttestation(expired, effects, nExpired - 1, fLocal, error));
+    BOOST_CHECK(!CheckCNPayoutAttestation(expired, effects, nExpired, fLocal, error));
+    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not live");
+    BOOST_CHECK(!CheckCNPayoutAttestationTx(expired, attest, nExpired, error, &fLocal));
+    BOOST_CHECK(!fLocal);
+    BOOST_REQUIRE(ApplyCNPayeeTx(expired, attest, nExpired));
     BOOST_CHECK(expired.shielded.empty());
+    // A descriptor never indexed is an ordinary attestation context.
+    BOOST_CHECK(CheckCNPayoutAttestation(CCNPayeeState(), effects, 1000, fLocal, error));
+    // A member-key attestation is judged by neither the check nor the apply.
+    {
+        PrivacyVNextStateEffects member = effects;
+        member.memberKey.fill(0);
+        member.memberKey[0] = 1;
+        if (member.HasMemberKey())
+        {
+            BOOST_CHECK(CheckCNPayoutAttestation(expired, member, nExpired, fLocal, error));
+            CCNPayeeState applied = state;
+            BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(applied, member, 1000));
+            BOOST_CHECK(applied.shielded.empty());
+            PrivacyVNextStateEffects foreignMember = member;
+            std::copy(foreignContext.begin(), foreignContext.end(),
+                      foreignMember.registrationContext.begin());
+            BOOST_CHECK(CheckCNPayoutAttestation(state, foreignMember, 1000, fLocal, error));
+        }
+    }
 
     CCNPayeeUndo undo;
     BOOST_REQUIRE(ApplyCNPayeeTx(state, attest, 1000, &undo));
@@ -2040,6 +2067,10 @@ BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
     FinishCNPayeeBlock(state, 900 + CN_PAYOUT_PUBLICATION_LIFETIME - 1, &pruneUndo);
     BOOST_CHECK_EQUAL(state.publications.size(), nBefore);
     FinishCNPayeeBlock(state, 900 + CN_PAYOUT_PUBLICATION_LIFETIME, &pruneUndo);
+    BOOST_CHECK_EQUAL(state.publications.size(), nBefore);
+    FinishCNPayeeBlock(state, 900 + 2 * CN_PAYOUT_PUBLICATION_LIFETIME - 1, &pruneUndo);
+    BOOST_CHECK_EQUAL(state.publications.size(), nBefore);
+    FinishCNPayeeBlock(state, 900 + 2 * CN_PAYOUT_PUBLICATION_LIFETIME, &pruneUndo);
     BOOST_CHECK(state.publications.empty());
     BOOST_CHECK_EQUAL(pruneUndo.previousPublications.size(), nBefore);
 }
@@ -2095,6 +2126,38 @@ BOOST_AUTO_TEST_CASE(capsule_publication_indexed_only_from_fork)
     BOOST_REQUIRE_EQUAL(at.publications.size(), 1U);
     BOOST_CHECK(at.publications.count(CNPayoutDescriptor(capsule)));
     BOOST_CHECK_EQUAL(at.publications[CNPayoutDescriptor(capsule)].height, 100);
+
+    // Identical republication: the earliest live record stays; at equal height the lower
+    // txid wins; an expired record is replaced.
+    const uint256 descriptor = CNPayoutDescriptor(capsule);
+    CCNPayeeState later = at;
+    BOOST_REQUIRE(ApplyCNPayeeTx(later, tx, 150));
+    BOOST_CHECK_EQUAL(later.publications[descriptor].height, 100);
+    CCNPayeeState tie = at;
+    tie.publications[descriptor].txid = ~uint256(0);
+    BOOST_REQUIRE(ApplyCNPayeeTx(tie, tx, 100));
+    BOOST_CHECK(tie.publications[descriptor].txid == tx.GetHash());
+    CCNPayeeState lower = at;
+    lower.publications[descriptor].txid = uint256(0);
+    BOOST_REQUIRE(ApplyCNPayeeTx(lower, tx, 100));
+    BOOST_CHECK(lower.publications[descriptor].txid == uint256(0));
+    CCNPayeeState stale = at;
+    BOOST_REQUIRE(ApplyCNPayeeTx(stale, tx, 100 + CN_PAYOUT_PUBLICATION_LIFETIME + 1));
+    BOOST_CHECK_EQUAL(stale.publications[descriptor].height, 100 + CN_PAYOUT_PUBLICATION_LIFETIME + 1);
+
+    // An attestation naming a pooled, unmined publication waits for it.
+    {
+        LOCK(mempool.cs);
+        BOOST_CHECK(!IsCNPayoutPublicationPooled(descriptor));
+        mempool.mapTx[tx.GetHash()] = tx;
+        BOOST_CHECK(IsCNPayoutPublicationPooled(descriptor));
+        PrivacyVNextStateEffects attestEffects;
+        attestEffects.attestationKeyImages.resize(1);
+        std::copy(descriptor.begin(), descriptor.end(), attestEffects.registrationContext.begin());
+        BOOST_CHECK(IsCNPayoutAttestationAwaitingPublication(attestEffects));
+        mempool.mapTx.erase(tx.GetHash());
+        BOOST_CHECK(!IsCNPayoutAttestationAwaitingPublication(attestEffects));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(capsule_builder_refuses_before_fork)

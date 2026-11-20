@@ -336,7 +336,7 @@ Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
                 one.push_back(Pair("descriptor", entry.first.ToString()));
                 one.push_back(Pair("publication_txid", entry.second.publicationTxHash.ToString()));
                 one.push_back(Pair("address_index", (int)entry.second.nAddressIndex));
-                one.push_back(Pair("indexed", state.publications.count(entry.first) != 0));
+                one.push_back(Pair("indexed", FindCNPayoutPublication(state, entry.first, nBestHeight + 1) != NULL));
                 capsules.push_back(one);
             }
             for (const auto& note : pwalletMain->vPrivacyVNextNotes)
