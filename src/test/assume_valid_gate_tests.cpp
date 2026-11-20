@@ -123,26 +123,42 @@ BOOST_AUTO_TEST_CASE(an_unknown_or_disabled_hash_keeps_the_gate_shut)
         ForkedChain::HashOf(fork.pMainTip), NULL));
 }
 
-// Post-DAG a height holds several valid blocks, so a checkpoint there would reject valid
-// siblings. AcceptBlock does not gate CheckHardened on the fork, so no checkpoint may sit
-// at or above FORK_HEIGHT_DAG on any network.
-BOOST_AUTO_TEST_CASE(no_checkpoint_sits_at_or_above_the_dag_fork)
+// Post-DAG a height holds several valid blocks: a checkpoint at or above FORK_HEIGHT_DAG pins
+// only the selected-parent ancestry of later blocks, never the blocks at its own height.
+BOOST_AUTO_TEST_CASE(checkpoints_at_or_above_the_dag_fork_pin_ancestry_only)
 {
-    // Reads mainnet on purpose: the regtest map holds only genesis.
-    const int nMainnetDagFork = ShiftMainnetV5Activation(7801200);
-    const bool fWasRegTest = fRegTest, fWasTestNet = fTestNet;
-    fRegTest = false;
-    fTestNet = false;
-    const int nLastCheckpoint = Checkpoints::GetTotalBlocksEstimate();
-    fRegTest = fWasRegTest;
-    fTestNet = fWasTestNet;
-    BOOST_REQUIRE(nMainnetDagFork > 0);
-    BOOST_REQUIRE(nLastCheckpoint > 0);
-    BOOST_CHECK_MESSAGE(
-        nLastCheckpoint < nMainnetDagFork,
-        "a checkpoint at or above the DAG fork ("
-            << nLastCheckpoint << " >= " << nMainnetDagFork
-            << ") would reject every sibling block at that height");
+    ForkedChain fork(0xA5000005U);
+    const int nCheckpoint = fork.pBase->nHeight + 3;
+    const CBlockIndex* pPinned = AncestorAt(fork.pMainTip, nCheckpoint);
+    const CBlockIndex* pSibling = AncestorAt(fork.pForkTip, nCheckpoint);
+    BOOST_REQUIRE(pPinned && pSibling && pPinned != pSibling);
+    Checkpoints::MapCheckpoints checkpoints;
+    checkpoints[0] = ForkedChain::HashOf(AncestorAt(fork.pMainTip, 0));
+    checkpoints[nCheckpoint] = ForkedChain::HashOf(pPinned);
+    const int nDagFork = fork.pBase->nHeight;
+
+    // The pinned block and a sibling at the checkpoint height are both accepted.
+    BOOST_CHECK(Checkpoints::CheckHardenedChain(checkpoints, nDagFork, pPinned->pprev, nCheckpoint,
+                                                ForkedChain::HashOf(pPinned)));
+    BOOST_CHECK(Checkpoints::CheckHardenedChain(checkpoints, nDagFork, pSibling->pprev, nCheckpoint,
+                                                ForkedChain::HashOf(pSibling)));
+    // A block above it on the pinned chain is accepted; on the conflicting chain it is refused.
+    const CBlockIndex* pMainNext = AncestorAt(fork.pMainTip, nCheckpoint + 1);
+    const CBlockIndex* pForkNext = AncestorAt(fork.pForkTip, nCheckpoint + 1);
+    BOOST_CHECK(Checkpoints::CheckHardenedChain(checkpoints, nDagFork, pMainNext->pprev,
+                                                nCheckpoint + 1, ForkedChain::HashOf(pMainNext)));
+    BOOST_CHECK(!Checkpoints::CheckHardenedChain(checkpoints, nDagFork, pForkNext->pprev,
+                                                 nCheckpoint + 1, ForkedChain::HashOf(pForkNext)));
+    BOOST_CHECK(!Checkpoints::CheckHardenedChain(checkpoints, nDagFork, fork.pForkTip,
+                                                 fork.pForkTip->nHeight + 1, uint256(7)));
+    BOOST_CHECK(Checkpoints::CheckHardenedChain(checkpoints, nDagFork, fork.pMainTip,
+                                                fork.pMainTip->nHeight + 1, uint256(7)));
+
+    // Below the DAG fork the exact-height rule is unchanged.
+    BOOST_CHECK(!Checkpoints::CheckHardenedChain(checkpoints, nCheckpoint + 1, pSibling->pprev,
+                                                 nCheckpoint, ForkedChain::HashOf(pSibling)));
+    BOOST_CHECK(Checkpoints::CheckHardenedChain(checkpoints, nCheckpoint + 1, pForkNext->pprev,
+                                                nCheckpoint + 1, ForkedChain::HashOf(pForkNext)));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

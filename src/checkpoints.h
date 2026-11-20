@@ -19,6 +19,11 @@ namespace Checkpoints
     typedef std::map<int, uint256> MapCheckpoints;
     // Returns true if block passes checkpoint checks
     bool CheckHardened(int nHeight, const uint256& hash);
+    // Block acceptance: below nDagFork a checkpoint pins its height; at or above it, only the
+    // selected-parent ancestry of later blocks, so a sibling at that height is not refused.
+    bool CheckHardenedChain(const MapCheckpoints& checkpoints, int nDagFork,
+                            const CBlockIndex* pindexPrev, int nHeight, const uint256& hash);
+    bool CheckHardenedChain(const CBlockIndex* pindexPrev, int nHeight, const uint256& hash);
 
     // Return conservative estimate of total number of blocks, 0 if unknown
     int GetTotalBlocksEstimate();

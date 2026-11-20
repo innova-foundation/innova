@@ -159,6 +159,34 @@ namespace Checkpoints
         return hash == i->second;
     }
 
+    bool CheckHardenedChain(const MapCheckpoints& checkpoints, int nDagFork,
+                            const CBlockIndex* pindexPrev, int nHeight, const uint256& hash)
+    {
+        for (MapCheckpoints::const_iterator it = checkpoints.begin(); it != checkpoints.end(); ++it)
+        {
+            if (it->first > nHeight)
+                break;
+            if (it->first < nDagFork)
+            {
+                if (it->first == nHeight && hash != it->second)
+                    return false;
+                continue;
+            }
+            if (it->first == nHeight)
+                continue;
+            // From the DAG fork a height has siblings: only the selected-parent chain is pinned.
+            const CBlockIndex* pAncestor = pindexPrev ? pindexPrev->GetAncestor(it->first) : NULL;
+            if (pAncestor && pAncestor->GetBlockHash() != it->second)
+                return false;
+        }
+        return true;
+    }
+
+    bool CheckHardenedChain(const CBlockIndex* pindexPrev, int nHeight, const uint256& hash)
+    {
+        return CheckHardenedChain(ActiveCheckpoints(), FORK_HEIGHT_DAG, pindexPrev, nHeight, hash);
+    }
+
     // The network's own map. Regtest read the mainnet height here, which is above any
     // regtest chain, so every regtest block skipped script verification and a reorg
     // never returned disconnected transactions to the mempool.
