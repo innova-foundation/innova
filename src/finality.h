@@ -61,6 +61,15 @@ static const int FINALITY_MAX_BLOCK_EQUIVOCATION_EVIDENCE = 4;
 /** Hardening applies to the epoch opening at nBoundaryHeight. */
 bool IsFinalityHardeningActiveAtBoundary(int nBoundaryHeight);
 bool IsFinalityHardeningActiveForEpoch(int nEpoch);
+/** Epochs opening at or above FORK_HEIGHT_PRIVATE_FINALITY: note votes only. */
+bool IsPrivateFinalityActiveForEpoch(int nEpoch);
+bool IsPrivateFinalityActiveAtBoundary(int nBoundaryHeight);
+/** First private epoch, or -1 when the fork is unset. */
+int GetFirstPrivateFinalityEpoch();
+/** Empty when the configured fork is consistent, otherwise the reason. */
+std::string CheckPrivateFinalityForkConfig();
+/** Per-block note-vote cap for votes of nEpoch. */
+int GetFinalityMaxBlockNoteVotes(int nEpoch);
 /** Transparent vote-inclusion window of the epoch opening at nBoundaryHeight. */
 int GetFinalityVoteInclusionWindow(int nBoundaryHeight);
 static const int FINALITY_CONFIRMATION_EPOCHS = 3;  // consecutive HARD epochs before binding finality (P2P propagation safety)
@@ -168,20 +177,41 @@ enum FinalityVoteLane
     FINALITY_VOTE_LANE_ANONYMOUS = 2
 };
 
-/** The lane a vote mode selects.  Every accepted mode selects exactly one, and
- * an unrecognised mode selects the identity lane, which is what the default does. */
+/** The lane a vote mode selects for a non-private epoch. */
 FinalityVoteLane GetFinalityVoteLaneForMode(const std::string& strVoteMode);
 
-/** The lane -finalityvotemode puts this node in. */
+/** The lane a vote mode selects for nEpoch: note modes are anonymous; auto is identity
+ *  before the private-finality fork and anonymous from it; transparent has no lane in
+ *  a private epoch. */
+FinalityVoteLane GetFinalityVoteLaneForEpoch(const std::string& strVoteMode, int nEpoch);
+
+/** The normalised -finalityvotemode. */
+std::string GetConfiguredFinalityVoteMode();
+
+/** Epoch of the block after the tip, or -1 with no tip. */
+int GetFinalityNextVoteEpoch();
+
+/** The lane -finalityvotemode selects for the tip's next epoch. Display only. */
 FinalityVoteLane GetConfiguredFinalityVoteLane();
 
-/** True when lane is this node's configured lane and no other lane has emitted. */
-bool FinalityVoteEmissionLaneAllows(FinalityVoteLane lane);
+/** True when lane is the mode's lane for nEpoch and the latch admits it. */
+bool FinalityVoteEmissionLaneAllows(FinalityVoteLane lane, int nEpoch = -1);
 
-/** Latch the lane an emission is about to use.  False means do not emit: either
- * the lane is not the configured one, or the other lane has already emitted and
- * emitting now would correlate the two. */
+/** Latch the lane an emission is about to use.  False means do not emit: the lane is
+ * not the mode's lane for nEpoch, or emitting would correlate two lanes. The one
+ * permitted change is identity to anonymous at the private-finality fork. */
 bool RecordFinalityVoteEmission(FinalityVoteLane lane, int nEpoch);
+
+/** This node's latest note vote, kept for the re-prove check. */
+void RecordOwnNoteVote(int nEpoch, const uint256& hashBoundary, const uint256& keyImage);
+int GetOwnNoteVoteEpoch();
+uint256 GetOwnNoteVoteKeyImage();
+
+/** True while a node that emitted identity votes defers its first private-epoch note
+ *  vote (a random 0-6 epochs, drawn once). */
+bool FinalityForkTransitionSkipActive(int nEpoch);
+/** Restore the identity-lane history and the drawn deferral persisted by an earlier run. */
+void LoadFinalityVoteLaneHistory();
 
 /** The lane this node has emitted in, and the epoch it first did. */
 FinalityVoteLane GetEmittedFinalityVoteLane();
@@ -222,6 +252,14 @@ static const unsigned int FINALITY_CANONICAL_CERT_MAX_NULLIFIERS = 128;
 // Per-epoch cap on IV5 note votes; the certificate commits the note leg by root and
 // count, not by enumeration. Fork-gated by FORK_HEIGHT_IV5_NOTE_VOTE.
 static const unsigned int FINALITY_MAX_EPOCH_NOTE_VOTES = 128;
+// Private-finality epochs (boundary at or above FORK_HEIGHT_PRIVATE_FINALITY).
+static const int FINALITY_PRIVATE_MAX_BLOCK_NOTE_VOTES = 4;
+static const int FINALITY_PRIVATE_VOTE_CARRY_START = 8;
+static const int FINALITY_PRIVATE_QUORUM_LOOKBACK_EPOCHS = 30;
+static const int FINALITY_PRIVATE_QUORUM_RANK = 10;
+static const unsigned int FINALITY_PRIVATE_MEMPOOL_EPOCH_VOTES = 192;
+static const int FINALITY_PRIVATE_PEER_EPOCH_VOTES = 16;
+static const int FINALITY_PRIVATE_FVOTE_DROP_LIMIT = 64;
 
 enum FinalityEnvelopeDecodeResult
 {
@@ -1359,6 +1397,7 @@ public:
         nFinalitySummaryDirtyFromEpoch = -1;
         fPendingCertsNeedRecheck = false;
         nPendingCertsDisconnects = 0;
+        nNoteVotePruneFloor = -1;
     }
 
     /** Add a vote to the tracker. Returns true if vote was accepted. */
@@ -1438,6 +1477,9 @@ public:
     /** Stake-quorum reference for nEpoch: max of the prior FINALITY_QUORUM_LOOKBACK_EPOCHS
      *  epochs' connected transparent weight (or voter units, fCount). 0 before the fork. */
     int64_t GetFinalityQuorumReference(int nEpoch, bool fCount) const;
+    /** One epoch's count-quorum input: transparent voter units plus counted notes, or
+     *  counted notes alone for a private epoch. */
+    int64_t GetFinalityCountQuorumValue(int nEpoch) const;
     /** Enforce the Boundary-A epoch-wide vote bound required by the canonical
      *  certificate's exact nullifier list. */
     bool CheckCanonicalVoteSetCapacity(
@@ -1501,8 +1543,17 @@ public:
     /** Note votes an epoch's tally may count: the tags that resolved to exactly one
      *  identity. Equivocated tags are deliberately absent, so certificate coverage and
      *  connect-time agree on one set. */
-    std::vector<CNoteFinalityVote> GetCountedEpochNoteVotes(int nEpoch) const;
+    std::vector<CNoteFinalityVote> GetCountedEpochNoteVotes(int nEpoch,
+                                                            bool* pfMissingBody = NULL) const;
     int GetEpochNoteVoteCount(int nEpoch) const;
+    /** Counted (tag -> vote hash) view of one epoch; tests compare it across rebuilds. */
+    std::map<uint256, uint256> GetCountedEpochNoteVoteView(int nEpoch) const;
+    /** Drop note-vote bodies, compact records and carrier entries of epochs below
+     *  nFloorEpoch; per-epoch counts are kept. Returns the epochs pruned. */
+    int PruneConnectedNoteVotes(CTxDB& txdb, int nFloorEpoch);
+    /** min(epoch finalized by the tip's epoch-state record, tip epoch - 30) - 1. */
+    static int GetNoteVotePruneFloor(CTxDB& txdb, int nTipHeight);
+    int GetNoteVotePruneFloorApplied() const;
     int GetEpochEquivocatedNoteVoteCount(int nEpoch) const;
     /** Transparent-lane nullifiers offered with a block other than the held vote's.
      *  Observability only; never read by consensus. */
@@ -1569,6 +1620,8 @@ public:
 
     /** Get votes for a given epoch */
     std::vector<CFinalityVote> GetEpochVotes(int nEpoch) const;
+    /** Key IDs of every connected transparent vote. */
+    void GetConnectedVoteKeyIDs(std::set<CKeyID>& setOut) const;
     /** Relayed votes for nEpoch not yet carried by a connected block. */
     std::vector<CFinalityVote> GetPendingVotes(int nEpoch) const;
     /** Connected (on-chain) votes for an epoch, EXCLUDING node-local pending relay
@@ -1618,6 +1671,12 @@ public:
         return nConsecutiveHardEpochs;
     }
 
+    int GetLastHardEpoch() const
+    {
+        LOCK(cs_finality);
+        return nLastHardEpoch;
+    }
+
     /** Prune old relay/automation objects. Connected carrier-backed state is
      *  retained because this locally scheduled call must not change consensus
      *  validation or reorg behavior. */
@@ -1659,6 +1718,19 @@ private:
     std::map<uint256, std::vector<uint256>> mapBlockConnectedNoteVotes;
     std::map<int, std::map<uint256, uint256>> mapEpochCountedNoteVotes;   // epoch -> tag -> vote hash
     std::map<int, std::set<uint256>> mapEpochEquivocatedNoteVotes;
+    // Everything counting, the root and the caps read; bodies are only for certificates.
+    struct CNoteVoteCompact
+    {
+        int nEpoch;
+        uint256 tag;
+        uint256 identity;
+        uint256 hashBoundary;
+    };
+    std::map<uint256, CNoteVoteCompact> mapNoteVoteCompact;              // vote hash -> record
+    std::map<int, std::set<uint256>> mapEpochNoteCarriers;              // epoch -> carriers
+    std::map<int, int> mapEpochNoteVoteCounts;                          // kept below the prune floor
+    int nNoteVotePruneFloor;
+    void IndexNoteVoteCompact(const uint256& hashVote, const CNoteFinalityVote& vote);
     // Transparent nullifiers seen with a conflicting block. Observability only.
     std::map<int, std::set<uint256>> mapEpochEquivocatedVoteNullifiers;
     void RecordConflictingNullifierVote(const CFinalityVote& vote);
@@ -1705,9 +1777,11 @@ private:
      *  prefix makes ordinary connect/disconnect work bounded by the affected
      *  finality window instead of total chain history. cs_finality must be held. */
     bool RecomputeFinalityStateFromEpoch(int nRequestedEpoch);
-    /** Rebuild the counted/equivocated view of every epoch the carrier index touches.
+    /** Rebuild the counted/equivocated view of one epoch from its carriers.
      *  cs_finality must be held. */
-    void RecomputeNoteVoteCounting();
+    void RecomputeNoteVoteCountingForEpoch(int nEpoch);
+    /** Full rebuild from the carrier index (startup). cs_finality must be held. */
+    void RecomputeNoteVoteCountingAll();
 };
 
 

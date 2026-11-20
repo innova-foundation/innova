@@ -771,7 +771,10 @@ std::string HelpMessage()
         "  -torbridge=<line>      " + _("Reach the tor network through this bridge, e.g. \"obfs4 <ip:port> <fingerprint> cert=... iat-mode=0\"; may be given more than once (default: connect directly)") + "\n" +
         "  -staking               " + _("Stake your coins to support network and gain reward (default: 1)") + "\n" +
         "  -stakingmode=<mode>    " + _("Staking mode: transparent or cold; legacy nullstake/coldprivate are regtest-only pending privacy vNext (default: transparent)") + "\n" +
-        "  -finalityvotemode=<m>  " + _("Post-DAG finality voting lane, one per node: transparent (identity vote, the only lane the deterministic tally counts) or note (anonymous note vote only, needs transparent voters elsewhere); auto selects transparent; legacy nullstake modes are regtest-only pending privacy vNext (default: auto)") + "\n" +
+        "  -finalityvotemode=<m>  " + _("Finality voting lane, one per node per epoch. auto: transparent vote before the private-finality fork, then a note vote with a designated note only; note: note vote with any eligible note; transparent: transparent vote before the fork and no vote after it; nullstake modes act as note after the fork (default: auto)") + "\n" +
+        "  -finalityprovision=<n> " + _("Consent to provisioning a designated finality vote note from one transparent address; shielding is one-way (default: 0)") + "\n" +
+        "  -finalityvoteanynote=<n> " + _("Treat every eligible note as designated for finality voting under auto (default: 0)") + "\n" +
+        "  -regtestvotenotedelay=<n> " + _("Regtest only: first-vote delay, in epochs, of self-shielded notes") + "\n" +
         "  -finalitytallymode=<m> " + _("Hidden finality tally mode: off, committee, auto (default: off)") + "\n" +
         "  -finalitytallypubkey=<key> " + _("Advertise a finality tally committee public key") + "\n" +
         "  -finalitytallyprivkey=<key> " + _("Enable local finality tally share handling with a private key") + "\n" +
@@ -874,6 +877,7 @@ std::string HelpMessage()
         "  -regtestiv5notevote=<n>  " + _("Regtest only: IV5 note-weighted finality voting activation height") + "\n" +
         "  -regtestmergeset=<n>     " + _("Regtest only: mergeset acceptance activation height (an epoch's first height)") + "\n" +
         "  -regtestcnpayee=<n>     " + _("Regtest only: deterministic CN payee activation height (default: 711)") + "\n" +
+        "  -regtestprivatefinality=<n> " + _("Regtest only: private finality activation height; epochs opening at or above it count note votes only (default: unset)") + "\n" +
         "  -regtestcnpayeedropundo=<n> " + _("Regtest only: drop the newest <n> CN payee undo records at startup (state too with -regtestcnpayeedropstate)") + "\n" +
         "  -regtestmigration=<n>    " + _("Regtest only: fee-exempt migration activation height") + "\n" +
         "  -mergesetpayee=<address> " + _("Address a merged copy of this node's blocks is paid to (default: the block's payout)") + "\n" +
@@ -1350,6 +1354,69 @@ static bool ReplayFail(const std::string& strMsg)
     return false;
 }
 
+// Restores the DAG prune boundary and block order loaded with the index. Safe to repeat.
+static void RestoreDAGStateAtStartup()
+{
+    if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
+    {
+        // Check for clean height; use incremental rebuild if available
+        // Also restore nPrunedBelowHeight for GetBlueSet boundary detection
+        CTxDB txdbDAGInit;
+        int nDAGPruneBelow = -1;
+        if (txdbDAGInit.ReadDAGPruneBoundary(nDAGPruneBelow) && nDAGPruneBelow > 0)
+            g_dagManager.SetPrunedBelowHeight(nDAGPruneBelow);
+        int nDAGCleanHeight = -1;
+        if (!txdbDAGInit.ReadDAGCleanHeight(nDAGCleanHeight))
+            nDAGCleanHeight = -1;
+        // A vertex LoadDAGLinks rebuilt from disk carries no order fields, and the
+        // incremental rebuild recolours only blocks above its floor.
+        const std::vector<uint256> vRebuilt = g_dagManager.GetRebuiltVertices();
+        const int nMinRebuilt = g_dagManager.GetMinRebuiltVertexHeight();
+        if (nMinRebuilt >= 0 && nMinRebuilt - 1 < nDAGCleanHeight)
+            nDAGCleanHeight = nMinRebuilt - 1;
+        g_dagManager.SetOrderCleanHeight(nDAGCleanHeight);
+        if (nDAGCleanHeight > 0)
+        {
+            printf("IDAG: Found DAG clean height %d, using incremental rebuild\n", nDAGCleanHeight);
+            g_dagManager.RebuildDAGOrderIncremental(nDAGCleanHeight);
+        }
+        else if (!g_dagManager.GetDAGTips().empty())
+        {
+            printf("IDAG: No clean height found, full DAG rebuild\n");
+            g_dagManager.RebuildDAGOrder();
+        }
+        // The lowered floor recoloured every vertex above it, not only the rebuilt ones;
+        // the next start trusts records at or below its own clean height as persisted, so
+        // the whole window is written back, or a restart would disagree with this start.
+        if (!vRebuilt.empty())
+        {
+            const std::vector<uint256> vWindow = g_dagManager.GetVerticesAbove(nDAGCleanHeight);
+            CTxDB txdbRebuilt;
+            bool fOK = txdbRebuilt.TxnBegin();
+            for (size_t i = 0; fOK && i < vWindow.size(); i++)
+                fOK = g_dagManager.WriteDAGLinks(txdbRebuilt, vWindow[i]);
+            if (fOK)
+                fOK = txdbRebuilt.TxnCommit();
+            else
+                txdbRebuilt.TxnAbort();
+            printf("IDAG: persisted %d rebuilt DAG vertices and the %d recoloured above height %d%s\n",
+                   (int)vRebuilt.size(), (int)vWindow.size(), nDAGCleanHeight,
+                   fOK ? "" : " FAILED; they will be rebuilt at the next start");
+        }
+
+        std::vector<uint256> vTips = g_dagManager.GetDAGTips();
+        printf("IDAG: DAG active at height %d, %d tips, %d entries\n",
+               pindexBest->nHeight, (int)vTips.size(), g_dagManager.GetDAGEntryCount());
+
+        // DAGKNIGHT status
+        if (pindexBest->nHeight >= FORK_HEIGHT_DAGKNIGHT)
+            printf("IDAG Phase 4: DAGKNIGHT adaptive ordering active (no fixed k)\n");
+        else
+            printf("IDAG: GHOSTDAG ordering active (k=%d), DAGKNIGHT activates at height %d\n",
+                   GHOSTDAG_K, FORK_HEIGHT_DAGKNIGHT);
+    }
+}
+
 bool AppInit2()
 {
     // ********************************************************* Step 1: setup
@@ -1626,6 +1693,24 @@ bool AppInit2()
         if (nF < FORK_HEIGHT_DAG || nF > (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
             return InitError(_("-regtestcnpayee is out of range"));
         nRegtestCNPayeeHeight = (int)nF;
+    }
+
+    if (mapArgs.count("-regtestprivatefinality"))
+    {
+        if (!fRegTest)
+            return InitError(_("-regtestprivatefinality requires -regtest"));
+        const int64_t nF = GetArg("-regtestprivatefinality", (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET);
+        if (nF < 1 || nF > (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
+            return InitError(_("-regtestprivatefinality is out of range"));
+        nRegtestPrivateFinalityHeight = (int)nF;
+    }
+    {
+        const std::string strPF = CheckPrivateFinalityForkConfig();
+        if (!strPF.empty())
+            return InitError(strprintf(_("Private finality configuration: %s"), strPF.c_str()));
+        if (IsPrivateFinalityConfigured())
+            printf("Private finality fork height: %d (first private epoch %d)\n",
+                   FORK_HEIGHT_PRIVATE_FINALITY, GetFirstPrivateFinalityEpoch());
     }
 
     if (mapArgs.count("-regtestmigration"))
@@ -1906,17 +1991,27 @@ bool AppInit2()
     }
 
     {
-        // One node, one lane: an identity vote and an anonymous note vote emitted from
-        // the same node link the tag to the wallet on any single connection.
+        // One node, one lane per epoch: an identity vote and an anonymous note vote emitted
+        // from the same node link the tag to the wallet on any single connection.
+        const std::string strMode = GetConfiguredFinalityVoteMode();
         if (GetConfiguredFinalityVoteLane() == FINALITY_VOTE_LANE_ANONYMOUS)
-            printf("Finality vote lane: anonymous. This node casts no transparent finality "
-                   "vote, and the deterministic tally counts transparent voters only, so "
-                   "HARD finality needs at least %d of them elsewhere on the network.\n",
-                   FINALITY_MIN_VOTERS);
+            printf("Finality vote lane: anonymous (note vote, mode %s).\n", strMode.c_str());
         else
-            printf("Finality vote lane: identity (transparent). Anonymous note voting is "
-                   "never implicit: it needs -finalityvotemode=note on a node that casts "
-                   "no transparent vote.\n");
+            printf("Finality vote lane: identity (transparent, mode %s).\n", strMode.c_str());
+        if (IsPrivateFinalityConfigured())
+        {
+            printf("Transparent finality voting is retired from block %d (first private epoch "
+                   "%d); from then only note votes count.\n",
+                   (int)GetEpochBoundaryHeight64(GetFirstPrivateFinalityEpoch()),
+                   GetFirstPrivateFinalityEpoch());
+            if (strMode == "transparent")
+                printf("WARNING: -finalityvotemode=transparent casts no finality vote after "
+                       "block %d; use auto or note to keep voting.\n",
+                       (int)GetEpochBoundaryHeight64(GetFirstPrivateFinalityEpoch()));
+            else if (strMode == "auto")
+                printf("Under auto this node votes after the fork only with a note designated "
+                       "for voting (finalityprovision / finalityvotenote).\n");
+        }
     }
 
     {
@@ -2507,6 +2602,36 @@ bool AppInit2()
                 "The chain database is incomplete or inconsistent; preserve "
                 "wallet.dat and resync."),
                 strPrivacyVNextError.c_str()));
+    }
+
+    // A datadir an older binary carried past the 5.2.0.5 fork is rewound below it.
+    if (!fBlockDataRepair)
+    {
+        bool fLateUpgrade = false;
+        {
+            CTxDB txdbLateUpgrade("r");
+            fLateUpgrade = IsRules5205LateUpgradePending(txdbLateUpgrade);
+        }
+        if (fLateUpgrade)
+        {
+            // The reconnect runs ConnectBlock, which needs the ZK context and the DAG state.
+            if (!CZKContext::Initialize())
+                return InitError(_("Failed to initialize the zero-knowledge proof context for the 5.2.0.5 upgrade."));
+            RestoreDAGStateAtStartup();
+            std::string strLateUpgradeError;
+            if (!ApplyRules5205LateUpgrade(strLateUpgradeError))
+            {
+                if (pindexBest && pindexBest->nHeight < GetRules5205Height())
+                    return InitError(strprintf(_(
+                        "This chain database was rewound below the 5.2.0.5 fork, but reconnecting "
+                        "past it failed (%s). Restart the node; it syncs the rest from peers."),
+                        strLateUpgradeError.c_str()));
+                return InitError(strprintf(_(
+                    "This chain database was synced past the 5.2.0.5 fork by an older version and "
+                    "could not be rewound (%s). Restart with -reindex."),
+                    strLateUpgradeError.c_str()));
+            }
+        }
     }
 
     // Validate and backfill the missing auxiliary records for the 16 shielded genesis decoys
@@ -3173,64 +3298,7 @@ bool AppInit2()
 
     // DAG manager initialized via global constructor
     // Links loaded during LoadBlockIndex() in txdb-leveldb.cpp
-    if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
-    {
-        // Check for clean height; use incremental rebuild if available
-        // Also restore nPrunedBelowHeight for GetBlueSet boundary detection
-        CTxDB txdbDAGInit;
-        int nDAGPruneBelow = -1;
-        if (txdbDAGInit.ReadDAGPruneBoundary(nDAGPruneBelow) && nDAGPruneBelow > 0)
-            g_dagManager.SetPrunedBelowHeight(nDAGPruneBelow);
-        int nDAGCleanHeight = -1;
-        if (!txdbDAGInit.ReadDAGCleanHeight(nDAGCleanHeight))
-            nDAGCleanHeight = -1;
-        // A vertex LoadDAGLinks rebuilt from disk carries no order fields, and the
-        // incremental rebuild recolours only blocks above its floor.
-        const std::vector<uint256> vRebuilt = g_dagManager.GetRebuiltVertices();
-        const int nMinRebuilt = g_dagManager.GetMinRebuiltVertexHeight();
-        if (nMinRebuilt >= 0 && nMinRebuilt - 1 < nDAGCleanHeight)
-            nDAGCleanHeight = nMinRebuilt - 1;
-        g_dagManager.SetOrderCleanHeight(nDAGCleanHeight);
-        if (nDAGCleanHeight > 0)
-        {
-            printf("IDAG: Found DAG clean height %d, using incremental rebuild\n", nDAGCleanHeight);
-            g_dagManager.RebuildDAGOrderIncremental(nDAGCleanHeight);
-        }
-        else if (!g_dagManager.GetDAGTips().empty())
-        {
-            printf("IDAG: No clean height found, full DAG rebuild\n");
-            g_dagManager.RebuildDAGOrder();
-        }
-        // The lowered floor recoloured every vertex above it, not only the rebuilt ones;
-        // the next start trusts records at or below its own clean height as persisted, so
-        // the whole window is written back, or a restart would disagree with this start.
-        if (!vRebuilt.empty())
-        {
-            const std::vector<uint256> vWindow = g_dagManager.GetVerticesAbove(nDAGCleanHeight);
-            CTxDB txdbRebuilt;
-            bool fOK = txdbRebuilt.TxnBegin();
-            for (size_t i = 0; fOK && i < vWindow.size(); i++)
-                fOK = g_dagManager.WriteDAGLinks(txdbRebuilt, vWindow[i]);
-            if (fOK)
-                fOK = txdbRebuilt.TxnCommit();
-            else
-                txdbRebuilt.TxnAbort();
-            printf("IDAG: persisted %d rebuilt DAG vertices and the %d recoloured above height %d%s\n",
-                   (int)vRebuilt.size(), (int)vWindow.size(), nDAGCleanHeight,
-                   fOK ? "" : " FAILED; they will be rebuilt at the next start");
-        }
-
-        std::vector<uint256> vTips = g_dagManager.GetDAGTips();
-        printf("IDAG: DAG active at height %d, %d tips, %d entries\n",
-               pindexBest->nHeight, (int)vTips.size(), g_dagManager.GetDAGEntryCount());
-
-        // DAGKNIGHT status
-        if (pindexBest->nHeight >= FORK_HEIGHT_DAGKNIGHT)
-            printf("IDAG Phase 4: DAGKNIGHT adaptive ordering active (no fixed k)\n");
-        else
-            printf("IDAG: GHOSTDAG ordering active (k=%d), DAGKNIGHT activates at height %d\n",
-                   GHOSTDAG_K, FORK_HEIGHT_DAGKNIGHT);
-    }
+    RestoreDAGStateAtStartup();
 
     // ------------------------------------------------------------------------------------------------
     // Epoch-state upgrade-safety guard (fail-closed). A binary that ACTIVATES the deterministic epoch
@@ -3306,11 +3374,22 @@ bool AppInit2()
     // Closes a recorded IV5 scan gap once a seed exists. The unlock path must not: it runs
     // under cs_main and cs_wallet.
     NewThread(ThreadPrivacyVNextScanGapCloser, NULL);
+    if (pwalletMain)
+    {
+        if (GetBoolArg("-finalityprovision", false) && !pwalletMain->GetVoteProvisionState().fConsent)
+        {
+            std::string strProvisionError;
+            if (!pwalletMain->SetVoteProvisionConsent(true, "", 0, strProvisionError))
+                printf("-finalityprovision: %s\n", strProvisionError.c_str());
+        }
+        NewThread(ThreadVoteProvisioner, NULL);
+    }
     // Re-proves the payloads assume-valid skipped, so a node that synced fast does not
     // trust this binary's assertion forever.
     NewThread(ThreadPrivacyVNextBackgroundVerify, NULL);
-    if (!GetBoolArg("-nofinalityvoting", false))
-        NewThread(ThreadFinalityVoter, NULL);
+    LoadFinalityVoteLaneHistory();
+    // Also prunes tracker state once per epoch, so it runs with voting disabled too.
+    NewThread(ThreadFinalityVoter, NULL);
     {
         std::string strMixError;
         if (!StartMixService(pwalletMain, strMixError))

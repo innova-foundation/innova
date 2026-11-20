@@ -166,6 +166,10 @@ CBlockRewardSummary GetBlockRewardSummary(int nHeight, const CBlockIndex* pindex
     const int64_t nBlocksPerDay = (summary.nTargetSpacing > 0)
                                       ? SECONDS_PER_DAY / summary.nTargetSpacing : 0;
     summary.nPerDay = summary.nSubsidy * nBlocksPerDay;
+    // From the private-finality fork the unclaimed part of the reserve is never minted.
+    summary.fFinalityReserveUpTo = summary.fPostDag &&
+        IsPrivateFinalityActiveForEpoch(GetEpochForHeight(nHeight));
+    summary.nIssuedToDate = pindexPrev ? pindexPrev->nMoneySupply : -1;
 
     return summary;
 }
@@ -175,6 +179,12 @@ std::string FormatBlockRewardPerBlock(const CBlockRewardSummary& summary)
     std::string str = FormatMoney(summary.nSubsidy) + " INN per block";
     if (summary.nPerDay > 0)
         str += " (~" + FormatMoney(summary.nPerDay) + " INN/day)";
+    if (summary.fFinalityReserveUpTo)
+    {
+        str += ", at most: the finality reserve is paid only to counted votes";
+        if (summary.nIssuedToDate >= 0)
+            str += "; issued " + FormatMoney(summary.nIssuedToDate) + " INN";
+    }
     return str;
 }
 

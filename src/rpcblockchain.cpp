@@ -328,6 +328,8 @@ Object blockToJSON(const CBlock& block, const CBlockIndex* blockindex, bool fPri
             certObj.push_back(Pair("tier", FinalityTierName((FinalityTier)cert.nTier)));
             certObj.push_back(Pair("private_weight", cert.HasPrivateWeight()));
             certObj.push_back(Pair("vote_nullifiers", (int)cert.vVoteNullifiers.size()));
+            certObj.push_back(Pair("note_vote_count", (int)cert.nNoteVoteCount));
+            certObj.push_back(Pair("note_vote_root", cert.hashNoteVoteRoot.GetHex()));
             certObj.push_back(Pair("curve_root", cert.hashCurveRoot.GetHex()));
             certObj.push_back(Pair("nullifier_root", cert.hashNullifierRoot.GetHex()));
             certObj.push_back(Pair("committee_set_hash", cert.committeeSetHash.GetHex()));
@@ -2020,7 +2022,12 @@ Value getfinalityinfo(const Array& params, bool fHelp)
             "The \"note_votes\" object reports the note-weighted (private) lane:\n"
             "counted/equivocated tags for the current epoch, held and pending\n"
             "votes, and the tally partials seen. Every other vote field on this\n"
-            "call counts transparent-carrier votes only.\n");
+            "call counts transparent-carrier votes only.\n"
+            "From the private-finality fork only note votes count: private_finality_*\n"
+            "fields, the note-vote caps, the count quorum reference and the alerts\n"
+            "certificate_missing_for_epoch, epochs_since_hard and\n"
+            "note_votes_proved_not_connected describe that lane. transparent_votes,\n"
+            "private_votes and pending_rewards read 0 for private epochs.\n");
 
     Object result;
 
@@ -2132,7 +2139,8 @@ Value getfinalityinfo(const Array& params, bool fHelp)
         voters.push_back(CBitcoinAddress(keyID).ToString());
     result.push_back(Pair("voters", voters));
     result.push_back(Pair("pending_votes", g_finalityTracker.GetPendingVoteCount()));
-    result.push_back(Pair("pending_rewards", FormatMoney(g_finalityTracker.GetPendingRewardTotal())));
+    result.push_back(Pair("pending_rewards", FormatMoney(IsPrivateFinalityActiveForEpoch(nCurrentEpoch)
+                                                         ? 0 : g_finalityTracker.GetPendingRewardTotal())));
     result.push_back(Pair("money_supply", FormatMoney(nSupply)));
     result.push_back(Pair("candidate_build_identifier", FormatFullVersion()));
     result.push_back(Pair("boundary_a_activation_height", FORK_HEIGHT_BOUNDARY_A));
@@ -2215,7 +2223,56 @@ Value getfinalityinfo(const Array& params, bool fHelp)
     // Finality tier info
     result.push_back(Pair("finality_tier", FinalityTierName(tier)));
     result.push_back(Pair("consecutive_hard_epochs", g_finalityTracker.GetConsecutiveHardEpochCount()));
-    result.push_back(Pair("finality_model", std::string("active-epoch-committed-weight")));
+    const bool fPrivateEpochNow = IsPrivateFinalityActiveForEpoch(nCurrentEpoch);
+    result.push_back(Pair("finality_model", fPrivateEpochNow
+                          ? std::string("note-count")
+                          : std::string("active-epoch-committed-weight")));
+    {
+        const int nFirstPrivate = GetFirstPrivateFinalityEpoch();
+        result.push_back(Pair("private_finality_height", IsPrivateFinalityConfigured()
+                              ? FORK_HEIGHT_PRIVATE_FINALITY : -1));
+        result.push_back(Pair("private_finality_first_epoch", nFirstPrivate));
+        result.push_back(Pair("private_finality_first_boundary", nFirstPrivate >= 0
+                              ? (int64_t)GetEpochBoundaryHeight64(nFirstPrivate) : (int64_t)-1));
+        result.push_back(Pair("private_finality_active", fPrivateEpochNow));
+        result.push_back(Pair("current_epoch_note_votes",
+                              g_finalityTracker.GetEpochNoteVoteCount(nCurrentEpoch)));
+        result.push_back(Pair("note_vote_epoch_cap", (int)FINALITY_MAX_EPOCH_NOTE_VOTES));
+        result.push_back(Pair("note_vote_block_cap", GetFinalityMaxBlockNoteVotes(nCurrentEpoch)));
+        result.push_back(Pair("quorum_reference_count",
+                              g_finalityTracker.GetFinalityQuorumReference(nCurrentEpoch, true)));
+        // The previous epoch's certificate can only be carried in its own epoch.
+        bool fCertMissing = false;
+        const int nPrevEpoch = nCurrentEpoch - 1;
+        if (nPrevEpoch >= 0 && IsPrivateFinalityActiveForEpoch(nPrevEpoch))
+            fCertMissing = g_finalityTracker.GetEpochTallyCertificates(nPrevEpoch).empty();
+        result.push_back(Pair("certificate_missing_for_epoch", fCertMissing ? nPrevEpoch : -1));
+        const int nLastHard = g_finalityTracker.GetLastHardEpoch();
+        result.push_back(Pair("epochs_since_hard", nLastHard >= 0 ? nCurrentEpoch - nLastHard : -1));
+        bool fProvedNotConnected = false;
+        const int nOwnEpoch = GetOwnNoteVoteEpoch();
+        if (nOwnEpoch >= 0 && IsPrivateFinalityActiveForEpoch(nOwnEpoch) &&
+            nCurrentHeight >= (int)GetEpochBoundaryHeight64(nOwnEpoch) + FINALITY_NOTE_VOTE_INCLUSION_WINDOW)
+        {
+            CTxDB txdbOwn("r");
+            CPrivacyVNextNullifierSpent spent;
+            fProvedNotConnected = txdbOwn.ReadPrivacyVNextNullifierStatus(
+                GetOwnNoteVoteKeyImage(), spent) == TXDB_READ_NOT_FOUND;
+        }
+        result.push_back(Pair("note_votes_proved_not_connected", fProvedNotConnected));
+        Object lane;
+        const std::string strMode = GetConfiguredFinalityVoteMode();
+        auto laneName = [](FinalityVoteLane l) -> std::string {
+            return l == FINALITY_VOTE_LANE_ANONYMOUS ? "anonymous"
+                 : (l == FINALITY_VOTE_LANE_IDENTITY ? "identity" : "none");
+        };
+        lane.push_back(Pair("configured", strMode));
+        lane.push_back(Pair("effective_next_epoch",
+                            laneName(GetFinalityVoteLaneForEpoch(strMode, GetEpochForHeight(nCurrentHeight + 1)))));
+        lane.push_back(Pair("latched", laneName(GetEmittedFinalityVoteLane())));
+        lane.push_back(Pair("latched_epoch", GetEmittedFinalityVoteEpoch()));
+        result.push_back(Pair("vote_lane", lane));
+    }
     result.push_back(Pair("absolute_stake_floor", false));
     result.push_back(Pair("private_finality_mode", fBoundaryBActive
                           ? std::string("privacy_vnext")

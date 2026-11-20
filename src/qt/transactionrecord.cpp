@@ -82,7 +82,8 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const CWallet *
                 {
                     // Generated (proof-of-work)
                     sub.type = TransactionRecord::Generated;
-                    if (nOut > 0 && nCoinbaseHeight > 0 && IsFinalitySettlementHeight(nCoinbaseHeight))
+                    if (nOut > 0 && nCoinbaseHeight > 0 && IsFinalitySettlementHeight(nCoinbaseHeight) &&
+                        !IsPrivateFinalityActiveForEpoch(GetEpochForHeight(nCoinbaseHeight)))
                         sub.type = TransactionRecord::FinalityReward;
                 }
                 if (wtx.IsCoinStake())

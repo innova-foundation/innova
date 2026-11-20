@@ -500,6 +500,44 @@ public:
                                     std::make_pair(txhash, nOutputIndex)));
     }
 
+    // Finality vote-note policy.
+    bool WriteVoteNoteDesignation(const uint256& txhash, uint32_t nIndex)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("iv5vdesig"), std::make_pair(txhash, nIndex)),
+                     (char)1, true);
+    }
+
+    bool EraseVoteNoteDesignation(const uint256& txhash, uint32_t nIndex)
+    {
+        nWalletDBUpdated++;
+        return Erase(std::make_pair(std::string("iv5vdesig"), std::make_pair(txhash, nIndex)));
+    }
+
+    bool WriteVoteNoteDesignatedVoteTx(const uint256& txid)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("iv5vdvtx"), txid), (char)1, true);
+    }
+
+    bool WriteVoteProvisionShield(const uint256& txid, int64_t nVoteNote)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("iv5vprovtx"), txid), nVoteNote, true);
+    }
+
+    bool WriteVoteNoteDelay(const uint256& txid, int nEpochs)
+    {
+        nWalletDBUpdated++;
+        return Write(std::make_pair(std::string("iv5vdelay"), txid), nEpochs, true);
+    }
+
+    bool WriteVoteProvisionState(const CVoteProvisionState& state)
+    {
+        nWalletDBUpdated++;
+        return Write(std::string("iv5vprov"), state, true);
+    }
+
     // Keyed by key image: that is what the chain watches and what a spend consumes, so
     // the record and the exclusion it drives cannot drift apart.
     bool WritePrivacyVNextCollateral(

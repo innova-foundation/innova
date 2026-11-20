@@ -60,6 +60,8 @@ struct CBlockRewardSummary
     int64_t nCollateralnode;
     int64_t nFinalityReserve;
     int64_t nPerDay;            // nSubsidy over one day at nHeight's spacing
+    bool fFinalityReserveUpTo;  // private finality: only counted note votes mint the reserve
+    int64_t nIssuedToDate;      // money supply at pindexPrev; -1 when unknown
 };
 
 /** Evaluate the schedule at nHeight. pindexPrev is the parent of the block at

@@ -86,11 +86,16 @@ bool LoadPrivacyVNextNoteVoteAnchor(CTxDB& txdb,
 
 // Build this node's vote for the epoch `pEpochBlock` opens and hand it to the mempool.
 // `nIncludingHeight` is the connect height. Inert while FORK_HEIGHT_IV5_NOTE_VOTE is unset.
+// fDesignatedOnly: vote only with a note designated for voting (auto mode).
 bool ProducePrivacyVNextNoteVote(CTxDB& txdb,
                                  const CBlockIndex* pEpochBlock,
                                  int nIncludingHeight,
                                  uint256& keyImageOut,
-                                 std::string& strErrorOut);
+                                 std::string& strErrorOut,
+                                 bool fDesignatedOnly = false);
+
+// Its own randomized timer, never on the vote paths.
+void ThreadVoteProvisioner(void* parg);
 
 class CWalletTx;
 class CReserveKey;
@@ -295,6 +300,7 @@ struct SPVUtxo
  * and provides the ability to create new transactions.
  */
 class CPrivacyVNextSpendClaim;
+
 
 class CWallet : public CCryptoKeyStore
 {
@@ -502,6 +508,39 @@ public:
                                       const CBlockIndex* pindex,
                                       std::set<uint256>& setOut,
                                       std::string& strErrorOut);
+    // Finality vote-note policy, under cs_shielded. Under -finalityvotemode=auto a private
+    // epoch votes only with a designated note: one provisioning made, one a designated
+    // note's vote reissued, or one the operator marked.
+    std::set<std::pair<uint256, uint32_t> > setVoteNoteDesignated;   // outpoint
+    std::set<uint256> setVoteNoteDesignatedVoteTxs;                  // reissues of designated notes
+    std::map<uint256, int64_t> mapVoteProvisionShields;              // shield txid -> vote-note value
+    std::map<uint256, int> mapVoteNoteDelayEpochs;                   // self-shield txid -> delay
+    CVoteProvisionState voteProvision;
+    bool IsVoteNoteDesignated(const CPrivacyVNextWalletNote& note) const;
+    /** First height the note may vote at under the self-shield delay; 0 for none. */
+    int GetVoteNoteEarliestHeight(const CPrivacyVNextWalletNote& note) const;
+    bool SetVoteNoteDesignation(const uint256& txhash, uint32_t nIndex, bool fDesignate,
+                                std::string& strErrorOut);
+    void RecordSelfShieldVoteDelay(const uint256& txid);
+    void RecordDesignatedVoteReissue(const uint256& txidVote);
+    /** Owned designated notes at or above nFloor: unspent (incl. pending and delayed) plus
+     *  designated votes in flight. nEligibleNow: votable at nHeight; nDelayRemaining: the
+     *  shortest remaining delay, in blocks. */
+    int CountOwnedDesignatedVoteNotes(int64_t nFloor, int nHeight, int& nEligibleNow,
+                                      int& nDelayRemaining) const;
+    bool SetVoteProvisionConsent(bool fConsent, const std::string& strFromAddress,
+                                 int64_t nAmount, std::string& strErrorOut);
+    CVoteProvisionState GetVoteProvisionState() const;
+    /** Shield one transparent address's minimal UTXO subset into a designated vote note
+     *  floor x (1 + U[0.05, 0.5]) plus a shielded remainder; no transparent change. */
+    bool BuildVoteProvisionShield(const std::string& strFromAddress, int64_t nInputCap,
+                                  bool fCommit, CWalletTx& wtxNew, int64_t& nVoteNoteOut,
+                                  std::string& strWarningOut, std::string& strErrorOut);
+    /** Persist the in-progress record, then broadcast a built provisioning shield. */
+    bool CommitVoteProvisionShield(CWalletTx& wtx, int64_t nVoteNote, std::string& strErrorOut);
+    /** One provisioning attempt if consent, state and timing allow. */
+    bool MaybeProvisionVoteNote(bool fIgnoreSpacing, std::string& strStatusOut);
+
     // Collateral attestations this wallet owns, keyed by the key image the chain
     // watches. Presence is the note-exclusion lock; nothing else records it.
     std::map<uint256, CPrivacyVNextCollateralRegistration> mapPrivacyVNextCollateral;
@@ -658,7 +697,9 @@ public:
         CPrivacyVNextWalletNote& noteOut,
         std::vector<unsigned char>& vchWitnessRecordOut,
         std::string& strErrorOut,
-        CPrivacyVNextSpendClaim* pClaim = NULL) const;
+        CPrivacyVNextSpendClaim* pClaim = NULL,
+        bool fDesignatedOnly = false,
+        bool fApplyVoteDelay = false) const;
 
     std::map<uint256, CColdStakeDelegation> mapColdStakeDelegations;  // hashOwner -> delegation
     bool AddColdStakeDelegation(const CColdStakeDelegation& deleg);
@@ -1024,7 +1065,8 @@ public:
         bool fCommit,
         CWalletTx& wtxNew,
         uint256& keyImageOut,
-        std::string& strErrorOut);
+        std::string& strErrorOut,
+        bool fDesignatedOnly = false);
 
     // A data stamp on a pool-funded spend; nothing crosses the transparent boundary. The one
     // zero-value output must be TX_NULL_DATA or a mix rendezvous record.

@@ -785,6 +785,16 @@ public:
     bool WriteFinalityConnectedNoteVoteBlock(const uint256& hashBlock, const std::vector<uint256>& vVoteHashes);
     bool EraseFinalityConnectedNoteVoteBlock(const uint256& hashBlock);
     bool IterateFinalityConnectedNoteVoteBlocks(std::map<uint256, std::vector<uint256> >& mapOut);
+    // Set once this binary has connected a block at or above the 5.2.0.5 fork.
+    bool WriteRules5205Marker();
+    bool HaveRules5205Marker();
+    // This node's last pre-fork identity-lane vote epoch and its first note-vote epoch.
+    bool WriteFinalityLaneHistory(int nIdentityEpoch, int nSkipUntilEpoch);
+    bool ReadFinalityLaneHistory(int& nIdentityEpoch, int& nSkipUntilEpoch);
+    // Counted note votes of an epoch whose vote bodies were pruned.
+    bool WriteNoteVoteEpochCount(int nEpoch, int nCount);
+    bool EraseNoteVoteEpochCount(int nEpoch);
+    bool IterateNoteVoteEpochCounts(std::map<int, int>& mapOut);
     bool WriteFinalityConnectedShareBlock(const uint256& hashBlock, const std::vector<uint256>& vShareHashes);
     bool EraseFinalityConnectedShareBlock(const uint256& hashBlock);
     bool IterateFinalityConnectedShareBlocks(std::map<uint256, std::vector<uint256> >& mapOut);

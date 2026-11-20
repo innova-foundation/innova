@@ -280,6 +280,72 @@ def configured_boundary_b_height(text: str, constants: Mapping[str, str],
     return int_literal(expression, constants)
 
 
+EXPECTED_FIRST_PRIVATE_FINALITY_BOUNDARY = 9_190_140
+
+
+def _last_return(body: str, name: str) -> str:
+    returns = re.findall(r"return\s+([^;]+);", body)
+    if not returns:
+        raise PolicyError("no return path in %s()" % name)
+    return returns[-1].strip()
+
+
+def validate_private_finality_activation(main_h: Path,
+                                         expected_first_boundary: int =
+                                         EXPECTED_FIRST_PRIVATE_FINALITY_BOUNDARY) -> Dict[str, int]:
+    """Mainnet private finality is the 5.2.0.5 fork, sits above note votes and the mergeset
+    fork, and opens its first private epoch at the expected boundary; testnet stays unset."""
+    try:
+        text = main_h.read_text(encoding="utf-8")
+        activation_text = main_h.with_name("v5activation.h").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PolicyError("cannot read activation sources: %s" % exc) from exc
+    constants = source_constants(text)
+    constants.update(source_constants(activation_text))
+    interval = configured_post_dag_epoch_interval(main_h.with_name("finality.h"))
+
+    body = fork_function_body(text, "GetForkHeightPrivateFinality", main_h)
+    if not re.search(r"if\s*\(\s*fRegTest\s*\)\s*return\s+nRegtestPrivateFinalityHeight\s*;", body):
+        raise PolicyError("GetForkHeightPrivateFinality() must read the regtest flag on regtest")
+    if not re.search(r"return\s+fTestNet\s*\?\s*PRIVACY_VNEXT_HEIGHT_UNSET\s*:\s*"
+                     r"MAINNET_FORK_5205_HEIGHT\s*;", body):
+        raise PolicyError("GetForkHeightPrivateFinality() must be unset on testnet and "
+                          "MAINNET_FORK_5205_HEIGHT on mainnet")
+    fork = int_literal("MAINNET_FORK_5205_HEIGHT", constants)
+    mergeset = int_literal("MAINNET_MERGESET_HEIGHT", constants)
+
+    dag_expr = _last_return(fork_function_body(text, "GetForkHeightDAG", main_h), "GetForkHeightDAG")
+    shifted = re.fullmatch(r"ShiftMainnetV5Activation\s*\(\s*([0-9]+)\s*\)", dag_expr)
+    if shifted:
+        dag = int(shifted.group(1)) + int_literal("MAINNET_V5_ACTIVATION_SHIFT", constants)
+    else:
+        dag = int_literal(dag_expr, constants)
+    v3_expr = _last_return(fork_function_body(text, "GetForkHeightEpochStateV3", main_h),
+                           "GetForkHeightEpochStateV3")
+    v3_match = re.fullmatch(r"GetForkHeightDAG\s*\(\s*\)\s*\+\s*([0-9]+)", v3_expr)
+    if not v3_match:
+        raise PolicyError("mainnet GetForkHeightEpochStateV3() is not DAG + offset")
+    boundary_b = dag + int(v3_match.group(1))
+    note_body = fork_function_body(text, "DeriveIV5NoteVoteHeight", main_h)
+    note_match = re.search(r"return\s+nBoundaryBHeight\s*\+\s*([0-9]+)\s*;", note_body)
+    if not note_match:
+        raise PolicyError("DeriveIV5NoteVoteHeight() offset not found")
+    note_vote = boundary_b + int(note_match.group(1))
+
+    if fork < note_vote:
+        raise PolicyError("private finality %d is below the note-vote height %d" % (fork, note_vote))
+    if fork < mergeset:
+        raise PolicyError("private finality %d is below the mergeset height %d" % (fork, mergeset))
+    if fork < dag:
+        raise PolicyError("private finality %d is below the DAG height %d" % (fork, dag))
+    first_boundary = dag + ((fork - dag + interval - 1) // interval) * interval
+    if first_boundary != expected_first_boundary:
+        raise PolicyError("first private-finality boundary is %d, expected %d"
+                          % (first_boundary, expected_first_boundary))
+    return {"private_finality_height": fork, "first_private_boundary": first_boundary,
+            "note_vote_height": note_vote, "mergeset_height": mergeset, "dag_height": dag}
+
+
 def validate_testnet_activation_ladder(main_h: Path) -> Dict[str, int]:
     """Check the compiled testnet v5 ladder against the placement rules that still bind.
 
@@ -1411,7 +1477,44 @@ def validate(main_h: Path,
     }
 
 
+def _selftest_private_finality() -> None:
+    with tempfile.TemporaryDirectory(prefix="innova-pf-policy-") as tmp:
+        src = Path(tmp) / "src"
+        src.mkdir()
+        main_h = src / "main.h"
+        (src / "finality.h").write_text("static const int FINALITY_EPOCH_INTERVAL_POST_DAG = 300;\n",
+                                        encoding="utf-8")
+        (src / "v5activation.h").write_text("static const int MAINNET_V5_ACTIVATION_SHIFT = 350040;\n",
+                                            encoding="utf-8")
+        good = (
+            "static const int MAINNET_MERGESET_HEIGHT = 8547840;\n"
+            "static const int MAINNET_FORK_5205_HEIGHT = 9190000;\n"
+            "inline int GetForkHeightDAG()\n{\n if (fRegTest) return 11;\n"
+            " return ShiftMainnetV5Activation(7801200);\n}\n"
+            "inline int GetForkHeightEpochStateV3()\n{\n return GetForkHeightDAG() + 300;\n}\n"
+            "inline int DeriveIV5NoteVoteHeight(int nBoundaryBHeight)\n{\n"
+            "    return nBoundaryBHeight + 4800;\n}\n"
+            "inline int GetForkHeightPrivateFinality()\n{\n"
+            "    if (fRegTest) return nRegtestPrivateFinalityHeight;\n"
+            "    return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT;\n}\n"
+        )
+        main_h.write_text(good, encoding="utf-8")
+        if validate_private_finality_activation(main_h)["first_private_boundary"] != 9_190_140:
+            raise PolicyError("selftest: private finality boundary")
+        for bad in (good.replace("9190000;", "9190200;"),
+                    good.replace("PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT",
+                                 "MAINNET_FORK_5205_HEIGHT : MAINNET_FORK_5205_HEIGHT"),
+                    good.replace("9190000;", "8000000;")):
+            main_h.write_text(bad, encoding="utf-8")
+            try:
+                validate_private_finality_activation(main_h)
+            except PolicyError:
+                continue
+            raise PolicyError("selftest: a bad private-finality activation passed")
+
+
 def selftest() -> int:
+    _selftest_private_finality()
     with tempfile.TemporaryDirectory(prefix="innova-release-policy-") as tmp:
         workspace = Path(tmp)
         root = workspace / "source"
@@ -2197,9 +2300,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="SHA-256 of the independently reviewed private audit")
     parser.add_argument("--source-root", type=Path, default=Path("."))
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--private-finality-only", action="store_true",
+                        help="Check only the private-finality activation in --main-h")
     args = parser.parse_args(argv)
     if args.selftest:
         return selftest()
+    if args.private_finality_only:
+        pf = validate_private_finality_activation(args.main_h)
+        print("private finality policy passed: fork={private_finality_height} "
+              "first_boundary={first_private_boundary}".format(**pf))
+        return 0
     if args.evidence is None:
         parser.error("--evidence is required and must name a file outside --source-root")
     if args.manifest is None:
@@ -2216,6 +2326,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--adversarial-composition-attestation is required and must be outside --source-root")
     if args.private_audit_sha256 is None:
         parser.error("--private-audit-sha256 is required")
+    validate_private_finality_activation(args.main_h)
     result = validate(
         args.main_h,
         manifest_path=args.manifest,

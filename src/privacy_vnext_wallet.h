@@ -98,6 +98,71 @@ struct CPrivacyVNextWalletNote
     )
 };
 
+// Opt-in provisioning of a note designated for finality voting. Persisted in wallet.dat.
+enum VoteProvisionStatus
+{
+    VOTE_PROVISION_IDLE = 0,
+    VOTE_PROVISION_IN_PROGRESS = 1,
+    VOTE_PROVISION_DISABLED = 2
+};
+
+struct CVoteProvisionState
+{
+    int nVersion;
+    bool fConsent;
+    std::string strFromAddress;     // empty: chosen by the builder
+    int64_t nAmount;                // 0: default cap (2 x floor + fee)
+    int nStatus;
+    int nFailures;
+    int nLastAttemptEpoch;
+    uint256 txidInProgress;
+    int nInProgressSinceEpoch;
+
+    CVoteProvisionState() { SetNull(); }
+    void SetNull()
+    {
+        nVersion = 1;
+        fConsent = false;
+        strFromAddress.clear();
+        nAmount = 0;
+        nStatus = VOTE_PROVISION_IDLE;
+        nFailures = 0;
+        nLastAttemptEpoch = -1;
+        txidInProgress = 0;
+        nInProgressSinceEpoch = -1;
+    }
+
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(this->nVersion);
+        READWRITE(fConsent);
+        READWRITE(strFromAddress);
+        READWRITE(nAmount);
+        READWRITE(nStatus);
+        READWRITE(nFailures);
+        READWRITE(nLastAttemptEpoch);
+        READWRITE(txidInProgress);
+        READWRITE(nInProgressSinceEpoch);
+    )
+};
+
+/** Track a broadcast shield for the automatic provisioner. Never grants consent: without
+ *  it the state is left unchanged and false is returned. */
+inline bool MarkVoteProvisionInProgress(CVoteProvisionState& state, const uint256& txid, int nEpoch)
+{
+    if (!state.fConsent)
+        return false;
+    state.nStatus = VOTE_PROVISION_IN_PROGRESS;
+    state.txidInProgress = txid;
+    state.nInProgressSinceEpoch = nEpoch;
+    return true;
+}
+
+static const int VOTE_PROVISION_EPOCH_SPACING = 12;
+static const int VOTE_PROVISION_MAX_FAILURES = 3;
+static const int VOTE_NOTE_DELAY_MIN_EPOCHS = 288;
+static const int VOTE_NOTE_DELAY_MAX_EPOCHS = 864;
+
 // How a candidate collateral note came to exist, best first, ranked by what its funding
 // tx made public. A shield ties collateral to identified coins, so it is last and never
 // chosen by default.

@@ -6,6 +6,7 @@
 class QLabel;
 class QPushButton;
 class QTimer;
+class QGroupBox;
 
 /** Reports finality state: epoch, finalized height, tier, whether a committee is
  *  seated, and which lane produced the certificate.
@@ -25,6 +26,7 @@ protected:
     void hideEvent(QHideEvent *event);
 
 private:
+    QGroupBox *committeeGroupBox;
     QLabel *labelError;
     QLabel *labelHeight;
     QLabel *labelEpoch;

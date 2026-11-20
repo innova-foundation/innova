@@ -24,7 +24,8 @@ QLabel* MakeValueLabel()
 }
 
 FinalityStatusWidget::FinalityStatusWidget(QWidget *parent) :
-    QWidget(parent)
+    QWidget(parent),
+    committeeGroupBox(0)
 {
     QVBoxLayout *layout = new QVBoxLayout(this);
 
@@ -76,6 +77,7 @@ FinalityStatusWidget::FinalityStatusWidget(QWidget *parent) :
     committeeForm->addRow(tr("Seats:"), labelCommitteeSeatKeys);
     committeeForm->addRow(tr("Next term draw:"), labelNextDraw);
     layout->addWidget(committeeGroup);
+    committeeGroupBox = committeeGroup;
 
     QGroupBox *certGroup = new QGroupBox(tr("Certificate"));
     QFormLayout *certForm = new QFormLayout(certGroup);
@@ -137,10 +139,20 @@ void FinalityStatusWidget::refresh()
     labelTier->setText(tr("%1 (%2 consecutive hard epochs)")
                            .arg(snap.strTier)
                            .arg(snap.nConsecutiveHardEpochs));
-    labelVotes->setText(tr("%1 transparent, %2 private, %3 distinct voters")
-                            .arg(snap.nTransparentVotes)
-                            .arg(snap.nPrivateVotes)
-                            .arg(snap.nVoters));
+    if (snap.fPrivateFinalityActive)
+        labelVotes->setText(tr("%1 of %2 note votes, quorum reference %3 (tier %4)")
+                                .arg(snap.nNoteVotes)
+                                .arg(snap.nNoteVoteEpochCap)
+                                .arg(snap.nQuorumReference)
+                                .arg(snap.strTier));
+    else
+        labelVotes->setText(tr("%1 transparent, %2 private, %3 distinct voters")
+                                .arg(snap.nTransparentVotes)
+                                .arg(snap.nPrivateVotes)
+                                .arg(snap.nVoters));
+    // No committee exists; the group is kept only for older chains' display.
+    if (committeeGroupBox)
+        committeeGroupBox->setVisible(!snap.fPrivateFinalityActive && snap.fCommitteeSeated);
     labelBoundaries->setText(tr("Boundary A %1, Boundary B %2")
                                  .arg(snap.fBoundaryAActive ? tr("active") : tr("inactive"))
                                  .arg(snap.fBoundaryBActive ? tr("active") : tr("inactive")));
