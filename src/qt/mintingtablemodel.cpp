@@ -393,7 +393,7 @@ void MintingTableModel::setMintingInterval(int interval)
 
 QString MintingTableModel::lookupAddress(const std::string &address, bool tooltip) const
 {
-    QString label = walletModel->getAddressTableModel()->labelForAddress(QString::fromStdString(address));
+    QString label = walletModel->getAddressTableModel()->labelForAddressCached(QString::fromStdString(address));
     QString description;
     if(!label.isEmpty())
     {

@@ -338,6 +338,7 @@ private slots:
     void backupWallet();
     /** Merge the wallet's smallest unspent outputs into one address */
     void consolidateCoins();
+    void consolidateConfirm(int nCount);
     /** Show this wallet's 24-word recovery phrase. */
     void showRecoveryPhrase();
     /** Rebuild a wallet's shielded identity from a phrase. */

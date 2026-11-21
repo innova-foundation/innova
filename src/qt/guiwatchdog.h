@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QElapsedTimer>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <vector>
 
@@ -33,7 +34,11 @@ private:
     QTimer *reportTimer;
     QElapsedTimer clock;
     qint64 lastTick;
-    std::vector<int> samples;
+    // Fixed-size latency histogram, 1 ms buckets; the last bucket holds everything above.
+    static const int HIST_MAX = 60000;
+    std::vector<uint32_t> hist = std::vector<uint32_t>(HIST_MAX + 1, 0);
+    uint64_t nSamples = 0;
+    int maxLate = 0;
     std::atomic<qint64> heartbeat;
     std::atomic<bool> stop;
     std::thread watcher;

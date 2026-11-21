@@ -6,10 +6,30 @@
 #include "clientmodel.h"
 #include "innovarpc.h"
 #include "transactionrecord.h"
+#include "iv5rpcbridge.h"
+
+#include <algorithm>
 
 #include <cmath>
 #include <sstream>
 #include <string>
+namespace
+{
+struct BlockView
+{
+    bool fValid = false, fClamped = false;
+    int height = 0, nBits = 0, nNonce = 0, nTime = 0;
+    double pawrate = 0, hardness = 0;
+    std::string hash, merkle;
+};
+struct TxView
+{
+    bool fValid = false;
+    double value = 0, fees = 0;
+    std::string outputs, inputs;
+};
+}
+
 static const CBlockIndex* lookupBlockIndex(int Height)
 {
     std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(uint256(getBlockHash(Height)));
@@ -327,40 +347,40 @@ void BlockBrowser::updateExplorer(bool block)
         ui->hardBox->show();;
         ui->pawLabel->show();
         ui->pawBox->show();
-        LOCK(cs_main);
-        if (!pindexBest)
-            return;
-        int height = ui->heightBox->value();
-        if (height > pindexBest->nHeight)
-        {
-            ui->heightBox->setValue(pindexBest->nHeight);
-            height = pindexBest->nHeight;
-        }
-        int Pawrate = getBlockHashrate(height);
-        double Pawrate2 = 0.000;
-        Pawrate2 = ((double)Pawrate / 1000);
-        std::string hash = getBlockHash(height);
-        std::string merkle = getBlockMerkle(height);
-        int nBits = getBlocknBits(height);
-        int nNonce = getBlockNonce(height);
-        int atime = getBlockTime(height);
-        double hardness = getBlockHardness(height);
-        QString QHeight = QString::number(height);
-        QString QHash = QString::fromUtf8(hash.c_str());
-        QString QMerkle = QString::fromUtf8(merkle.c_str());
-        QString QBits = QString::number(nBits);
-        QString QNonce = QString::number(nNonce);
-        QString QTime = QString::number(atime);
-        QString QHardness = QString::number(hardness, 'f', 6);
-        QString QPawrate = QString::number(Pawrate2, 'f', 3);
-        ui->heightLabel->setText(QHeight);
-        ui->hashBox->setText(QHash);
-        ui->merkleBox->setText(QMerkle);
-        ui->bitsBox->setText(QBits);
-        ui->nonceBox->setText(QNonce);
-        ui->timeBox->setText(QTime);
-        ui->hardBox->setText(QHardness);
-        ui->pawBox->setText(QPawrate + " KH/s");
+        // Block index reads wait on cs_main; read off the GUI thread.
+        const int nWant = ui->heightBox->value();
+        Iv5Rpc::RunAsync(this, [nWant]() {
+            BlockView v;
+            if (fShutdown)
+                return v;
+            LOCK(cs_main);
+            if (!pindexBest)
+                return v;
+            v.height = std::min(nWant, pindexBest->nHeight);
+            v.fClamped = v.height != nWant;
+            v.pawrate = getBlockHashrate(v.height) / 1000.0;
+            v.hash = getBlockHash(v.height);
+            v.merkle = getBlockMerkle(v.height);
+            v.nBits = getBlocknBits(v.height);
+            v.nNonce = getBlockNonce(v.height);
+            v.nTime = getBlockTime(v.height);
+            v.hardness = getBlockHardness(v.height);
+            v.fValid = true;
+            return v;
+        }, [this](const BlockView& v) {
+            if (!v.fValid)
+                return;
+            if (v.fClamped)
+                ui->heightBox->setValue(v.height);
+            ui->heightLabel->setText(QString::number(v.height));
+            ui->hashBox->setText(QString::fromStdString(v.hash));
+            ui->merkleBox->setText(QString::fromStdString(v.merkle));
+            ui->bitsBox->setText(QString::number(v.nBits));
+            ui->nonceBox->setText(QString::number(v.nNonce));
+            ui->timeBox->setText(QString::number(v.nTime));
+            ui->hardBox->setText(QString::number(v.hardness, 'f', 6));
+            ui->pawBox->setText(QString::number(v.pawrate, 'f', 3) + " KH/s");
+        });
     }
 
     if(block == false) {
@@ -374,21 +394,26 @@ void BlockBrowser::updateExplorer(bool block)
         ui->outputBox->show();
         ui->feesLabel->show();
         ui->feesBox->show();
-        std::string txid = ui->txBox->text().toUtf8().constData();
-        double value = getTxTotalValue(txid);
-        double fees = getTxFees(txid);
-        std::string outputs = getOutputs(txid);
-        std::string inputs = getInputs(txid);
-        QString QValue = QString::number(value, 'f', 6);
-        QString QID = QString::fromUtf8(txid.c_str());
-        QString QOutputs = QString::fromUtf8(outputs.c_str());
-        QString QInputs = QString::fromUtf8(inputs.c_str());
-        QString QFees = QString::number(fees, 'f', 6);
-        ui->valueBox->setText(QValue + " INN");
-        ui->txID->setText(QID);
-        ui->outputBox->setText(QOutputs);
-        ui->inputBox->setText(QInputs);
-        ui->feesBox->setText(QFees + " INN");
+        const std::string txid = ui->txBox->text().toUtf8().constData();
+        Iv5Rpc::RunAsync(this, [txid]() {
+            TxView v;
+            if (fShutdown)
+                return v;
+            v.value = getTxTotalValue(txid);
+            v.fees = getTxFees(txid);
+            v.outputs = getOutputs(txid);
+            v.inputs = getInputs(txid);
+            v.fValid = true;
+            return v;
+        }, [this, txid](const TxView& v) {
+            if (!v.fValid)
+                return;
+            ui->valueBox->setText(QString::number(v.value, 'f', 6) + " INN");
+            ui->txID->setText(QString::fromStdString(txid));
+            ui->outputBox->setText(QString::fromStdString(v.outputs));
+            ui->inputBox->setText(QString::fromStdString(v.inputs));
+            ui->feesBox->setText(QString::number(v.fees, 'f', 6) + " INN");
+        });
     }
 }
 

@@ -543,7 +543,15 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex &parent
  */
 QString AddressTableModel::labelForAddress(const QString &address) const
 {
-    // Called per row while the history table paints; never wait on the wallet.
+    LOCK(wallet->cs_wallet);
+    QString label = labelForAddressLocked(address);
+    labelCache.insert(address, label);
+    return label;
+}
+
+// Paint paths only: never waits on the wallet, may return a cached label.
+QString AddressTableModel::labelForAddressCached(const QString &address) const
+{
     TRY_LOCK(wallet->cs_wallet, lockWallet);
     if (!lockWallet)
         return labelCache.value(address);

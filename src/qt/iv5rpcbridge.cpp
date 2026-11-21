@@ -1,5 +1,7 @@
 #include "iv5rpcbridge.h"
 
+#include <atomic>
+
 #include "innovarpc.h"
 #include "main.h"
 #include "nullsend_driver.h"
@@ -144,6 +146,11 @@ bool Execute(const QString& method, const QStringList& params,
              json_spirit::Value& valueOut, QString& errorOut)
 {
     errorOut.clear();
+    if (fShutdown)
+    {
+        errorOut = QObject::tr("The node is shutting down.");
+        return false;
+    }
 
     const std::string strMethod = method.toStdString();
     if (!IsAllowed(strMethod))
@@ -773,8 +780,16 @@ QThreadPool* Pool()
     return pool;
 }
 
+static std::atomic<bool> fPoolClosed(false);
+
+bool Closed()
+{
+    return fPoolClosed.load();
+}
+
 void WaitIdle()
 {
+    fPoolClosed = true;
     Pool()->waitForDone();
 }
 

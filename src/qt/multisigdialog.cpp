@@ -200,7 +200,12 @@ void MultisigDialog::on_saveRedeemScriptButton_clicked()
     CScript script(scriptData.begin(), scriptData.end());
     CScriptID scriptID = script.GetID();
 
-    LOCK(wallet->cs_wallet);
+    TRY_LOCK(wallet->cs_wallet, lockWallet);
+    if (!lockWallet)
+    {
+        QMessageBox::information(this, tr("Multisig"), tr("The wallet is busy. Try again in a moment."));
+        return;
+    }
     if(!wallet->HaveCScript(scriptID))
         wallet->AddCScript(script);
 }
@@ -222,7 +227,12 @@ void MultisigDialog::on_saveMultisigAddressButton_clicked()
     CScript script(scriptData.begin(), scriptData.end());
     CScriptID scriptID = script.GetID();
 
-    LOCK(wallet->cs_wallet);
+    TRY_LOCK(wallet->cs_wallet, lockWallet);
+    if (!lockWallet)
+    {
+        QMessageBox::information(this, tr("Multisig"), tr("The wallet is busy. Try again in a moment."));
+        return;
+    }
     if(!wallet->HaveCScript(scriptID))
         wallet->AddCScript(script);
     if(!wallet->mapAddressBook.count(CBitcoinAddress(address).Get()))

@@ -48,7 +48,7 @@ GuiWatchdog::GuiWatchdog(QObject *parent, int thresholdMs) :
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = TraceHandler;
     sa.sa_flags = SA_RESTART;
-    sigaction(SIGUSR2, &sa, NULL);
+    sigaction(SIGURG, &sa, NULL);
 #endif
     tickTimer = new QTimer(this);
     tickTimer->setTimerType(Qt::PreciseTimer);
@@ -81,7 +81,9 @@ void GuiWatchdog::tick()
 {
     qint64 now = clock.elapsed();
     int late = std::max<qint64>(0, now - lastTick - TICK_MS);
-    samples.push_back(late);
+    hist[std::min<int>(late, HIST_MAX)]++;
+    nSamples++;
+    maxLate = std::max(maxLate, late);
     lastTick = now;
     heartbeat = now;
     if (late >= thresholdMs)
@@ -103,14 +105,20 @@ void GuiWatchdog::nextPage()
 
 void GuiWatchdog::report()
 {
-    if (samples.empty())
+    if (nSamples == 0)
         return;
-    std::vector<int> s(samples);
-    std::sort(s.begin(), s.end());
-    auto pct = [&](double p) { return s[std::min(s.size() - 1, (size_t)(p * s.size()))]; };
-    int over = s.end() - std::lower_bound(s.begin(), s.end(), thresholdMs);
-    OutputDebugStringF("guiwatchdog: n=%u p50=%d p99=%d p999=%d max=%d over%d=%d\n",
-              (unsigned)s.size(), pct(0.5), pct(0.99), pct(0.999), s.back(), thresholdMs, over);
+    auto pct = [&](double p) {
+        uint64_t want = std::min<uint64_t>(nSamples - 1, (uint64_t)(p * nSamples)), seen = 0;
+        for (int i = 0; i <= HIST_MAX; i++)
+            if ((seen += hist[i]) > want)
+                return i;
+        return HIST_MAX;
+    };
+    uint64_t over = 0;
+    for (int i = std::min(thresholdMs, HIST_MAX); i <= HIST_MAX; i++)
+        over += hist[i];
+    OutputDebugStringF("guiwatchdog: n=%u p50=%d p99=%d p999=%d max=%d over%d=%u\n",
+              (unsigned)nSamples, pct(0.5), pct(0.99), pct(0.999), maxLate, thresholdMs, (unsigned)over);
 }
 
 void GuiWatchdog::watch()
@@ -124,7 +132,7 @@ void GuiWatchdog::watch()
         traced = beat;
 #ifdef GUIWATCHDOG_TRACE
         traceDepth = -1;
-        pthread_kill(guiThread, SIGUSR2);
+        pthread_kill(guiThread, SIGURG);
         for (int i = 0; i < 100 && traceDepth < 0; i++)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         int depth = traceDepth;

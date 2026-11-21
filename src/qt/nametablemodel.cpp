@@ -3,6 +3,7 @@
 #include "guiutil.h"
 #include "walletmodel.h"
 #include "guiconstants.h"
+#include "iv5rpcbridge.h"
 
 #include <QTimer>
 
@@ -38,6 +39,25 @@ struct NameTableEntryLessThan
     }
 };
 
+struct NameListSnapshot
+{
+    map<vector<unsigned char>, NameTxInfo> mapNames, mapPending;
+    int nHeight = 0;
+};
+
+// Walks every wallet transaction under cs_main + cs_wallet; keep it off the GUI thread.
+static NameListSnapshot FetchNameList()
+{
+    NameListSnapshot snap;
+    if (fShutdown)
+        return snap;
+    LOCK(cs_main);
+    vector<unsigned char> vchNameUniq;
+    GetNameList(vchNameUniq, snap.mapNames, snap.mapPending);
+    snap.nHeight = pindexBest ? pindexBest->nHeight : 0;
+    return snap;
+}
+
 // Private implementation
 class NameTablePriv
 {
@@ -49,39 +69,12 @@ public:
     NameTablePriv(CWallet *wallet, NameTableModel *parent):
         wallet(wallet), parent(parent) {}
 
-    void refreshNameTable(bool fMyNames, bool fOtherNames, bool fExpired)
+    void applyNameTable(const NameListSnapshot& snap, bool fMyNames, bool fOtherNames, bool fExpired)
     {
         parent->beginResetModel();
         cachedNameTable.clear();
-
-        vector<unsigned char> vchNameUniq;
-        map<vector<unsigned char>, NameTxInfo> mapNames, mapPending;
-        GetNameList(vchNameUniq, mapNames, mapPending);
-
-        // CNameDB dbName("r");
-
-        // int nMax = 500;
-
-        // NameTxInfo nti;
-
-        // vector<pair<vector<unsigned char>, pair<CNameIndex,int> > > nameScan;
-        // if (!dbName.ScanNames(vchNameUniq, nMax, nameScan))
-        //     throw JSONRPCError(RPC_WALLET_ERROR, "scan failed");
-
-        // pair<vector<unsigned char>, pair<CNameIndex,int> > pairScan;
-        // BOOST_FOREACH(pairScan, nameScan)
-        // {
-        //     CNameIndex txName = pairScan.second.first;
-        //     int nExpiresAt    = pairScan.second.second;
-        //     bool someMine = false;
-        //     string addy = "innova";
-
-        //     vector<unsigned char> vchValue = txName.vchValue;
-        //     string value = stringFromVch(vchValue);
-
-        //     NameTableEntryAll nte(stringFromVch(pairScan.first), stringFromVch(vchValue), addy, nExpiresAt, someMine);
-        //     cachedNameTable.append(nte);
-        // }
+        const map<vector<unsigned char>, NameTxInfo>& mapNames = snap.mapNames;
+        map<vector<unsigned char>, NameTxInfo> mapPending = snap.mapPending;
 
         // add info about existing names
         BOOST_FOREACH(const PAIRTYPE(vector<unsigned char>, NameTxInfo)& item, mapNames)
@@ -94,7 +87,7 @@ public:
                 continue;
 
             // name have expired and users asked to hide expired names
-            if (item.second.nExpiresAt - pindexBest->nHeight <= 0 && !fExpired)
+            if (item.second.nExpiresAt - snap.nHeight <= 0 && !fExpired)
                 continue;
 
             NameTableEntry nte(stringFromVch(item.second.vchName), stringFromVch(item.second.vchValue), item.second.strAddress, item.second.nExpiresAt, item.second.fIsMine);
@@ -230,7 +223,7 @@ NameTableModel::NameTableModel(CWallet *wallet, WalletModel *parent) :
     fMyNames = true;
     fOtherNames = true;
     fExpired = false;
-    priv->refreshNameTable(fMyNames, fOtherNames, fExpired);
+    update(true);
 
     QTimer *timer = new QTimer(this);
     connect(timer, SIGNAL(timeout()), this, SLOT(update()));
@@ -245,27 +238,30 @@ NameTableModel::~NameTableModel()
 void NameTableModel::update(bool forced)
 {
     // just do a complete table refresh, for simplicity sake
-    if (wallet->vCheckNewNames.size() > 0 || nBestHeight != cachedNumBlocks || forced)
+    if (!(wallet->vCheckNewNames.size() > 0 || nBestHeight != cachedNumBlocks || forced))
+        return;
+    if (fRefreshPending)
     {
-        if (!forced)
-        {
-            // Timer poll: take the refresh's locks in their usual order, or wait for the next tick.
-            TRY_LOCK(cs_main, lockMain);
-            if (!lockMain)
-                return;
-            TRY_LOCK(wallet->cs_wallet, lockWallet);
-            if (!lockWallet)
-                return;
-            TRY_LOCK(bitdb.cs_db, lockDb);
-            if (!lockDb)
-                return;
-            priv->refreshNameTable(fMyNames, fOtherNames, fExpired);
-        }
-        else
-            priv->refreshNameTable(fMyNames, fOtherNames, fExpired);
-        wallet->vCheckNewNames.clear();
-        cachedNumBlocks = nBestHeight;
+        fRefreshAgain = true;
+        return;
     }
+    fRefreshPending = true;
+    {
+        TRY_LOCK(wallet->cs_wallet, lockWallet);
+        if (lockWallet)
+            wallet->vCheckNewNames.clear();
+    }
+    cachedNumBlocks = nBestHeight;
+    Iv5Rpc::RunAsync(this, []() { return FetchNameList(); },
+                     [this](const NameListSnapshot& snap) {
+        fRefreshPending = false;
+        priv->applyNameTable(snap, fMyNames, fOtherNames, fExpired);
+        if (fRefreshAgain)
+        {
+            fRefreshAgain = false;
+            update(true);
+        }
+    });
 }
 
 int NameTableModel::rowCount(const QModelIndex &parent /* = QModelIndex()*/) const

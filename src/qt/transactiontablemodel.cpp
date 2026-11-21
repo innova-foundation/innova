@@ -73,12 +73,12 @@ public:
     bool refreshWallet()
     {
         OutputDebugStringF("refreshWallet\n");
-        cachedWallet.clear();
         {
             TRY_LOCK(cs_main, lockMain);
             if (!lockMain) return false;
             TRY_LOCK(wallet->cs_wallet, lockWallet);
             if (!lockWallet) return false;
+            cachedWallet.clear();
             for(std::map<uint256, CWalletTx>::iterator it = wallet->mapWallet.begin(); it != wallet->mapWallet.end(); ++it)
             {
                 if(TransactionRecord::showTransaction(it->second))
@@ -265,9 +265,16 @@ void TransactionTableModel::updateTransaction(const QString &hash, int status)
     uint256 updated;
     updated.SetHex(hash.toStdString());
 
-    if (fRefreshPending || !priv->updateWallet(updated, status))
+    // Queued updates go first so they apply in order.
+    if (fRefreshPending || !vPending.isEmpty() || !priv->updateWallet(updated, status))
     {
         vPending.append(qMakePair(updated, status));
+        // A long lock hold (rescan) queues many; one reset is cheaper than many inserts.
+        if (vPending.size() > 256)
+        {
+            vPending.clear();
+            fRefreshPending = true;
+        }
         scheduleRetry();
     }
 }
@@ -390,7 +397,7 @@ QString TransactionTableModel::formatTxDate(const TransactionRecord *wtx) const
  */
 QString TransactionTableModel::lookupAddress(const std::string &address, bool tooltip) const
 {
-    QString label = walletModel->getAddressTableModel()->labelForAddress(QString::fromStdString(address));
+    QString label = walletModel->getAddressTableModel()->labelForAddressCached(QString::fromStdString(address));
     QString description;
     if(!label.isEmpty())
     {
@@ -479,7 +486,7 @@ QVariant TransactionTableModel::addressColor(const TransactionRecord *wtx) const
     case TransactionRecord::Generated:
     case TransactionRecord::FinalityReward:
         {
-        QString label = walletModel->getAddressTableModel()->labelForAddress(QString::fromStdString(wtx->address));
+        QString label = walletModel->getAddressTableModel()->labelForAddressCached(QString::fromStdString(wtx->address));
         if(label.isEmpty())
             return COLOR_BAREADDRESS;
         } break;

@@ -155,25 +155,22 @@ void WalletModel::pollBalanceChanged()
     if(!lockWallet)
         return;
 
-    if(fForceBalanceCheck && nBestHeight != cachedNumBlocks)
-    {
-        // A busy wallet changes every block at 1 s spacing; a full recompute walks every
-        // transaction, so do it at most every 5 s and keep the request pending meanwhile.
-        if (GetTimeMillis() - nLastBalanceCheckMs < 5000)
-            return;
-        nLastBalanceCheckMs = GetTimeMillis();
-        int prevCachedBlocks = cachedNumBlocks;
-        // Balance and number of transactions might have changed
-        cachedNumBlocks = nBestHeight;
-
-        checkBalanceChanged();
-
-        // Only refresh name table every 10 blocks to reduce DB scan pressure
-        if (nameTableModel && (nBestHeight - prevCachedBlocks >= 10 || prevCachedBlocks == 0))
-            nameTableModel->update();
-    }
-
+    // A wallet change without a new block still needs a recompute.
+    if (!fForceBalanceCheck && nBestHeight == cachedNumBlocks)
+        return;
+    // At most every 5 s; the request stays pending meanwhile.
+    if (GetTimeMillis() - nLastBalanceCheckMs < 5000)
+        return;
+    nLastBalanceCheckMs = GetTimeMillis();
+    int prevCachedBlocks = cachedNumBlocks;
+    cachedNumBlocks = nBestHeight;
     fForceBalanceCheck = false;
+
+    checkBalanceChanged();
+
+    // Only refresh name table every 10 blocks to reduce DB scan pressure
+    if (nameTableModel && (nBestHeight - prevCachedBlocks >= 10 || prevCachedBlocks == 0))
+        nameTableModel->update();
 }
 
 namespace
@@ -186,6 +183,7 @@ struct BalanceSnapshot
     qint64 nPrivateCollateral = 0;
     qint64 nPrivateHeld = 0;
     qint64 nPrivateWatchOnly = 0;
+    bool fValid = false;
 };
 }
 
@@ -212,9 +210,12 @@ void WalletModel::checkBalanceChanged()
         b.nPrivateCollateral = w->GetPrivacyVNextCollateralBalance();
         b.nPrivateHeld = w->GetPrivacyVNextHeldBalance();
         b.nPrivateWatchOnly = w->GetPrivacyVNextWatchOnlyBalance();
+        b.fValid = true;
         return b;
     }, [this](const BalanceSnapshot& b) {
         fBalancePending = false;
+        if (!b.fValid)
+            return;
         applyBalances(b.bal, b.nPrivate, b.nPrivatePending, b.nPrivateCollateral,
                       b.nPrivateHeld, b.nPrivateWatchOnly);
         if (fBalanceAgain)

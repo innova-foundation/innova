@@ -327,8 +327,9 @@ bool MaskDisclosesAmount(int nMask);
 
 // Pool for RPC reads that would otherwise wait on cs_main or cs_wallet in the GUI thread.
 QThreadPool* Pool();
-// Waits for queued reads; called before the core shuts down.
+// Waits for queued reads and refuses new ones; called before the core shuts down.
 void WaitIdle();
+bool Closed();
 
 // Runs work() on the pool and hands its result to done() in ctx's thread. Nothing runs
 // if ctx is gone by then.
@@ -336,6 +337,8 @@ template <typename Work, typename Done>
 void RunAsync(QObject* ctx, Work work, Done done)
 {
     typedef decltype(work()) Result;
+    if (Closed())
+        return;
     QFutureWatcher<Result>* watcher = new QFutureWatcher<Result>(ctx);
     QObject::connect(watcher, &QFutureWatcherBase::finished, ctx, [watcher, done]() {
         done(watcher->result());
