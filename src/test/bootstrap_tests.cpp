@@ -1,6 +1,8 @@
 #include <boost/test/unit_test.hpp>
 #include <boost/filesystem.hpp>
 #include <fstream>
+#include <vector>
+#include <zlib.h>
 
 #include "../bootstrap.h"
 #include "../util.h"
@@ -73,6 +75,38 @@ struct Dirs
         return n;
     }
 };
+
+void Le(std::string& s, uint64_t v, int n)
+{
+    for (int i = 0; i < n; ++i)
+        s += (char)((v >> (8 * i)) & 0xff);
+}
+
+struct ZipItem { std::string name, body; uint32_t crcXor; uint32_t sizeAdd; };
+
+// Stored entries; crcXor and sizeAdd corrupt the central directory
+std::string MakeZip(const std::vector<ZipItem>& items)
+{
+    std::string out, cd;
+    for (const auto& it : items) {
+        uint32_t crc = crc32(0, (const Bytef*)it.body.data(), it.body.size()) ^ it.crcXor;
+        uint32_t off = out.size();
+        Le(out, 0x04034b50, 4); Le(out, 20, 2); Le(out, 0, 2); Le(out, 0, 2); Le(out, 0, 4);
+        Le(out, crc, 4); Le(out, it.body.size(), 4); Le(out, it.body.size(), 4);
+        Le(out, it.name.size(), 2); Le(out, 0, 2);
+        out += it.name + it.body;
+        Le(cd, 0x02014b50, 4); Le(cd, 20, 2); Le(cd, 20, 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 4);
+        Le(cd, crc, 4); Le(cd, it.body.size(), 4); Le(cd, it.body.size() + it.sizeAdd, 4);
+        Le(cd, it.name.size(), 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 4);
+        Le(cd, off, 4);
+        cd += it.name;
+    }
+    uint32_t cdOff = out.size();
+    out += cd;
+    Le(out, 0x06054b50, 4); Le(out, 0, 2); Le(out, 0, 2); Le(out, items.size(), 2); Le(out, items.size(), 2);
+    Le(out, cd.size(), 4); Le(out, cdOff, 4); Le(out, 0, 2);
+    return out;
+}
 
 }
 
@@ -253,6 +287,58 @@ BOOST_AUTO_TEST_CASE(local_tip_missing)
     BOOST_CHECK(!Bootstrap::ReadLocalTip(d.data, nHeight, nTime));
     BOOST_CHECK_EQUAL(nHeight, 0);
     BOOST_CHECK_EQUAL(nTime, 0);
+}
+
+BOOST_AUTO_TEST_CASE(extract_many_entries)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", std::string(3 << 20, 'b'), 0, 0});
+    for (int i = 0; i < 40; ++i)
+        items.push_back({strprintf("txleveldb/%06d.ldb", i), strprintf("ldb%d", i), 0, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(Bootstrap::ExtractZip(d.root / "a.zip", out));
+    BOOST_CHECK(Get(out / "blk0001.dat") == items[0].body);
+    for (int i = 0; i < 40; ++i)
+        BOOST_CHECK_EQUAL(Get(out / strprintf("txleveldb/%06d.ldb", i)), strprintf("ldb%d", i));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_bad_crc)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", "good", 0, 0});
+    items.push_back({"blk0002.dat", "flipped", 1, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(!Bootstrap::ExtractZip(d.root / "a.zip", out));
+    BOOST_CHECK(!fs::exists(out / "blk0002.dat"));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_size_mismatch)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", "short", 0, 3});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(!Bootstrap::ExtractZip(d.root / "a.zip", out));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_traversal)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"../escape.dat", "x", 0, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    Bootstrap::ExtractZip(d.root / "a.zip", out);
+    BOOST_CHECK(!fs::exists(d.root / "escape.dat"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

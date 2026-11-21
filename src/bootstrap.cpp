@@ -15,6 +15,9 @@
 #include <boost/algorithm/string.hpp>
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #ifndef WIN32
@@ -70,9 +73,28 @@ static unzFile OpenZip(const boost::filesystem::path& path)
 #endif
 }
 
-static size_t WriteFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream)
+struct WriteTarget {
+    FILE* fp;
+    std::vector<EVP_MD_CTX*> vHash;
+};
+
+static int64_t FileTell(FILE* f)
 {
-    return fwrite(ptr, size, nmemb, stream);
+#ifdef WIN32
+    return _ftelli64(f);
+#else
+    return ftello(f);
+#endif
+}
+
+static size_t WriteFileCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    WriteTarget* t = static_cast<WriteTarget*>(userdata);
+    size_t n = fwrite(ptr, size, nmemb, t->fp);
+    // Hash only what reached the file, so a resume continues the same stream
+    for (EVP_MD_CTX* ctx : t->vHash)
+        EVP_DigestUpdate(ctx, ptr, n * size);
+    return n;
 }
 
 struct ProgressData {
@@ -83,6 +105,8 @@ struct ProgressData {
 static int CurlProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow,
                                  curl_off_t ultotal, curl_off_t ulnow)
 {
+    if (fShutdown)
+        return 1;
     ProgressData* data = static_cast<ProgressData*>(clientp);
     if (data && data->callback && dltotal > 0) {
         data->callback(dlnow, dltotal);
@@ -354,9 +378,12 @@ std::string GetDefaultUrl()
     return FetchLatestBootstrapUrl();
 }
 
-bool Download(const std::string& url,
-              const boost::filesystem::path& destPath,
-              ProgressCallback progressCallback)
+// Appends to destPath when fAppend; vHash sees every byte written
+static bool DownloadTo(const std::string& url,
+                       const boost::filesystem::path& destPath,
+                       bool fAppend,
+                       const std::vector<EVP_MD_CTX*>& vHash,
+                       ProgressCallback progressCallback)
 {
     if (!IsUrlAllowed(url)) {
         printf("Bootstrap: SECURITY - Download URL failed validation: %s\n", url.c_str());
@@ -369,12 +396,23 @@ bool Download(const std::string& url,
         return false;
     }
 
-    FILE* fp = OpenFile(destPath, "wb");
+    FILE* fp = OpenFile(destPath, fAppend ? "ab" : "wb");
     if (!fp) {
         printf("Bootstrap: Failed to open destination file: %s\n", destPath.string().c_str());
         curl_easy_cleanup(curl);
         return false;
     }
+    std::vector<char> vBuf(4 << 20);
+    setvbuf(fp, vBuf.data(), _IOFBF, vBuf.size());
+    if (fseek(fp, 0, SEEK_END) != 0 || FileTell(fp) < 0) {
+        fclose(fp);
+        curl_easy_cleanup(curl);
+        return false;
+    }
+    const int64_t nBase = FileTell(fp);
+    WriteTarget target;
+    target.fp = fp;
+    target.vHash = vHash;
 
     int64_t nResume = 0;
     ProgressData progressData;
@@ -389,64 +427,80 @@ bool Download(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     SetupCurlTls(curl);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteFileCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &target);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 512L * 1024);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     SetHttpsOnlyRedirects(curl);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Innova-Core");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
 
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
-    if (progressCallback) {
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlProgressCallback);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progressData);
-    }
+    // The progress callback also lets shutdown abort a transfer
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlProgressCallback);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progressData);
 
     printf("Bootstrap: Downloading from %s\n", url.c_str());
 
     CURLcode res = curl_easy_perform(curl);
-    for (int nRetry = 1; res != CURLE_OK && nRetry <= 3 && !fShutdown; ++nRetry) {
-        if (fflush(fp) != 0 || res == CURLE_WRITE_ERROR)
+    for (int nRetry = 1; res != CURLE_OK && nRetry <= 5 && !fShutdown; ++nRetry) {
+        if (fflush(fp) != 0 || res == CURLE_WRITE_ERROR || res == CURLE_ABORTED_BY_CALLBACK)
             break;
         if (res == CURLE_HTTP_RETURNED_ERROR) {
             long nCode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &nCode);
             // 416 on a resume means the part was already complete; the hash check decides
-            if (nCode == 416 && nResume > 0)
+            if (nCode == 416 && nResume > 0) {
                 res = CURLE_OK;
-            break;
+                break;
+            }
+            if (nCode < 500 && nCode != 429)
+                break;
         }
-        nResume = (int64_t)boost::filesystem::file_size(destPath);
+        nResume = FileTell(fp) - nBase;
         printf("Bootstrap: Download interrupted (%s), resuming at %lld (retry %d)\n",
                curl_easy_strerror(res), (long long)nResume, nRetry);
-        MilliSleep(5000 * nRetry);
+        for (int i = 0; i < 5 * nRetry && !fShutdown; ++i)
+            MilliSleep(1000);
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)nResume);
         res = curl_easy_perform(curl);
     }
 
-    fclose(fp);
+    bool fWriteOk = fflush(fp) == 0 && !ferror(fp);
+    const int64_t nGot = FileTell(fp) - nBase;
+    if (fclose(fp) != 0)
+        fWriteOk = false;
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
-        printf("Bootstrap: Download failed: %s\n", curl_easy_strerror(res));
-        boost::filesystem::remove(destPath);
+    if (res != CURLE_OK || !fWriteOk) {
+        printf("Bootstrap: Download failed: %s\n", fWriteOk ? curl_easy_strerror(res) : "write error (disk full?)");
+        if (!fAppend)
+            boost::filesystem::remove(destPath);
         return false;
     }
 
-    if (!boost::filesystem::exists(destPath) || boost::filesystem::file_size(destPath) == 0) {
+    if (nGot <= 0) {
         printf("Bootstrap: Downloaded file is empty or missing\n");
         return false;
     }
 
-    printf("Bootstrap: Download complete (%lld bytes)\n",
-           (long long)boost::filesystem::file_size(destPath));
+    printf("Bootstrap: Download complete (%lld bytes)\n", (long long)nGot);
     return true;
+}
+
+bool Download(const std::string& url,
+              const boost::filesystem::path& destPath,
+              ProgressCallback progressCallback)
+{
+    return DownloadTo(url, destPath, false, std::vector<EVP_MD_CTX*>(), progressCallback);
 }
 
 static bool IsPathSafe(const boost::filesystem::path& basePath,
@@ -525,6 +579,61 @@ static std::string SanitizeZipFilename(const std::string& filename)
     return result;
 }
 
+struct ZipEntry {
+    unz64_file_pos pos;
+    boost::filesystem::path outPath;
+    std::string name;
+    uint64_t nSize;
+};
+
+static const uint64_t MAX_ENTRY_SIZE = 10737418240ULL;
+
+static bool ExtractEntry(unzFile zf, const ZipEntry& e, std::vector<char>& vRead, std::vector<char>& vOut)
+{
+    if (unzGoToFilePos64(zf, &e.pos) != UNZ_OK || unzOpenCurrentFile(zf) != UNZ_OK) {
+        printf("Bootstrap: Failed to open file in zip: %s\n", e.name.c_str());
+        return false;
+    }
+    FILE* fout = OpenFile(e.outPath, "wb");
+    if (!fout) {
+        printf("Bootstrap: Failed to create output file: %s\n", e.outPath.string().c_str());
+        unzCloseCurrentFile(zf);
+        return false;
+    }
+    setvbuf(fout, vOut.data(), _IOFBF, vOut.size());
+
+    int len;
+    uint64_t nWritten = 0;
+    bool fOk = true;
+    while ((len = unzReadCurrentFile(zf, vRead.data(), vRead.size())) > 0) {
+        nWritten += len;
+        // The declared size bounds the inflate, whatever the stream says
+        if (nWritten > e.nSize) {
+            printf("Bootstrap: Entry larger than declared: %s\n", e.name.c_str());
+            fOk = false;
+            break;
+        }
+        if (fwrite(vRead.data(), 1, len, fout) != (size_t)len) {
+            printf("Bootstrap: Write error (disk full?): %s\n", e.name.c_str());
+            fOk = false;
+            break;
+        }
+    }
+    if (fclose(fout) != 0) {
+        printf("Bootstrap: Write error (disk full?): %s\n", e.name.c_str());
+        fOk = false;
+    }
+    // UNZ_CRCERROR is only reported here
+    int nClose = unzCloseCurrentFile(zf);
+    if (fOk && (len < 0 || nClose != UNZ_OK || nWritten != e.nSize)) {
+        printf("Bootstrap: Corrupt or unreadable entry in zip: %s\n", e.name.c_str());
+        fOk = false;
+    }
+    if (!fOk)
+        boost::filesystem::remove(e.outPath);
+    return fOk;
+}
+
 bool ExtractZip(const boost::filesystem::path& zipPath,
                 const boost::filesystem::path& destDir)
 {
@@ -549,10 +658,15 @@ bool ExtractZip(const boost::filesystem::path& zipPath,
 
     printf("Bootstrap: Extracting %llu files...\n", (unsigned long long)gi.number_entry);
 
+    // Validate every name before writing anything
+    std::vector<ZipEntry> vEntries;
     char filename[512];
-    char buf[8192];
-
     for (ZPOS64_T i = 0; i < gi.number_entry; i++) {
+        if (i > 0 && unzGoToNextFile(zf) != UNZ_OK) {
+            printf("Bootstrap: Failed to move to next file in zip\n");
+            unzClose(zf);
+            return false;
+        }
         unz_file_info64 fi;
         if (unzGetCurrentFileInfo64(zf, &fi, filename, sizeof(filename),
                                    NULL, 0, NULL, 0) != UNZ_OK) {
@@ -564,10 +678,6 @@ bool ExtractZip(const boost::filesystem::path& zipPath,
         std::string safeFilename = SanitizeZipFilename(filename);
         if (safeFilename.empty()) {
             printf("Bootstrap: Skipping invalid filename in zip\n");
-            if (i + 1 < gi.number_entry && unzGoToNextFile(zf) != UNZ_OK) {
-                unzClose(zf);
-                return false;
-            }
             continue;
         }
 
@@ -579,92 +689,77 @@ bool ExtractZip(const boost::filesystem::path& zipPath,
                 unzClose(zf);
                 return false;
             }
+            if (safeFilename[safeFilename.length() - 1] == '/') {
+                boost::filesystem::create_directories(outPath);
+                continue;
+            }
+            boost::filesystem::create_directories(outPath.parent_path());
         } catch (const boost::filesystem::filesystem_error& e) {
             printf("Bootstrap: Path validation error: %s\n", e.what());
             unzClose(zf);
             return false;
         }
 
-        size_t filenameLen = safeFilename.length();
-
-        if (filenameLen > 0 && safeFilename[filenameLen - 1] == '/') {
-            boost::filesystem::create_directories(outPath);
-        } else {
-            if (fi.uncompressed_size > 10737418240ULL) { // 10GB max per file
-                printf("Bootstrap: File too large in zip: %s (%lu bytes)\n",
-                       safeFilename.c_str(), (unsigned long)fi.uncompressed_size);
-                unzClose(zf);
-                return false;
-            }
-
-            boost::filesystem::create_directories(outPath.parent_path());
-
-            if (unzOpenCurrentFile(zf) != UNZ_OK) {
-                printf("Bootstrap: Failed to open file in zip: %s\n", safeFilename.c_str());
-                unzClose(zf);
-                return false;
-            }
-
-            FILE* fout = OpenFile(outPath, "wb");
-            if (!fout) {
-                printf("Bootstrap: Failed to create output file: %s\n", outPath.string().c_str());
-                unzCloseCurrentFile(zf);
-                unzClose(zf);
-                return false;
-            }
-
-            int len;
-            uint64_t totalWritten = 0;
-            bool writeError = false;
-            while ((len = unzReadCurrentFile(zf, buf, sizeof(buf))) > 0) {
-                size_t written = fwrite(buf, 1, len, fout);
-                if (written != (size_t)len) {
-                    printf("Bootstrap: Write error (disk full?): %s\n", safeFilename.c_str());
-                    writeError = true;
-                    break;
-                }
-                totalWritten += len;
-            
-                if (totalWritten > 10737418240ULL) {
-                    printf("Bootstrap: Extraction exceeded size limit, aborting\n");
-                    fclose(fout);
-                    unzCloseCurrentFile(zf);
-                    unzClose(zf);
-                    boost::filesystem::remove(outPath);
-                    return false;
-                }
-            }
-
-            if (writeError) {
-                fclose(fout);
-                unzCloseCurrentFile(zf);
-                unzClose(zf);
-                boost::filesystem::remove(outPath);
-                return false;
-            }
-
-            fclose(fout);
-            unzCloseCurrentFile(zf);
-
-            if (len < 0) {
-                printf("Bootstrap: Error reading file from zip: %s\n", safeFilename.c_str());
-                unzClose(zf);
-                return false;
-            }
-
-            printf("Bootstrap: Extracted %s\n", safeFilename.c_str());
+        if (fi.uncompressed_size > MAX_ENTRY_SIZE) {
+            printf("Bootstrap: File too large in zip: %s (%llu bytes)\n",
+                   safeFilename.c_str(), (unsigned long long)fi.uncompressed_size);
+            unzClose(zf);
+            return false;
         }
 
-        if (i + 1 < gi.number_entry) {
-            if (unzGoToNextFile(zf) != UNZ_OK) {
-                printf("Bootstrap: Failed to move to next file in zip\n");
-                unzClose(zf);
-                return false;
-            }
+        ZipEntry e;
+        if (unzGetFilePos64(zf, &e.pos) != UNZ_OK) {
+            unzClose(zf);
+            return false;
         }
+        e.outPath = outPath;
+        e.name = safeFilename;
+        e.nSize = fi.uncompressed_size;
+        vEntries.push_back(e);
+    }
+    unzClose(zf);
+
+    uint64_t nUnpacked = 0;
+    for (const auto& e : vEntries)
+        nUnpacked += e.nSize;
+    boost::system::error_code ecSpace;
+    boost::filesystem::space_info si = boost::filesystem::space(destDir, ecSpace);
+    if (!ecSpace && si.available < nUnpacked + 268435456ULL) {
+        printf("Bootstrap: Not enough disk space to extract, need %llu MB free\n",
+               (unsigned long long)(nUnpacked / 1048576));
+        return false;
     }
 
-    unzClose(zf);
+    // Largest first so the big block files overlap
+    std::stable_sort(vEntries.begin(), vEntries.end(),
+                     [](const ZipEntry& a, const ZipEntry& b) { return a.nSize > b.nSize; });
+
+    unsigned nThreads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    nThreads = std::min<unsigned>(nThreads, std::max<size_t>(1, vEntries.size()));
+    std::atomic<size_t> nNext(0);
+    std::atomic<bool> fFailed(false);
+    auto worker = [&]() {
+        unzFile wz = OpenZip(zipPath);
+        if (!wz) {
+            fFailed = true;
+            return;
+        }
+        std::vector<char> vRead(1 << 20), vOut(4 << 20);
+        for (size_t i; !fFailed && !fShutdown && (i = nNext++) < vEntries.size();) {
+            if (!ExtractEntry(wz, vEntries[i], vRead, vOut))
+                fFailed = true;
+        }
+        unzClose(wz);
+    };
+    std::vector<std::thread> vThreads;
+    for (unsigned t = 1; t < nThreads; ++t)
+        vThreads.emplace_back(worker);
+    worker();
+    for (auto& t : vThreads)
+        t.join();
+
+    if (fFailed || fShutdown)
+        return false;
     printf("Bootstrap: Extraction complete\n");
     return true;
 }
@@ -1076,50 +1171,18 @@ void ClearRequest(const boost::filesystem::path& dataDir)
 
 void CleanupTempFiles(const boost::filesystem::path& dataDir)
 {
-    boost::filesystem::remove(dataDir / "bootstrap_temp.zip");
-    boost::filesystem::remove(dataDir / "bootstrap_part.tmp");
     boost::system::error_code ec;
+    boost::filesystem::remove(dataDir / "bootstrap_temp.zip", ec);
+    boost::filesystem::remove(dataDir / "bootstrap_part.tmp", ec);
     boost::filesystem::remove_all(dataDir / "bootstrap_extract", ec);
 }
 
-static std::string Sha256File(const boost::filesystem::path& path)
+static std::string FinalHex(EVP_MD_CTX* ctx)
 {
-    FILE* f = OpenFile(path, "rb");
-    if (!f)
-        return "";
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
-    std::vector<unsigned char> buf(1 << 20);
-    size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0)
-        EVP_DigestUpdate(ctx, buf.data(), n);
-    bool fError = ferror(f) != 0;
-    fclose(f);
     unsigned char md[EVP_MAX_MD_SIZE];
     unsigned int mdLen = 0;
     EVP_DigestFinal_ex(ctx, md, &mdLen);
-    EVP_MD_CTX_free(ctx);
-    if (fError)
-        return "";
     return HexStr(md, md + mdLen);
-}
-
-static bool AppendFile(const boost::filesystem::path& from, const boost::filesystem::path& to)
-{
-    FILE* in = OpenFile(from, "rb");
-    FILE* out = OpenFile(to, "ab");
-    bool fOk = in && out;
-    std::vector<char> buf(1 << 20);
-    size_t n;
-    while (fOk && (n = fread(buf.data(), 1, buf.size(), in)) > 0)
-        fOk = fwrite(buf.data(), 1, n, out) == n;
-    if (fOk && ferror(in))
-        fOk = false;
-    if (in)
-        fclose(in);
-    if (out && fclose(out) != 0)
-        fOk = false;
-    return fOk;
 }
 
 static bool IsPartName(const std::string& name)
@@ -1152,10 +1215,10 @@ static int64_t RemoteSize(const std::string& url)
     return nSize;
 }
 
-// The joined zip and the extracted copy are on disk together
-static bool HasSpaceFor(const boost::filesystem::path& dataDir, int64_t nPartSize, int nParts)
+// The joined zip and the extracted copy (about 1.7x the zip) are on disk together
+static bool HasSpaceFor(const boost::filesystem::path& dataDir, int64_t nZipSize)
 {
-    const uint64_t nNeed = (uint64_t)nPartSize * nParts * 2 + 1073741824ULL;
+    const uint64_t nNeed = (uint64_t)nZipSize * 3 + 1073741824ULL;
     boost::system::error_code ec;
     boost::filesystem::space_info si = boost::filesystem::space(dataDir, ec);
     if (!ec && si.available < nNeed) {
@@ -1244,55 +1307,73 @@ bool ApplyManifest(const std::string& manifestUrl,
 
     const std::string base = manifestUrl.substr(0, manifestUrl.rfind('/') + 1);
     boost::filesystem::path tempZip = dataDir / "bootstrap_temp.zip";
-    boost::filesystem::path tempPart = dataDir / "bootstrap_part.tmp";
     CleanupTempFiles(dataDir);
 
+    std::unique_ptr<EVP_MD_CTX, void (*)(EVP_MD_CTX*)> ctxZip(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    EVP_DigestInit_ex(ctxZip.get(), EVP_sha256(), NULL);
     int nPart = 0;
     const int nParts = mapParts.size();
-    int64_t nPartSize = RemoteSize(base + mapParts.begin()->first);
+    // Exact total up front so progress does not jump on the short last part
+    int64_t nTotal = 0;
+    for (const auto& item : mapParts) {
+        int64_t n = RemoteSize(base + item.first);
+        if (n <= 0 || fShutdown) {
+            nTotal = 0;
+            break;
+        }
+        nTotal += n;
+    }
     fTryOlder = false;
-    if (nPartSize > 0 && !HasSpaceFor(dataDir, nPartSize, nParts))
+    if (fShutdown || (nTotal > 0 && !HasSpaceFor(dataDir, nTotal)))
         return false;
+    int64_t nPartSize = 0;
     for (const auto& item : mapParts) {
         ++nPart;
         uiInterface.InitMessage(strprintf(_("Downloading blockchain bootstrap (part %d of %d)..."), nPart, nParts));
         printf("Bootstrap: Part %d of %d: %s\n", nPart, nParts, item.first.c_str());
+        boost::system::error_code ecSize;
+        int64_t nBefore = (int64_t)boost::filesystem::file_size(tempZip, ecSize);
+        if (ecSize)
+            nBefore = 0;
 
         auto partProgress = [&](int64_t downloaded, int64_t total) {
             if (!progressCallback || total <= 0)
                 return;
+            const int64_t nDone = nBefore + downloaded;
             const int64_t nFull = nPartSize > 0 ? nPartSize : total;
-            const int64_t nAll = (int64_t)(nParts - 1) * nFull + (nPart == nParts ? total : nFull);
-            progressCallback((int64_t)(nPart - 1) * nFull + downloaded, nAll);
+            const int64_t nAll = nTotal > 0 ? nTotal : nBefore + total + (int64_t)(nParts - nPart) * nFull;
+            progressCallback(std::min(nDone, nAll), nAll);
         };
 
-        if (!Download(base + item.first, tempPart, partProgress)) {
+        // Streamed straight into the joined zip, hashed on the way in
+        EVP_MD_CTX* ctxPart = EVP_MD_CTX_new();
+        EVP_DigestInit_ex(ctxPart, EVP_sha256(), NULL);
+        std::vector<EVP_MD_CTX*> vHash;
+        vHash.push_back(ctxPart);
+        vHash.push_back(ctxZip.get());
+        bool fGot = DownloadTo(base + item.first, tempZip, true, vHash, partProgress);
+        std::string strPartHash = FinalHex(ctxPart);
+        EVP_MD_CTX_free(ctxPart);
+        if (!fGot) {
             CleanupTempFiles(dataDir);
             return false;
         }
-        if (Sha256File(tempPart) != item.second) {
+        if (strPartHash != item.second) {
             printf("Bootstrap: Checksum mismatch on %s\n", item.first.c_str());
             fTryOlder = true;
             CleanupTempFiles(dataDir);
             return false;
         }
-        if (!AppendFile(tempPart, tempZip)) {
-            printf("Bootstrap: Could not join %s (disk full?)\n", item.first.c_str());
-            CleanupTempFiles(dataDir);
-            return false;
-        }
         if (nPart == 1) {
-            nPartSize = boost::filesystem::file_size(tempPart);
-            if (!HasSpaceFor(dataDir, nPartSize, nParts)) {
+            nPartSize = (int64_t)boost::filesystem::file_size(tempZip) - nBefore;
+            if (nTotal <= 0 && !HasSpaceFor(dataDir, nPartSize * nParts)) {
                 CleanupTempFiles(dataDir);
                 return false;
             }
         }
-        boost::filesystem::remove(tempPart);
     }
 
-    uiInterface.InitMessage(_("Verifying blockchain bootstrap..."));
-    if (Sha256File(tempZip) != strZipHash) {
+    if (FinalHex(ctxZip.get()) != strZipHash) {
         printf("Bootstrap: Checksum mismatch on the joined zip\n");
         fTryOlder = true;
         CleanupTempFiles(dataDir);
