@@ -533,6 +533,7 @@ set(INNOVA_CXX_SOURCES
     src/qt/nyxv2dialog.cpp
     src/qt/emojipicker.cpp
     src/qt/linkpreview.cpp
+    src/qt/guiwatchdog.cpp
     src/qt/walletworker.cpp
     src/rpchyperfile.cpp
     src/qt/termsofuse.cpp
@@ -711,6 +712,7 @@ set(INNOVA_HEADERS
     src/qt/nyxv2dialog.h
     src/qt/emojipicker.h
     src/qt/linkpreview.h
+    src/qt/guiwatchdog.h
     src/qt/walletworker.h
     src/qt/multisigaddressentry.h
     src/qt/multisiginputentry.h
