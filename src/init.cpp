@@ -752,6 +752,11 @@ std::string HelpMessage()
         "  -pid=<file>            " + _("Specify pid file (default: innovad.pid)") + "\n" +
         "  -datadir=<dir>         " + _("Specify data directory") + "\n" +
         "  -wallet=<dir>          " + _("Specify wallet file (within data directory)") + "\n" +
+        "  -getbootstrap          " + _("Download and apply the release bootstrap at startup") + "\n" +
+        "  -nobootstrap           " + _("Never download a bootstrap, and drop a pending one") + "\n" +
+        "  -bootstrapurl=<url>    " + _("Bootstrap manifest URL on an allowed host") + "\n" +
+        "  -bootstrapconnections=<n> " + _("Parallel bootstrap download connections, 1 to 16 (default: 4)") + "\n" +
+        "  -bootstrapchunkmb=<n>  " + _("Bootstrap download range size in MB, 1 to 1024 (default: 64)") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 300 while syncing, 64 once synced)") + "\n" +
         "  -mallocarenas=<n>      " + _("Cap glibc malloc arenas unless MALLOC_ARENA_MAX is set (default: 2)") + "\n" +
         "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n" +
@@ -2474,7 +2479,11 @@ bool AppInit2()
     // The journal names the stage directory, so recover before any cleanup
     Bootstrap::RecoverJournal(GetDataDir());
     bool fBootstrapRun = false;
-    if (!fTestNet && !fRegTest)
+    // An unfinished rollback must not be overwritten by a new apply
+    const bool fJournalLeft = fs::exists(GetDataDir() / Bootstrap::JOURNAL_FILENAME);
+    if (fJournalLeft)
+        printf("Bootstrap: %s still present, not applying a bootstrap this start\n", Bootstrap::JOURNAL_FILENAME.c_str());
+    if (!fTestNet && !fRegTest && !fJournalLeft)
     {
       try
       {
@@ -2593,10 +2602,11 @@ bool AppInit2()
       catch (const std::exception& e)
       {
           printf("Bootstrap: failed: %s\n", e.what());
+          try { Bootstrap::ClearRequest(GetDataDir()); } catch (...) {}
       }
     }
     // Leftovers of an interrupted run that is not being resumed
-    if (!fBootstrapRun)
+    if (!fBootstrapRun && !fJournalLeft)
         Bootstrap::CleanupTempFiles(GetDataDir());
     if (ShutdownRequested())
         return false;

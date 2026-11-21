@@ -82,11 +82,11 @@ enum DlResult { DL_OK, DL_FAIL, DL_BADHASH, DL_NORANGE };
 
 // Fetches the parts into file at their offsets over nConns connections, in nChunk ranges (0 = whole
 // parts), hashing each part and the whole file in order. Verified parts listed in stateFile are re-hashed
-// and kept. fAnyScheme admits non-https URLs (tests).
+// and kept. fAnyScheme admits non-https URLs (tests). fWholeOnly (nChunk 0) never sends a Range header.
 DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& strZipHash,
                        const boost::filesystem::path& file, const boost::filesystem::path& stateFile,
                        int nConns, int64_t nChunk, ProgressCallback progressCallback = nullptr,
-                       bool fAnyScheme = false);
+                       bool fAnyScheme = false, bool fWholeOnly = false);
 
 // Rate over the last few seconds and a progress line with MB/s and time left
 class RateMeter {

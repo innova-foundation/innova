@@ -499,6 +499,7 @@ struct Fetch {
     std::vector<std::unique_ptr<Span> > vSpans;
     boost::filesystem::path file;
     bool fAnyScheme = false;
+    bool fWholeOnly = false;
     std::atomic<size_t> nNext{0};
     std::atomic<bool> fFail{false}, fNoRange{false}, fBadSize{false};
 };
@@ -509,6 +510,7 @@ struct SpanWrite {
     FILE* fp;
     CURL* curl;
     bool fRanged, fChecked, fNoRange, fOver;
+    int64_t nSkip;
 };
 
 size_t SpanWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
@@ -524,6 +526,15 @@ size_t SpanWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
             return 0;
         }
         w->fChecked = true;
+    }
+    if (w->nSkip > 0) {
+        const size_t nDrop = (size_t)std::min<int64_t>(w->nSkip, n);
+        w->nSkip -= nDrop;
+        if (nDrop == n)
+            return n;
+        ptr = static_cast<char*>(ptr) + nDrop;
+        const size_t nRest = n - nDrop;
+        return SpanWriteCallback(ptr, 1, nRest, userdata) == nRest ? n : 0;
     }
     const int64_t nGot = w->s->nGot.load();
     if (nGot + (int64_t)n > w->s->nLen) {
@@ -554,9 +565,10 @@ bool FetchSpan(CURL* curl, FILE* fp, Fetch& f, Span& s)
         if (FileSeek(fp, s.nOff + nGot) != 0)
             return false;
         const int64_t a = s.nOff - nPartOff + nGot, b = s.nOff - nPartOff + s.nLen - 1;
-        const bool fRanged = !(a == 0 && b == part.nSize - 1);
+        // Without range support a retry refetches the whole part and skips what is written
+        const bool fRanged = !(a == 0 && b == part.nSize - 1) && !f.fWholeOnly;
         const std::string strRange = strprintf("%lld-%lld", (long long)a, (long long)b);
-        SpanWrite w = {&f, &s, fp, curl, fRanged, false, false, false};
+        SpanWrite w = {&f, &s, fp, curl, fRanged, false, false, false, f.fWholeOnly ? nGot : 0};
         curl_easy_setopt(curl, CURLOPT_URL, part.url.c_str());
         curl_easy_setopt(curl, CURLOPT_RANGE, fRanged ? strRange.c_str() : NULL);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &w);
@@ -653,6 +665,32 @@ bool HashRange(FILE* fr, int64_t nOff, int64_t nLen, std::vector<char>& vBuf, EV
 }
 
 static std::vector<bool> ReadPartsState(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts,
+                                        const std::vector<int64_t>& vOff);
+
+// The zip is preallocated, so its size says nothing about what was fetched
+static int64_t VerifiedBytes(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts)
+{
+    std::vector<int64_t> vOff;
+    int64_t nOff = 0;
+    for (const auto& p : vParts)
+        nOff += p.nSize;
+    boost::system::error_code ec;
+    if ((int64_t)boost::filesystem::file_size(stateFile.parent_path() / TEMP_ZIP, ec) != nOff || ec)
+        return 0;
+    nOff = 0;
+    for (const auto& p : vParts) {
+        vOff.push_back(nOff);
+        nOff += p.nSize;
+    }
+    std::vector<bool> vHave = ReadPartsState(stateFile, vParts, vOff);
+    int64_t n = 0;
+    for (size_t i = 0; i < vParts.size(); ++i)
+        if (vHave[i])
+            n += vParts[i].nSize;
+    return n;
+}
+
+static std::vector<bool> ReadPartsState(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts,
                                         const std::vector<int64_t>& vOff)
 {
     std::vector<bool> vHave(vParts.size(), false);
@@ -676,7 +714,8 @@ static std::vector<bool> ReadPartsState(const boost::filesystem::path& stateFile
 
 DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& strZipHash,
                        const boost::filesystem::path& file, const boost::filesystem::path& stateFile,
-                       int nConns, int64_t nChunk, ProgressCallback progressCallback, bool fAnyScheme)
+                       int nConns, int64_t nChunk, ProgressCallback progressCallback, bool fAnyScheme,
+                       bool fWholeOnly)
 {
     namespace fs = boost::filesystem;
     boost::system::error_code ec;
@@ -686,6 +725,7 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
     f.vParts = vParts;
     f.file = file;
     f.fAnyScheme = fAnyScheme;
+    f.fWholeOnly = fWholeOnly && nChunk == 0;
     int64_t nTotal = 0;
     for (const auto& p : vParts) {
         if (p.nSize <= 0 || p.nSize > MAX_PART_SIZE) {
@@ -745,7 +785,7 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
                 fclose(fr);
                 fs::remove(stateFile, ec);
                 fs::remove(file, ec);
-                return DownloadParts(vParts, strZipHash, file, stateFile, nConns, nChunk, progressCallback, fAnyScheme);
+                return DownloadParts(vParts, strZipHash, file, stateFile, nConns, nChunk, progressCallback, fAnyScheme, fWholeOnly);
             }
             continue;
         }
@@ -788,8 +828,13 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
     const int64_t nStart = GetTimeMillis();
     int64_t nPartStart = nStart;
     std::vector<std::thread> vThreads;
-    for (int t = 0; t < nConns; ++t)
-        vThreads.emplace_back(SpanWorker, &f);
+    try {
+        for (int t = 0; t < nConns; ++t)
+            vThreads.emplace_back(SpanWorker, &f);
+    } catch (const std::exception& e) {
+        printf("Bootstrap: could not start download threads: %s\n", e.what());
+        f.fFail = true;
+    }
 
     // Hash in file order as the contiguous written prefix grows
     DlResult result = DL_OK;
@@ -990,8 +1035,15 @@ static bool ExtractEntry(unzFile zf, const ZipEntry& e, std::vector<char>& vRead
 
     int len;
     uint64_t nWritten = 0;
+#ifdef __linux__
+    uint64_t nKicked = 0, nWaited = 0;
+#endif
     bool fOk = true;
     while ((len = unzReadCurrentFile(zf, vRead.data(), vRead.size())) > 0) {
+        if (Stopping()) {
+            fOk = false;
+            break;
+        }
         nWritten += len;
         // The declared size bounds the inflate, whatever the stream says
         if (nWritten > e.nSize) {
@@ -1004,6 +1056,18 @@ static bool ExtractEntry(unzFile zf, const ZipEntry& e, std::vector<char>& vRead
             fOk = false;
             break;
         }
+#ifdef __linux__
+        // Write back as we go so the closing fsync, and a stop, stay short
+        if (nWritten - nKicked >= (64u << 20) && fflush(fout) == 0) {
+            const int fd = fileno(fout);
+            if (nKicked > nWaited)
+                sync_file_range(fd, nWaited, nKicked - nWaited,
+                                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+            sync_file_range(fd, nKicked, nWritten - nKicked, SYNC_FILE_RANGE_WRITE);
+            nWaited = nKicked;
+            nKicked = nWritten;
+        }
+#endif
     }
     // On disk before the old chain is dropped
     if (fOk && !FileCommit(fout)) {
@@ -1839,19 +1903,17 @@ bool ApplyManifest(const std::string& manifestUrl,
         vParts.push_back(p);
     }
     fTryOlder = false;
-    boost::system::error_code ecSize;
-    int64_t nHave = (int64_t)boost::filesystem::file_size(tempZip, ecSize);
-    if (Stopping() || !HasSpaceFor(dataDir, nTotal, ecSize ? 0 : nHave))
+    if (Stopping() || !HasSpaceFor(dataDir, nTotal, VerifiedBytes(dataDir / PARTS_STATE, vParts)))
         return false;
 
     uiInterface.InitMessage(_("Downloading blockchain bootstrap..."));
     const int nConns = std::max(1, std::min(16, (int)GetArg("-bootstrapconnections", 4)));
-    const int64_t nChunk = std::max<int64_t>(1, GetArg("-bootstrapchunkmb", 64)) << 20;
+    const int64_t nChunk = std::max<int64_t>(1, std::min<int64_t>(1024, GetArg("-bootstrapchunkmb", 64))) << 20;
     DlResult r = DownloadParts(vParts, strZipHash, tempZip, dataDir / PARTS_STATE,
                                nConns, nConns > 1 ? nChunk : 0, progressCallback);
     if (r == DL_NORANGE && !Stopping()) {
         printf("Bootstrap: the server ignores ranges, continuing over one connection\n");
-        r = DownloadParts(vParts, strZipHash, tempZip, dataDir / PARTS_STATE, 1, 0, progressCallback);
+        r = DownloadParts(vParts, strZipHash, tempZip, dataDir / PARTS_STATE, 1, 0, progressCallback, false, true);
     }
     if (r == DL_BADHASH) {
         fTryOlder = true;
@@ -1859,8 +1921,13 @@ bool ApplyManifest(const std::string& manifestUrl,
         return false;
     }
     if (r != DL_OK) {
-        // Verified parts stay for the next attempt
-        printf(Stopping() ? "Bootstrap: download stopped, verified parts kept\n" : "Bootstrap: download failed, verified parts kept\n");
+        if (Stopping()) {
+            printf("Bootstrap: download stopped, verified parts kept\n");
+        } else {
+            // Not resumed without a new request, so not left in a running datadir
+            printf("Bootstrap: download failed\n");
+            CleanupTempFiles(dataDir);
+        }
         return false;
     }
 
