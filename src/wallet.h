@@ -592,6 +592,11 @@ public:
     bool ListPrivacyVNextCollateralCandidates(
         std::vector<CPrivacyVNextCollateralCandidate>& vOut,
         std::string& strErrorOut) const;
+    // The context the attestation signs: tagged for a held capsule, refused when an
+    // ordinary context carries the tag from the CN payee fork.
+    bool GetPrivacyVNextAttestationSignedContext(const uint256& hashContext, int nHeight,
+                                                 uint256& hashSigned, bool& fCapsule,
+                                                 std::string& strErrorOut) const;
     bool CreatePrivacyVNextCollateralAttestation(
         const CPrivacyVNextWalletNote& note,
         const uint256& hashContext,

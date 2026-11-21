@@ -2177,6 +2177,46 @@ BOOST_AUTO_TEST_CASE(capsule_publication_indexed_only_from_fork)
         mempool.mapTx.erase(tx.GetHash());
         BOOST_CHECK(!IsCNPayoutAttestationAwaitingPublication(attestEffects, none, 150));
     }
+
+    // Pool treatment shared by mempool accept, SetBestChain and the miner.
+    {
+        const uint256 tagged = CNPayoutAttestationContext(descriptor);
+        PrivacyVNextDigest registration;
+        std::copy(tagged.begin(), tagged.end(), registration.begin());
+        std::vector<unsigned char> attestPayload;
+        PrivacyVNextDigest image;
+        BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextCollateralAttestationPayload(
+            LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
+            NoTransparentSide(), registration, note.spend, attestPayload, image, error), error);
+        const CTransaction attest = CarryingTx(attestPayload, 1500000092);
+        const CCNPayeeState none;
+        LOCK(mempool.cs);
+        // No pooled and no indexed publication: refused by accept, skipped by the miner,
+        // evicted by SetBestChain.
+        BOOST_CHECK_EQUAL(ClassifyCNPayoutAttestationTx(none, attest, 150, error),
+                          CN_ATTEST_POOL_REFUSE);
+        BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not indexed");
+        // After a reorg disconnects the publication and pools it again, the attestation waits.
+        mempool.mapTx[tx.GetHash()] = tx;
+        BOOST_CHECK_EQUAL(ClassifyCNPayoutAttestationTx(none, attest, 150, error),
+                          CN_ATTEST_POOL_WAIT);
+        BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not yet mined");
+        // Indexed live: judged on the capsule, which names another collateral here.
+        BOOST_CHECK_EQUAL(ClassifyCNPayoutAttestationTx(at, attest, 150, error),
+                          CN_ATTEST_POOL_REFUSE);
+        mempool.mapTx.erase(tx.GetHash());
+        // Below F nothing is judged.
+        BOOST_CHECK_EQUAL(ClassifyCNPayoutAttestationTx(none, attest, 99, error),
+                          CN_ATTEST_POOL_OK);
+        // An untagged context is an ordinary attestation.
+        std::copy(descriptor.begin(), descriptor.end(), registration.begin());
+        BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextCollateralAttestationPayload(
+            LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
+            NoTransparentSide(), registration, note.spend, attestPayload, image, error), error);
+        BOOST_CHECK_EQUAL(ClassifyCNPayoutAttestationTx(
+                              none, CarryingTx(attestPayload, 1500000093), 150, error),
+                          CN_ATTEST_POOL_OK);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(capsule_builder_refuses_before_fork)
@@ -2215,6 +2255,70 @@ BOOST_AUTO_TEST_CASE(capsule_builder_refuses_before_fork)
     nRegtestCNPayeeHeight = nBestHeight + 1;
     BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note, capsule.descriptor, false, tx, key, error));
     BOOST_CHECK_NE(error, "shielded CN registration has not activated");
+}
+
+BOOST_AUTO_TEST_CASE(wallet_capsule_attestation_signs_tagged_context)
+{
+    LOCK(cs_main);
+    struct Fork
+    {
+        int saved = nRegtestCNPayeeHeight;
+        Fork() { nRegtestCNPayeeHeight = 100; }
+        ~Fork() { nRegtestCNPayeeHeight = saved; }
+    } fork;
+    CWallet wallet;
+    std::vector<unsigned char> bytes;
+    PrivacyVNextDerivedKeys keys;
+    std::string error;
+    BOOST_REQUIRE(MakeTestCNCapsule(uint256(9), 0x2b, CN_PAYOUT_KIND_ATTESTED, bytes, keys, error));
+    CPrivacyVNextCNCapsule capsule;
+    capsule.descriptor = CNPayoutDescriptor(bytes);
+    capsule.vchCapsule = bytes;
+    wallet.mapPrivacyVNextCNCapsules[capsule.descriptor] = capsule;
+
+    uint256 signedContext;
+    bool fCapsule = false;
+    BOOST_REQUIRE(wallet.GetPrivacyVNextAttestationSignedContext(capsule.descriptor, 150,
+                                                                 signedContext, fCapsule, error));
+    BOOST_CHECK(fCapsule);
+    BOOST_CHECK(signedContext == CNPayoutAttestationContext(capsule.descriptor));
+    BOOST_CHECK(IsCNPayoutAttestationContext(signedContext));
+
+    // An ordinary context is signed unchanged.
+    const uint256 ordinary(0x1234);
+    BOOST_REQUIRE(wallet.GetPrivacyVNextAttestationSignedContext(ordinary, 150, signedContext,
+                                                                 fCapsule, error));
+    BOOST_CHECK(!fCapsule);
+    BOOST_CHECK(signedContext == ordinary);
+
+    // An ordinary context carrying the tag is refused from F, before any proof is built.
+    const uint256 collides = CNPayoutAttestationContext(uint256(0x5678));
+    BOOST_CHECK(!wallet.GetPrivacyVNextAttestationSignedContext(collides, 150, signedContext,
+                                                                fCapsule, error));
+    BOOST_CHECK_EQUAL(error, "the registration context collides with the capsule tag; "
+                             "derive a new context");
+    BOOST_REQUIRE(wallet.GetPrivacyVNextAttestationSignedContext(collides, 99, signedContext,
+                                                                 fCapsule, error));
+    BOOST_CHECK(signedContext == collides);
+    CPrivacyVNextWalletNote note;
+    CWalletTx tx;
+    uint256 key;
+    wallet.privacyVNextSeedRecord.nGeneration = PRIVACY_VNEXT_WALLET_SEED_GENERATION;
+    wallet.vchPrivacyVNextSeed.assign(32, 0x29);
+    note.nAmount = kTier;
+    note.vchOwner.assign(32, 1);
+    note.vchNullifierBase.assign(32, 2);
+    note.vchCommitment.assign(32, 3);
+    note.vchSpendSecret.assign(32, 4);
+    note.vchY.assign(32, 5);
+    note.vchMask.assign(32, 6);
+    note.vchKeyImage.assign(32, 7);
+    const int nSaved = nRegtestCNPayeeHeight;
+    nRegtestCNPayeeHeight = nBestHeight + 1;
+    BOOST_CHECK(!wallet.CreatePrivacyVNextCollateralAttestation(note, collides, false, tx, key, error));
+    BOOST_CHECK_EQUAL(error, "the registration context collides with the capsule tag; "
+                             "derive a new context");
+    nRegtestCNPayeeHeight = nSaved;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

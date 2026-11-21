@@ -14062,6 +14062,30 @@ bool CWallet::ListPrivacyVNextCollateralCandidates(
 
 // Build the attestation. It spends nothing: the note is named, its key image is
 // published to the watch set, and the note stays where it is.
+bool CWallet::GetPrivacyVNextAttestationSignedContext(const uint256& hashContext, int nHeight,
+                                                      uint256& hashSigned, bool& fCapsule,
+                                                      std::string& strErrorOut) const
+{
+    {
+        LOCK(cs_shielded);
+        fCapsule = mapPrivacyVNextCNCapsules.count(hashContext) != 0;
+    }
+    if (fCapsule)
+    {
+        hashSigned = CNPayoutAttestationContext(hashContext);
+        return true;
+    }
+    // From F a tagged context names a capsule; an ordinary one carrying the tag is refused.
+    if (IsCNPayeeActiveAtHeight(nHeight) && IsCNPayoutAttestationContext(hashContext))
+    {
+        strErrorOut = "the registration context collides with the capsule tag; "
+                      "derive a new context";
+        return false;
+    }
+    hashSigned = hashContext;
+    return true;
+}
+
 bool CWallet::CreatePrivacyVNextCollateralAttestation(
     const CPrivacyVNextWalletNote& note,
     const uint256& hashContext,
@@ -14094,10 +14118,15 @@ bool CWallet::CreatePrivacyVNextCollateralAttestation(
         return false;
     }
     bool fCapsuleContext = false;
+    uint256 hashSigned;
+    int nNextHeight = 0;
     {
-        LOCK(cs_shielded);
-        fCapsuleContext = mapPrivacyVNextCNCapsules.count(hashContext) != 0;
+        LOCK(cs_main);
+        nNextHeight = nBestHeight + 1;
     }
+    if (!GetPrivacyVNextAttestationSignedContext(hashContext, nNextHeight, hashSigned,
+                                                 fCapsuleContext, strErrorOut))
+        return false;
     if (fCapsuleContext)
     {
         LOCK(cs_main);
@@ -14177,8 +14206,6 @@ bool CWallet::CreatePrivacyVNextCollateralAttestation(
     PrivacyVNextDigest finalizedRoot;
     std::memcpy(finalizedRoot.data(), &vchAnchorRoot[0], 32);
     PrivacyVNextDigest context;
-    const uint256 hashSigned =
-        fCapsuleContext ? CNPayoutAttestationContext(hashContext) : hashContext;
     std::memcpy(context.data(), hashSigned.begin(), 32);
 
     CTransaction txNew;

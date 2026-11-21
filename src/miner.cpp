@@ -1534,11 +1534,8 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                         fCNPayeeStateLoaded = true;
                     }
                     std::string strBindingError;
-                    if (IsCNPayoutAttestationTxAwaitingPublication(tx, cnPayeeState, nCandidateHeight))
-                        strBindingError = "its capsule publication is not yet mined";
-                    if (!strBindingError.empty() ||
-                        !CheckCNPayoutAttestationTx(cnPayeeState, tx, nCandidateHeight,
-                                                    strBindingError))
+                    if (ClassifyCNPayoutAttestationTx(cnPayeeState, tx, nCandidateHeight,
+                                                      strBindingError) != CN_ATTEST_POOL_OK)
                     {
                         printf("CreateNewBlock: skipping IV5 attestation %s: %s\n",
                                tx.GetHash().ToString().substr(0,10).c_str(),

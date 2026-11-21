@@ -4352,20 +4352,14 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             IsCNPayeeActiveAtHeight(nEffectiveMempoolHeight))
         {
             std::string strBindingError;
-            bool fBindingLocal = false;
             const std::shared_ptr<const CCNPayeeState> pState =
                 GetMempoolCNPayeeState(txdb, pindexBest);
             if (!pState)
                 return error("CTxMemPool::accept() : CN payee state unavailable");
-            const CCNPayeeState& state = *pState;
             // Its publication must be mined first, or the key is consumed with no payee.
-            {
-                LOCK(mempool.cs);
-                if (IsCNPayoutAttestationAwaitingPublication(effects, state, nEffectiveMempoolHeight))
-                    return error("CTxMemPool::accept() : CN payout capsule publication is not yet mined");
-            }
-            if (!CheckCNPayoutAttestation(state, effects, nEffectiveMempoolHeight, fBindingLocal,
-                                          strBindingError))
+            LOCK(mempool.cs);
+            if (ClassifyCNPayoutAttestationTx(*pState, tx, nEffectiveMempoolHeight,
+                                              strBindingError) != CN_ATTEST_POOL_OK)
                 return error("CTxMemPool::accept() : %s", strBindingError.c_str());
         }
 
@@ -11128,6 +11122,22 @@ bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx,
     return IsCNPayoutAttestationAwaitingPublication(effects, state, nHeight);
 }
 
+CNPayoutAttestationPoolAction ClassifyCNPayoutAttestationTx(const CCNPayeeState& state,
+                                                            const CTransaction& tx, int nHeight,
+                                                            std::string& error)
+{
+    error.clear();
+    if (IsCNPayoutAttestationTxAwaitingPublication(tx, state, nHeight))
+    {
+        error = "CN payout capsule publication is not yet mined";
+        return CN_ATTEST_POOL_WAIT;
+    }
+    bool fLocal = false;
+    if (CheckCNPayoutAttestationTx(state, tx, nHeight, error, &fLocal))
+        return CN_ATTEST_POOL_OK;
+    return fLocal ? CN_ATTEST_POOL_LOCAL : CN_ATTEST_POOL_REFUSE;
+}
+
 bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,
                                 std::string& error, bool* pfLocalFailure)
 {
@@ -17394,14 +17404,9 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                         if (fPayeeStateFailed) continue;
                     }
                     // A publication still pooled keeps its attestation waiting.
-                    if (IsCNPayoutAttestationTxAwaitingPublication(it->second, *pPayeeState,
-                                                                   nBestHeight + 1))
-                        continue;
                     std::string strBindingError;
-                    bool fBindingLocal = false;
-                    if (!CheckCNPayoutAttestationTx(*pPayeeState, it->second, nBestHeight + 1,
-                                                    strBindingError, &fBindingLocal) &&
-                        !fBindingLocal)
+                    if (ClassifyCNPayoutAttestationTx(*pPayeeState, it->second, nBestHeight + 1,
+                                                      strBindingError) == CN_ATTEST_POOL_REFUSE)
                         vMismatched.push_back(it->second);
                 }
             }

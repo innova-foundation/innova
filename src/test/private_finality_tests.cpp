@@ -275,17 +275,24 @@ BOOST_AUTO_TEST_CASE(predicate_mainnet_geometry_and_testnet_unset)
     {
         NetworkGuard mainnet(false, false);
         BOOST_CHECK_EQUAL(FORK_HEIGHT_PRIVATE_FINALITY, MAINNET_FORK_5205_HEIGHT);
-        BOOST_CHECK_EQUAL(GetEpochForHeight(9189840), 139316);
-        BOOST_CHECK_EQUAL(GetEpochBoundaryHeight64(139316), 9189840);
-        BOOST_CHECK_EQUAL(GetEpochBoundaryHeight64(139317), 9190140);
-        BOOST_CHECK(!IsPrivateFinalityActiveForEpoch(139316));
-        BOOST_CHECK(IsPrivateFinalityActiveForEpoch(139317));
-        BOOST_CHECK_EQUAL(GetFirstPrivateFinalityEpoch(), 139317);
+        const int nFork = MAINNET_FORK_5205_HEIGHT;
+        const int nLastPublic = GetEpochForHeight(nFork);
+        const int nFirstPrivate = nLastPublic + 1;
+        const int nLastStart = (int)GetEpochBoundaryHeight64(nLastPublic);
+        const int nFirstStart = (int)GetEpochBoundaryHeight64(nFirstPrivate);
+        BOOST_CHECK_EQUAL(nLastPublic, 139833);
+        BOOST_CHECK_LE(nLastStart, nFork);
+        BOOST_CHECK_GT(nFirstStart, nFork);
+        BOOST_CHECK(!IsPrivateFinalityActiveForEpoch(nLastPublic));
+        BOOST_CHECK(IsPrivateFinalityActiveForEpoch(nFirstPrivate));
+        BOOST_CHECK_EQUAL(GetFirstPrivateFinalityEpoch(), nFirstPrivate);
         BOOST_CHECK(CheckPrivateFinalityForkConfig().empty());
-        // Every object of 139,316 that depends on the vote window sits below the fork.
-        BOOST_CHECK_LT(9189840 + GetFinalityVoteSetCloseOffset(9189840), MAINNET_FORK_5205_HEIGHT);
-        BOOST_CHECK_EQUAL(GetFinalityMaxBlockNoteVotes(139316), FINALITY_MAX_BLOCK_NOTE_VOTES);
-        BOOST_CHECK_EQUAL(GetFinalityMaxBlockNoteVotes(139317), FINALITY_PRIVATE_MAX_BLOCK_NOTE_VOTES);
+        // The last public epoch's vote window and settlement end below the fork.
+        BOOST_CHECK_LT(nLastStart + GetFinalityVoteSetCloseOffset(nLastStart), nFork);
+        BOOST_CHECK_LT(nLastStart + GetFinalityVoteInclusionWindow(nLastStart), nFork);
+        BOOST_CHECK_LT(GetFinalitySettlementHeight(nLastPublic, nLastStart), nFork);
+        BOOST_CHECK_EQUAL(GetFinalityMaxBlockNoteVotes(nLastPublic), FINALITY_MAX_BLOCK_NOTE_VOTES);
+        BOOST_CHECK_EQUAL(GetFinalityMaxBlockNoteVotes(nFirstPrivate), FINALITY_PRIVATE_MAX_BLOCK_NOTE_VOTES);
     }
     {
         NetworkGuard testnet(false, true);

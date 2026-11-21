@@ -823,6 +823,27 @@ BOOST_AUTO_TEST_CASE(capsule_attestation_context_is_tagged_and_needs_live_public
     BOOST_CHECK(FindCNPayoutPublicationByContext(crowded, tagged, 200, NULL, &found) != NULL);
     BOOST_CHECK(found == descriptor);
 
+    // Two live publications sharing bytes 4..31 name no single capsule.
+    uint256 twin = descriptor, twinLow = descriptor;
+    twin.begin()[0] ^= 1;
+    twinLow.begin()[3] ^= 0x80;
+    CCNPayeeState twins = crowded;
+    twins.publications[twin] = publication;
+    bool fTwinKnown = false;
+    BOOST_CHECK(FindCNPayoutPublicationByContext(twins, tagged, 200, &fTwinKnown, NULL) == NULL);
+    BOOST_CHECK(fTwinKnown);
+    BOOST_CHECK(!CheckCNPayoutAttestation(twins, effects, 200, fLocal, error));
+    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not live");
+    // A matching neighbour that is not live leaves the live one as the single match.
+    CCNPayeeState stale = crowded;
+    CCNPayoutPublication late = publication;
+    late.height = 200;
+    stale.publications[twin] = late;
+    stale.publications[twinLow] = late;
+    found = uint256();
+    BOOST_CHECK(FindCNPayoutPublicationByContext(stale, tagged, 200, NULL, &found) != NULL);
+    BOOST_CHECK(found == descriptor);
+
     // Ordinary attestations are unaffected, including the bare descriptor.
     PrivacyVNextStateEffects ordinary = effects;
     ordinary.registrationContext.fill(0x33);

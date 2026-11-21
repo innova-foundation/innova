@@ -157,6 +157,18 @@ bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& 
 // Policy: whether a capsule publication for this tagged context is still in the mempool, so an
 // attestation naming it must wait. Caller holds mempool.cs.
 bool IsCNPayoutPublicationPooled(const uint256& context);
+// Pool treatment of an attestation tx at nHeight: OK, WAIT (its publication is still
+// pooled), REFUSE (invalid), LOCAL (local failure). Caller holds mempool.cs.
+enum CNPayoutAttestationPoolAction
+{
+    CN_ATTEST_POOL_OK,
+    CN_ATTEST_POOL_WAIT,
+    CN_ATTEST_POOL_REFUSE,
+    CN_ATTEST_POOL_LOCAL,
+};
+CNPayoutAttestationPoolAction ClassifyCNPayoutAttestationTx(const CCNPayeeState& state,
+                                                            const CTransaction& tx, int nHeight,
+                                                            std::string& error);
 // A descriptor already indexed live at nHeight never waits.
 bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects,
                                               const CCNPayeeState& state, int nHeight);
