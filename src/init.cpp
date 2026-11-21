@@ -688,7 +688,8 @@ bool AppInit(int argc, char* argv[])
     };
     if (!fRet)
     {
-        nShutdownExitCode = 1;
+        // A stop requested during startup is a clean exit
+        nShutdownExitCode = fRequestShutdown ? 0 : 1;
         Shutdown(NULL);
     }
 
@@ -2470,9 +2471,13 @@ bool AppInit2()
 
     // ********************************************************* Step 6.5: Bootstrap download (optional)
 
+    // The journal names the stage directory, so recover before any cleanup
     Bootstrap::RecoverJournal(GetDataDir());
+    bool fBootstrapRun = false;
     if (!fTestNet && !fRegTest)
     {
+      try
+      {
         std::string strRequestUrl;
         // Cleared once the apply returns: a crash mid-apply retries, a failure does not
         bool fRequested = Bootstrap::ReadRequest(GetDataDir(), strRequestUrl);
@@ -2485,23 +2490,35 @@ bool AppInit2()
 #ifdef QT_GUI
             fGetBootstrap = false;
 #else
-            printf("\n");
-            printf("===============================================================\n");
-            printf("  Innova Core - First Time Setup\n");
-            printf("===============================================================\n");
-            printf("\n");
-            printf("  No blockchain data found. How would you like to sync?\n\n");
-            printf("  [1] Download bootstrap (faster, several GB download)\n");
-            printf("  [2] Sync from genesis block (slower, full verification)\n");
-            printf("\n");
-            printf("  Enter choice [1/2]: ");
-            fflush(stdout);
+#ifdef WIN32
+            const bool fTty = _isatty(_fileno(stdin)) && _isatty(_fileno(stdout));
+#else
+            const bool fTty = isatty(fileno(stdin)) && isatty(fileno(stdout));
+#endif
+            // No terminal to answer: sync from the network rather than wait unseen
+            if (fTty)
+            {
+                startupBanner.End();
+                fprintf(stdout, "\n");
+                fprintf(stdout, "===============================================================\n");
+                fprintf(stdout, "  Innova Core - First Time Setup\n");
+                fprintf(stdout, "===============================================================\n");
+                fprintf(stdout, "\n");
+                fprintf(stdout, "  No blockchain data found. How would you like to sync?\n\n");
+                fprintf(stdout, "  [1] Download bootstrap (faster, several GB download)\n");
+                fprintf(stdout, "  [2] Sync from genesis block (slower, full verification)\n");
+                fprintf(stdout, "\n");
+                fprintf(stdout, "  Enter choice [1/2]: ");
+                fflush(stdout);
 
-            char choice = '2';
-            if (scanf(" %c", &choice) != 1) {
-                choice = '2';
+                char choice = '2';
+                if (scanf(" %c", &choice) != 1) {
+                    choice = '2';
+                }
+                fGetBootstrap = (choice == '1');
             }
-            fGetBootstrap = (choice == '1');
+            else
+                printf("Bootstrap: no terminal for the first-run prompt, syncing from the network (use -getbootstrap)\n");
 #endif
         }
 
@@ -2521,42 +2538,46 @@ bool AppInit2()
 
         if (fGetBootstrap && !fNoBootstrap)
         {
+            fBootstrapRun = true;
+            Bootstrap::CleanupTempFiles(GetDataDir(), true);
+            Bootstrap::SetNativeTorReady(fNativeTor);
             std::string url = GetArg("-bootstrapurl", strRequestUrl);
             printf("\n");
 
-            int64_t lastPercent = -1;
-            auto progressCallback = [&lastPercent](int64_t downloaded, int64_t total) {
-                if (total > 0) {
-                    int64_t percent = static_cast<int64_t>((static_cast<double>(downloaded) / total) * 100.0);
-                    if (percent > 100) percent = 100;
-                    if (percent < 0) percent = 0;
-                    if (percent != lastPercent) {
-                        uiInterface.InitMessage(strprintf(_("Downloading blockchain bootstrap... %d%% (%d / %d MB)"),
-                                                          (int)percent, (int)(downloaded / 1048576), (int)(total / 1048576)));
-                        if (percent % 5 == 0) {
-                            printf("Bootstrap download: %lld%% (%lld MB / %lld MB)\n",
-                                   (long long)percent,
-                                   (long long)(downloaded / 1048576),
-                                   (long long)(total / 1048576));
-                            fflush(stdout);
-                        }
-                        lastPercent = percent;
-                    }
+            int64_t nLastUi = 0, nLastLine = 0, nLastPercent = -1, nLoggedPercent = -1;
+            Bootstrap::RateMeter meter;
+            auto progressCallback = [&](int64_t downloaded, int64_t total) {
+                if (total <= 0)
+                    return;
+                const int64_t nNow = GetTimeMillis();
+                meter.Add(downloaded, nNow);
+                const int64_t percent = std::max<int64_t>(0, std::min<int64_t>(100, downloaded * 100 / total));
+                // Refreshed on a timer too, so a slow link shows its rate
+                if (percent != nLastPercent || nNow - nLastUi >= 2000) {
+                    uiInterface.InitMessage(_("Downloading blockchain bootstrap...") + " " + meter.Describe(downloaded, total));
+                    nLastUi = nNow;
+                    nLastPercent = percent;
+                }
+                if (percent / 5 != nLoggedPercent / 5 || nNow - nLastLine >= 15000) {
+                    printf("Bootstrap download: %s\n", meter.Describe(downloaded, total).c_str());
+                    fflush(stdout);
+                    nLastLine = nNow;
+                    nLoggedPercent = percent;
                 }
             };
 
             bool fApplied = Bootstrap::DownloadAndApply(url, GetDataDir(), progressCallback);
+            if (!fApplied && ShutdownRequested())
+            {
+                // Resume on the next start from the verified parts
+                if (!fRequested)
+                    Bootstrap::WriteRequest(GetDataDir(), url);
+                printf("Bootstrap: stopped by shutdown, it resumes on the next start\n");
+                return false;
+            }
             Bootstrap::ClearRequest(GetDataDir());
             if (fApplied && !fEmpty)
-            {
-                // The wallet's best-block locator points into the replaced chain
                 printf("Bootstrap: applied over existing chain data, rescanning the wallet\n");
-                FILE* fRescan = fopen((GetDataDir() / Bootstrap::RESCAN_FILENAME).string().c_str(), "wb");
-                if (fRescan) {
-                    FileCommit(fRescan);
-                    fclose(fRescan);
-                }
-            }
             if (!fApplied)
             {
                 printf(fEmpty ? "Bootstrap download failed. Starting normal sync from genesis block.\n"
@@ -2568,7 +2589,17 @@ bool AppInit2()
             }
             printf("\n");
         }
+      }
+      catch (const std::exception& e)
+      {
+          printf("Bootstrap: failed: %s\n", e.what());
+      }
     }
+    // Leftovers of an interrupted run that is not being resumed
+    if (!fBootstrapRun)
+        Bootstrap::CleanupTempFiles(GetDataDir());
+    if (ShutdownRequested())
+        return false;
 
     const bool fBootstrapRescan = fs::exists(GetDataDir() / Bootstrap::RESCAN_FILENAME);
     if (fBootstrapRescan)

@@ -5,8 +5,10 @@
 #ifndef BOOTSTRAP_H
 #define BOOTSTRAP_H
 
+#include <deque>
 #include <string>
 #include <functional>
+#include <utility>
 #include <vector>
 #include <boost/filesystem.hpp>
 
@@ -26,8 +28,6 @@ typedef std::function<void(int64_t, int64_t)> ProgressCallback;
 // Point a curl handle at a CA store that exists on this machine
 void SetupCurlTls(void* curl);
 
-std::string FetchLatestBootstrapUrl();
-
 std::string FetchLatestManifestUrl();
 
 // Every release manifest, newest first
@@ -38,10 +38,6 @@ bool ApplyManifest(const std::string& manifestUrl,
                    ProgressCallback progressCallback = nullptr,
                    bool* pfTryOlder = nullptr);
 
-bool Download(const std::string& url,
-              const boost::filesystem::path& destPath,
-              ProgressCallback progressCallback = nullptr);
-
 bool ExtractZip(const boost::filesystem::path& zipPath,
                 const boost::filesystem::path& destDir);
 
@@ -49,11 +45,62 @@ bool DownloadAndApply(const std::string& url,
                       const boost::filesystem::path& dataDir,
                       ProgressCallback progressCallback = nullptr);
 
-std::string GetDefaultUrl();
-
 bool IsNeeded(const boost::filesystem::path& dataDir);
 
-void CleanupTempFiles(const boost::filesystem::path& dataDir);
+static const std::string TEMP_ZIP = "bootstrap_temp.zip";
+// Parts of TEMP_ZIP whose hash checked, as "<sha256> <offset> <size>" lines
+static const std::string PARTS_STATE = "bootstrap_temp.parts";
+
+// fKeepDownload keeps TEMP_ZIP and PARTS_STATE for a resume
+void CleanupTempFiles(const boost::filesystem::path& dataDir, bool fKeepDownload = false);
+
+// True once a shutdown was requested; every bootstrap loop polls it
+bool Stopping();
+
+// https, no userinfo/query/fragment in the authority, host on the allow list
+bool IsUrlAllowed(const std::string& url);
+
+struct NetSettings {
+    std::string strProxy;          // -proxy
+    std::string strTor;            // -tor
+    int nSocks = 5;
+    bool fNativeTor = false;
+    bool fTorReady = false;        // bundled Tor is running
+    std::vector<std::string> vOnlyNet;
+};
+// False when the settings keep the node on Tor and no proxy is usable; strProxy empty = direct
+bool ResolveProxy(const NetSettings& s, std::string& strProxy);
+void SetNativeTorReady(bool fReady);
+
+struct PartSpec {
+    std::string url;
+    std::string hash;   // lowercase hex sha256
+    int64_t nSize;
+};
+
+enum DlResult { DL_OK, DL_FAIL, DL_BADHASH, DL_NORANGE };
+
+// Fetches the parts into file at their offsets over nConns connections, in nChunk ranges (0 = whole
+// parts), hashing each part and the whole file in order. Verified parts listed in stateFile are re-hashed
+// and kept. fAnyScheme admits non-https URLs (tests).
+DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& strZipHash,
+                       const boost::filesystem::path& file, const boost::filesystem::path& stateFile,
+                       int nConns, int64_t nChunk, ProgressCallback progressCallback = nullptr,
+                       bool fAnyScheme = false);
+
+// Rate over the last few seconds and a progress line with MB/s and time left
+class RateMeter {
+public:
+    void Add(int64_t nBytes, int64_t nMillis);
+    double Rate() const;   // bytes per second, 0 until known
+    std::string Describe(int64_t nNow, int64_t nTotal) const;
+private:
+    std::deque<std::pair<int64_t, int64_t> > d;
+};
+std::string FormatEta(int64_t nSecs);
+
+// Refuses a staged chain that is unreadable, below DATABASE_VERSION, or not above the local tip
+bool CheckStaged(const boost::filesystem::path& stage, const boost::filesystem::path& dataDir);
 
 // Set by the GUI or RPC; the next start applies the bootstrap over the existing chain
 static const std::string REQUEST_FILENAME = "bootstrap.request";
