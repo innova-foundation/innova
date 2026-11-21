@@ -46,7 +46,7 @@ struct CDKShadowStats
     int nStartHeight = 0;
     int64_t nTimeoutMs = 0, nMaxBytes = 0;
     uint64_t nQueued = 0, nProcessed = 0, nSingleParent = 0, nAgree = 0, nDisagree = 0;
-    uint64_t nTimeout = 0, nMemory = 0, nInvalid = 0, nDropped = 0, nNoCurrent = 0;
+    uint64_t nTimeout = 0, nMemory = 0, nInvalid = 0, nDropped = 0;
     uint64_t nVirtualRuns = 0, nVirtualAgree = 0, nVirtualDisagree = 0, nVirtualSkipped = 0;
     uint64_t nVirtualAborted = 0;
     int nQueueDepth = 0, nStoreSize = 0, nResults = 0, nMaxTopRank = -1, nMaxWindow = 0;
@@ -70,6 +70,8 @@ bool StartDAGKnightShadow(std::string& strError);
 void StopDAGKnightShadow();
 // Validation thread: O(parents), never waits on the worker.
 void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<uint256>& vParents);
+// Validation thread: the newly published best tip.
+void DAGKnightShadowOnBestTip(const uint256& hash);
 bool GetDAGKnightShadowResult(const uint256& hash, CDKShadowBlockResult& out);
 CDKShadowStats GetDAGKnightShadowStats();
 // Test: block until the queue is drained and the virtual is current, or the timeout passes.

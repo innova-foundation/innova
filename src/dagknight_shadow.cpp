@@ -15,6 +15,9 @@
 #include <mutex>
 #include <pthread.h>
 #include <set>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 int nRegtestDAGKnightShadowHeight = -1;
 
@@ -46,6 +49,8 @@ struct Item
     uint256 hash;
     int nHeight;
     std::vector<uint256> vParents;
+    uint256 hashCurrent;     // the node's selected parent, read on the validation thread
+    bool fAnchor;
 };
 
 struct Node
@@ -104,6 +109,7 @@ public:
     int nTop = 0;
     uint64_t nInserts = 0;
     uint256 hashLastLogged, hashLastLoggedCur;
+    uint256 hashBest;  // mtx; published by the validation thread
 
     void Insert(const Item& it)
     {
@@ -212,18 +218,6 @@ public:
         return true;
     }
 
-    // False while cs_dag is busy; the comparison is then deferred.
-    bool ResolveCurrent(const uint256& hash, const uint256& hashPrimary, CDKShadowBlockResult& r)
-    {
-        uint256 sp;
-        const int rc = g_dagManager.TryGetAnchorSelectedParent(hash, sp);
-        if (rc < 0) return false;
-        r.hashCurrentParent = rc > 0 ? sp : hashPrimary;
-        r.strCurrentSource = rc > 0 ? "anchor_record" : "primary_parent";
-        r.fAgree = r.nStatus == dagknight::OK && r.hashDKParent == r.hashCurrentParent;
-        return true;
-    }
-
     // mtx held
     void Tally(const uint256& hash, int nHeight, const CDKShadowBlockResult& r)
     {
@@ -233,31 +227,6 @@ public:
         printf("dagknight-shadow: disagree block %s height %d rule %s current %s (%s) rank %d window %d %.2f ms\n",
                Short(hash).c_str(), nHeight, Short(r.hashDKParent).c_str(), Short(r.hashCurrentParent).c_str(),
                r.strCurrentSource.c_str(), r.nTopRank, r.nWindow, r.dMs);
-    }
-
-    struct Deferred { uint256 hash; int nHeight; uint256 hashPrimary; };
-    std::deque<Deferred> deferred;  // worker-only
-
-    void ResolveDeferred()
-    {
-        while (!deferred.empty())
-        {
-            const Deferred d = deferred.front();
-            CDKShadowBlockResult r;
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                auto it = results.find(d.hash);
-                if (it == results.end()) { deferred.pop_front(); stats.nNoCurrent--; continue; }
-                r = it->second;
-            }
-            if (!ResolveCurrent(d.hash, d.hashPrimary, r)) return;
-            deferred.pop_front();
-            std::lock_guard<std::mutex> lk(mtx);
-            stats.nNoCurrent--;
-            auto it = results.find(d.hash);
-            if (it != results.end()) it->second = r;
-            Tally(d.hash, d.nHeight, r);
-        }
     }
 
     void Count(int nStatus)
@@ -335,8 +304,9 @@ public:
         node.hashDKParent = r.hashDKParent;
         node.fSeed = !fAllParents || r.nStatus != dagknight::OK;
         r.nPast = node.nPast;
-        r.strCurrentSource = "pending";
-        const bool fResolved = ResolveCurrent(it.hash, it.vParents[0], r);
+        r.hashCurrentParent = it.hashCurrent;
+        r.strCurrentSource = it.fAnchor ? "anchor" : "primary_parent";
+        r.fAgree = r.nStatus == dagknight::OK && r.hashDKParent == r.hashCurrentParent;
         if (r.nStatus != dagknight::OK)
             printf("dagknight-shadow: block %s height %d aborted: %s %s (%.2f ms)\n", Short(it.hash).c_str(),
                    it.nHeight, dagknight::StatusName((dagknight::Status)r.nStatus), r.strError.c_str(), r.dMs);
@@ -348,13 +318,7 @@ public:
         Count(r.nStatus);
         if (r.nStatus == dagknight::OK)
             stats.nMaxTopRank = std::max(stats.nMaxTopRank, r.nTopRank);
-        if (fResolved) Tally(it.hash, it.nHeight, r);
-        else if (r.nStatus == dagknight::OK)
-        {
-            stats.nNoCurrent++;
-            deferred.push_back(Deferred{it.hash, it.nHeight, it.vParents[0]});
-            if (deferred.size() > (size_t)DK_SHADOW_RESULTS_MAX) deferred.pop_front();
-        }
+        Tally(it.hash, it.nHeight, r);
         stats.nMaxWindow = std::max(stats.nMaxWindow, r.nWindow);
         if (r.nParents > 1) blockMs.Add(r.dMs);
         if (!results.count(it.hash)) resultOrder.push_back(it.hash);
@@ -407,24 +371,6 @@ public:
             }
         }
         const double dMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        uint256 hashCur;
-        bool fHaveCur = false;
-        // never wait on cs_main; retry briefly, and give up early when a new block is queued
-        for (int nTry = 0; nTry < 20 && !fHaveCur; nTry++)
-        {
-            {
-                TRY_LOCK(cs_main, lockMain);
-                if (lockMain)
-                {
-                    if (!pindexBest || !pindexBest->phashBlock) break;
-                    hashCur = pindexBest->GetBlockHash();
-                    fHaveCur = true;
-                    break;
-                }
-            }
-            std::unique_lock<std::mutex> lk(mtx);
-            if (cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return fStop || !queue.empty(); })) break;
-        }
         std::lock_guard<std::mutex> lk(mtx);
         stats.nVirtualRuns++;
         stats.nVirtualStatus = nStatus;
@@ -434,7 +380,8 @@ public:
         if (tips.size() > 1) virtualMs.Add(dMs);
         if (nStatus != dagknight::OK) { stats.nVirtualAborted++; return; }
         stats.hashVirtual = hashDK;
-        if (!fHaveCur) { stats.nVirtualSkipped++; return; }
+        if (hashBest == 0) { stats.nVirtualSkipped++; return; }
+        const uint256 hashCur = hashBest;
         stats.hashVirtualCurrent = hashCur;
         stats.fVirtualAgree = hashCur == hashDK;
         if (stats.fVirtualAgree) stats.nVirtualAgree++;
@@ -476,7 +423,7 @@ public:
                     fVirtualDirty = false;
                 }
             }
-            if (fVirtual) { ResolveDeferred(); ProcessVirtual(); }
+            if (fVirtual) ProcessVirtual();
             else ProcessBlock(it);
         }
     }
@@ -487,6 +434,9 @@ Shadow* g_shadow = NULL;
 void* ShadowThread(void* p)
 {
     RenameThread("innova-dkshadow");
+#if defined(__linux__)
+    setpriority(PRIO_PROCESS, 0, 19);  // this thread only on Linux; validation keeps the CPU
+#endif
     static_cast<Shadow*>(p)->Loop();
     return NULL;
 }
@@ -530,6 +480,11 @@ bool StartDAGKnightShadow(std::string& strError)
     std::vector<std::pair<uint256, std::pair<int, std::vector<uint256>>>> vReplay;
     {
         LOCK(cs_main);
+        if (pindexBest && pindexBest->phashBlock)
+        {
+            std::lock_guard<std::mutex> lk(s->mtx);
+            s->hashBest = pindexBest->GetBlockHash();
+        }
         if (pindexBest && pindexBest->nHeight >= s->stats.nStartHeight)
         {
             const int nFrom = std::max(s->stats.nStartHeight, pindexBest->nHeight - 2 * DK_SHADOW_WINDOW_DEPTH);
@@ -590,6 +545,9 @@ void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<
     Shadow* s = g_shadow;
     if (!s || nHeight < s->stats.nStartHeight || vParents.empty()) return;
     const clk::time_point t0 = clk::now();
+    uint256 hashCurrent;
+    const bool fAnchor = g_dagManager.GetAnchorSelectedParent(hash, hashCurrent);
+    if (!fAnchor) hashCurrent = vParents[0];
     {
         std::lock_guard<std::mutex> lk(s->mtx);
         if ((int)s->queue.size() >= DK_SHADOW_QUEUE_MAX)
@@ -597,12 +555,25 @@ void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<
             s->queue.pop_front();
             s->stats.nDropped++;
         }
-        s->queue.push_back(Item{hash, nHeight, vParents});
+        s->queue.push_back(Item{hash, nHeight, vParents, hashCurrent, fAnchor});
         s->fVirtualDirty = true;
         s->stats.nQueued++;
         const double us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
         s->dEnqueueTotalUs += us;
         s->stats.dEnqueueMaxUs = std::max(s->stats.dEnqueueMaxUs, us);
+    }
+    s->cv.notify_one();
+}
+
+void DAGKnightShadowOnBestTip(const uint256& hash)
+{
+    Shadow* s = g_shadow;
+    if (!s) return;
+    {
+        std::lock_guard<std::mutex> lk(s->mtx);
+        if (s->hashBest == hash) return;
+        s->hashBest = hash;
+        s->fVirtualDirty = true;
     }
     s->cv.notify_one();
 }

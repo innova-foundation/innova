@@ -281,7 +281,7 @@ BOOST_AUTO_TEST_CASE(shadow_service_matches_engine)
     CDKShadowStats st = GetDAGKnightShadowStats();
     BOOST_CHECK(st.fRunning);
     BOOST_CHECK_EQUAL(st.strRule, "innova");
-    BOOST_CHECK_EQUAL(st.nTimeout + st.nMemory + st.nInvalid + st.nDropped + st.nNoCurrent, 0U);
+    BOOST_CHECK_EQUAL(st.nTimeout + st.nMemory + st.nInvalid + st.nDropped, 0U);
     BOOST_CHECK_EQUAL(st.nAgree + st.nDisagree, st.nProcessed);
     BOOST_CHECK(st.nProcessed >= (uint64_t)nCompared);
     BOOST_CHECK(st.nVirtualRuns > 0);

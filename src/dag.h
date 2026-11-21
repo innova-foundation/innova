@@ -679,8 +679,8 @@ public:
     bool LoadAnchorRecords(CTxDB& txdb);
     bool MigrateAnchorRecords(CTxDB& txdb);
     bool GetAnchorRecord(const uint256& hash, CDAGAnchorRecord& recOut) const;
-    // 1 found, 0 no record, -1 cs_dag busy (never waits).
-    int TryGetAnchorSelectedParent(const uint256& hash, uint256& hashOut) const;
+    // Selected parent from the anchor record or, before the record is written, the anchor state.
+    bool GetAnchorSelectedParent(const uint256& hash, uint256& hashOut) const;
     size_t GetAnchorRecordCount() const;
     /** Pre-fork vertices above nHeight lose their records so a late parent recolours them
      *  as before; post-fork records are immutable. Returns the affected vertices. */

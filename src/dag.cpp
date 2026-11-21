@@ -5256,16 +5256,22 @@ bool CDAGManager::MigrateAnchorRecords(CTxDB& txdb)
     return true;
 }
 
-int CDAGManager::TryGetAnchorSelectedParent(const uint256& hash, uint256& hashOut) const
+bool CDAGManager::GetAnchorSelectedParent(const uint256& hash, uint256& hashOut) const
 {
-    TRY_LOCK(cs_dag, lockDag);
-    if (!lockDag)
-        return -1;
+    LOCK(cs_dag);
     std::map<uint256, CDAGAnchorRecord>::const_iterator it = mapAnchorRecords.find(hash);
-    if (it == mapAnchorRecords.end() || it->second.hashSelectedParent == 0)
-        return 0;
-    hashOut = it->second.hashSelectedParent;
-    return 1;
+    if (it != mapAnchorRecords.end() && it->second.hashSelectedParent != 0)
+    {
+        hashOut = it->second.hashSelectedParent;
+        return true;
+    }
+    std::map<uint256, CDAGKnightAnchorState>::const_iterator sit = mapDAGKnightAnchorCache.find(hash);
+    if (sit != mapDAGKnightAnchorCache.end() && sit->second.hashSelectedParent != 0)
+    {
+        hashOut = sit->second.hashSelectedParent;
+        return true;
+    }
+    return false;
 }
 
 bool CDAGManager::GetAnchorRecord(const uint256& hash, CDAGAnchorRecord& recOut) const

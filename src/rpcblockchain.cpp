@@ -2644,7 +2644,6 @@ Value getdagknightinfo(const Array& params, bool fHelp)
     blocks.push_back(Pair("single_parent", (int64_t)st.nSingleParent));
     blocks.push_back(Pair("agree", (int64_t)st.nAgree));
     blocks.push_back(Pair("disagree", (int64_t)st.nDisagree));
-    blocks.push_back(Pair("pending_compare", (int64_t)st.nNoCurrent));
     blocks.push_back(Pair("timeout", (int64_t)st.nTimeout));
     blocks.push_back(Pair("memory", (int64_t)st.nMemory));
     blocks.push_back(Pair("invalid", (int64_t)st.nInvalid));
