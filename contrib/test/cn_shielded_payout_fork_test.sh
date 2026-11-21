@@ -16,7 +16,7 @@ TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/innova-cn-shpay.XXXXXX")"
 P2P_BASE="$(iv5_port 0 29100)"
 RPC_BASE="$(iv5_port 16 29120)"
 IDNS_BASE="$(iv5_port 32 8990)"
-FORK=3000
+FORK=4000
 WALLETPASS=cn-shpay-test
 
 rpc() { local n="$1"; shift; "$INNOVAD" -regtest -datadir="$TEST_DIR/node$n" -rpcport="$((RPC_BASE+n))" "$@"; }
@@ -48,7 +48,7 @@ cleanup() {
 trap cleanup EXIT
 mine_to() {
     local n="$1" target="$2" h
-    for ((k=0; k<3600; k++)); do
+    for ((k=0; k<14400; k++)); do
         h="$(height "$n")"
         if [ "$h" -ge "$target" ]; then rpc "$n" setgenerate false 0 >/dev/null; return; fi
         if (( k % 20 == 0 )); then rpc "$n" setgenerate true "$((target-h))" >/dev/null; fi
@@ -130,12 +130,13 @@ unlock 0
 rpc 0 z_createiv5seed >/dev/null
 SEED="$(rpc 0 z_exportiv5seed | field seed)"
 ZADDR="$(rpc 0 z_getnewiv5address | field address)"
-mine_to 0 1200
+# Post-DAG regtest pays about 7.9 INN a block: fund the 25000 INN collateral by 2100.
+mine_to 0 2100
 POOL_ADDR="$(rpc 0 getnewaddress | tr -d '"[:space:]')"
-rpc 0 sendtoaddress "$POOL_ADDR" 60001 >/dev/null
-mine_to 0 1202
+rpc 0 sendtoaddress "$POOL_ADDR" 26000 >/dev/null
+mine_to 0 2102
 rpc 0 z_shieldall "$POOL_ADDR" >/dev/null
-mine_to 0 2000
+mine_to 0 2900
 # Carve and hold the 25000 INN collateral note.
 rpc 0 z_iv5transfer "$ZADDR" 25000 7 true >/dev/null
 mine_to 0 "$((FORK-2))"
@@ -229,11 +230,17 @@ test "$(live 0)" = False
 assert_states 1 2
 test "$(reward_notes 0)" = 0
 echo "PASS: deep reorg undoes the registration and every reward on all nodes"
-# Back to the paying branch.
-for n in 0 1 2; do rpc "$n" reconsiderblock "$FORK_POINT" >/dev/null; done
-mine_to 0 "$(( $(height 0) + 6 ))"
+# Back to the paying branch: set the competing branch aside until the paying one outgrows it.
+COMPETING="$(hash_at 1 "$ATTEST_HEIGHT")"
+for n in 0 1 2; do
+    rpc "$n" reconsiderblock "$FORK_POINT" >/dev/null
+    rpc "$n" invalidateblock "$COMPETING" >/dev/null
+done
+mine_to 0 "$((TOP + 6))"
 sync_pair 1 0
 sync_pair 2 0
+for n in 0 1 2; do rpc "$n" reconsiderblock "$COMPETING" >/dev/null; done
+test "$(best 1)" = "$(best 0)" && test "$(best 2)" = "$(best 0)"
 assert_states 1 2
 test "$(live 0)" = True
 NOTES="$(reward_notes 0)"
@@ -270,8 +277,8 @@ assert any(c["descriptor"]==sys.argv[1] for c in json.load(sys.stdin)["capsules"
 ' "$D"
 echo "PASS: seed restore recovers the capsule and its rewards"
 
-# Rewards spend privately once the anchor is mature; collateral stays held.
-mine_to 0 "$(( $(height 0) + 30 ))"
+# Rewards spend privately once the unfinalized anchor depth (600) covers them; collateral stays held.
+mine_to 0 "$(( $(height 0) + 600 ))"
 SPEND="$(rpc 0 z_iv5transfer "$ZADDR" 1 | field txid)"
 test -n "$SPEND"
 mine_to 0 "$(( $(height 0) + 2 ))"
