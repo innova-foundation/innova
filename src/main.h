@@ -704,6 +704,8 @@ extern int nRegtestCNPayeeHeight;
 static const int MAINNET_FORK_5205_HEIGHT = 9438100;
 static const int MAINNET_CN_PAYEE_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 static const int CN_PAYEE_MIN_DEPTH = 100;
+// DAGKnight parent selection in consensus (height G). Unset: shadow mode only.
+static const int MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT = PRIVACY_VNEXT_HEIGHT_UNSET;
 
 inline int GetForkHeightCNPayee()
 {

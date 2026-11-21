@@ -671,6 +671,8 @@ set(INNOVA_CXX_SOURCES
     src/finality_note.cpp
     src/dag.cpp
     src/dagreach.cpp
+    src/dagknight.cpp
+    src/dagknight_shadow.cpp
     src/dagheaders.cpp
     src/mstimestamp.cpp
     src/muhash.cpp
@@ -790,6 +792,8 @@ set(INNOVA_HEADERS
     src/finality_note.h
     src/dag.h
     src/dagreach.h
+    src/dagknight.h
+    src/dagknight_shadow.h
     src/dagheaders.h
     src/mstimestamp.h
     src/muhash.h

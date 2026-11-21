@@ -37,6 +37,7 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 #include <memory>
 #include <atomic>
 #include "dag.h"
+#include "dagknight_shadow.h"
 #include "dagheaders.h"
 #include "blockprofile.h"
 #include "privacy_vnext_ffi.h"
@@ -18243,6 +18244,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
                 g_dagManager.ColorBlock(pindexNew);
             }
             nDAGColorMs = GetTimeMillis() - nDAGTimer;
+            DAGKnightShadowOnBlock(hash, pindexNew->nHeight, vDAGParents);
 
             // Use DAG score for best-chain comparison
             uint256 nDAGScore = g_dagManager.ComputeDAGScore(pindexNew);
