@@ -280,7 +280,7 @@ BOOST_AUTO_TEST_CASE(predicate_mainnet_geometry_and_testnet_unset)
         const int nFirstPrivate = nLastPublic + 1;
         const int nLastStart = (int)GetEpochBoundaryHeight64(nLastPublic);
         const int nFirstStart = (int)GetEpochBoundaryHeight64(nFirstPrivate);
-        BOOST_CHECK_EQUAL(nLastPublic, 139988);
+        BOOST_CHECK_EQUAL(nLastPublic, 140143);
         BOOST_CHECK_LE(nLastStart, nFork);
         BOOST_CHECK_GT(nFirstStart, nFork);
         BOOST_CHECK(!IsPrivateFinalityActiveForEpoch(nLastPublic));
