@@ -833,7 +833,7 @@ BOOST_AUTO_TEST_CASE(capsule_attestation_context_is_tagged_and_needs_live_public
     BOOST_CHECK(FindCNPayoutPublicationByContext(twins, tagged, 200, &fTwinKnown, NULL) == NULL);
     BOOST_CHECK(fTwinKnown);
     BOOST_CHECK(!CheckCNPayoutAttestation(twins, effects, 200, fLocal, error));
-    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not live");
+    BOOST_CHECK_EQUAL(error, "CN payout capsule context names more than one live publication");
     // A matching neighbour that is not live leaves the live one as the single match.
     CCNPayeeState stale = crowded;
     CCNPayoutPublication late = publication;

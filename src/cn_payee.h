@@ -143,7 +143,8 @@ bool IsCNPayoutAttestationContext(const uint256& context);
 // when any indexed publication matches.
 const CCNPayoutPublication* FindCNPayoutPublicationByContext(const CCNPayeeState& state,
                                                              const uint256& context, int nHeight,
-                                                             bool* pfKnown, uint256* pDescriptor);
+                                                             bool* pfKnown, uint256* pDescriptor,
+                                                             int* pnLive = NULL);
 // A publication usable by an attestation carried at nHeight, or NULL.
 const CCNPayoutPublication* FindCNPayoutPublication(const CCNPayeeState& state,
                                                     const uint256& descriptor, int nHeight);
@@ -158,7 +159,7 @@ bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& 
 // attestation naming it must wait. Caller holds mempool.cs.
 bool IsCNPayoutPublicationPooled(const uint256& context);
 // Pool treatment of an attestation tx at nHeight: OK, WAIT (its publication is still
-// pooled), REFUSE (invalid), LOCAL (local failure). Caller holds mempool.cs.
+// pooled), REFUSE (invalid), LOCAL (local failure). Takes mempool.cs only for the pooled test.
 enum CNPayoutAttestationPoolAction
 {
     CN_ATTEST_POOL_OK,
@@ -166,14 +167,15 @@ enum CNPayoutAttestationPoolAction
     CN_ATTEST_POOL_REFUSE,
     CN_ATTEST_POOL_LOCAL,
 };
+CNPayoutAttestationPoolAction ClassifyCNPayoutAttestation(const CCNPayeeState& state,
+                                                          const PrivacyVNextStateEffects& effects,
+                                                          int nHeight, std::string& error);
 CNPayoutAttestationPoolAction ClassifyCNPayoutAttestationTx(const CCNPayeeState& state,
                                                             const CTransaction& tx, int nHeight,
                                                             std::string& error);
 // A descriptor already indexed live at nHeight never waits.
 bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects,
                                               const CCNPayeeState& state, int nHeight);
-bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx,
-                                                const CCNPayeeState& state, int nHeight);
 // Whether an output-only IV5 transaction is a canonical capsule publication.
 bool IsCNPayoutPublicationShape(const CTransaction& tx, std::vector<unsigned char>* pCapsule = NULL);
 
