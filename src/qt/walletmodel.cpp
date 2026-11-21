@@ -16,6 +16,7 @@
 #include "innovarpc.h"
 #include "json/json_spirit_value.h"
 #include "walletworker.h"
+#include "iv5rpcbridge.h"
 #include <sstream>
 
 #include <QSet>
@@ -40,7 +41,10 @@ WalletModel::WalletModel(CWallet *wallet, OptionsModel *optionsModel, QObject *p
     cachedNumTransactions(0),
     cachedEncryptionStatus(Unencrypted),
     cachedNumBlocks(0),
-    nLastBalanceCheckMs(0)
+    fForceBalanceCheck(true),
+    nLastBalanceCheckMs(0),
+    fBalancePending(false),
+    fBalanceAgain(false)
 {
 
     fHaveWatchOnly = wallet->HaveWatchOnly();
@@ -172,20 +176,65 @@ void WalletModel::pollBalanceChanged()
     fForceBalanceCheck = false;
 }
 
+namespace
+{
+struct BalanceSnapshot
+{
+    CWallet::Balances bal;
+    qint64 nPrivate = 0;
+    qint64 nPrivatePending = 0;
+    qint64 nPrivateCollateral = 0;
+    qint64 nPrivateHeld = 0;
+    qint64 nPrivateWatchOnly = 0;
+};
+}
+
 void WalletModel::checkBalanceChanged()
 {
-    const CWallet::Balances bal = wallet->GetBalances(haveWatchOnly());
+    // The walk covers every wallet transaction and note; run it off the GUI thread.
+    if (fBalancePending)
+    {
+        fBalanceAgain = true;
+        return;
+    }
+    fBalancePending = true;
+    CWallet *w = wallet;
+    const bool fWatch = haveWatchOnly();
+    Iv5Rpc::RunAsync(this, [w, fWatch]() {
+        BalanceSnapshot b;
+        if (fShutdown)
+            return b;
+        // cs_main first: the note getters take cs_shielded and then cs_main.
+        LOCK(cs_main);
+        b.bal = w->GetBalances(fWatch);
+        b.nPrivate = w->GetPrivacyVNextBalance();
+        b.nPrivatePending = w->GetPrivacyVNextUnconfirmedBalance();
+        b.nPrivateCollateral = w->GetPrivacyVNextCollateralBalance();
+        b.nPrivateHeld = w->GetPrivacyVNextHeldBalance();
+        b.nPrivateWatchOnly = w->GetPrivacyVNextWatchOnlyBalance();
+        return b;
+    }, [this](const BalanceSnapshot& b) {
+        fBalancePending = false;
+        applyBalances(b.bal, b.nPrivate, b.nPrivatePending, b.nPrivateCollateral,
+                      b.nPrivateHeld, b.nPrivateWatchOnly);
+        if (fBalanceAgain)
+        {
+            fBalanceAgain = false;
+            checkBalanceChanged();
+        }
+    });
+}
+
+void WalletModel::applyBalances(const CWallet::Balances& bal, qint64 newPrivateBalance,
+                                qint64 newPrivatePendingBalance, qint64 newPrivateCollateralBalance,
+                                qint64 newPrivateHeldBalance, qint64 newPrivateWatchOnlyBalance)
+{
     qint64 newBalance = bal.nUnlocked;
     cachedSpendableBalance = bal.nBalance;
     qint64 newLockedBalance = bal.nLocked;
     qint64 newStake = bal.nStakeAmount;
     qint64 newUnconfirmedBalance = bal.nUnconfirmed;
     qint64 newImmatureBalance = bal.nImmature;
-    qint64 newPrivateBalance = getPrivateBalance();
-    qint64 newPrivatePendingBalance = getPrivatePendingBalance();
-    qint64 newPrivateCollateralBalance = getPrivateCollateralBalance();
-    qint64 newPrivateHeldBalance = getPrivateHeldBalance();
-    qint64 newPrivateWatchOnlyBalance = getPrivateWatchOnlyBalance();
     qint64 newWatchOnlyBalance = bal.nWatch;
     qint64 newWatchUnconfBalance = bal.nWatchUnconfirmed;
     qint64 newWatchImmatureBalance = bal.nWatchImmature;

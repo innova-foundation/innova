@@ -15,6 +15,7 @@
 
 #include <QLocale>
 #include <QList>
+#include <QTimer>
 #include <QColor>
 #include <QIcon>
 #include <QDateTime>
@@ -68,24 +69,23 @@ public:
 
     /* Query entire wallet anew from core.
      */
-    void refreshWallet()
+    // False when the core held a lock; the model retries.
+    bool refreshWallet()
     {
         OutputDebugStringF("refreshWallet\n");
         cachedWallet.clear();
         {
-            // Use TRY_LOCK to avoid blocking the GUI thread during IBD.
-            // If locks are unavailable, the cache stays empty and
-            // updateWallet() will populate it incrementally via signals.
             TRY_LOCK(cs_main, lockMain);
-            if (!lockMain) return;
+            if (!lockMain) return false;
             TRY_LOCK(wallet->cs_wallet, lockWallet);
-            if (!lockWallet) return;
+            if (!lockWallet) return false;
             for(std::map<uint256, CWalletTx>::iterator it = wallet->mapWallet.begin(); it != wallet->mapWallet.end(); ++it)
             {
                 if(TransactionRecord::showTransaction(it->second))
                     cachedWallet.append(TransactionRecord::decomposeTransaction(wallet, it->second));
             }
         }
+        return true;
     }
 
     /* Update our model of the wallet incrementally, to synchronize our model of the wallet
@@ -93,14 +93,14 @@ public:
 
        Call with transaction that was added, removed or changed.
      */
-    void updateWallet(const uint256 &hash, int status)
+    bool updateWallet(const uint256 &hash, int status)
     {
         if (fDebugChain && fDebugNet) OutputDebugStringF("updateWallet %s %i\n", hash.ToString().c_str(), status);
         {
             TRY_LOCK(cs_main, lockMain);
-            if (!lockMain) return;
+            if (!lockMain) return false;
             TRY_LOCK(wallet->cs_wallet, lockWallet);
-            if (!lockWallet) return;
+            if (!lockWallet) return false;
 
             // Find transaction in wallet
             std::map<uint256, CWalletTx>::iterator mi = wallet->mapWallet.find(hash);
@@ -177,6 +177,7 @@ public:
                 break;
             }
         }
+        return true;
     }
 
     int size()
@@ -241,11 +242,15 @@ TransactionTableModel::TransactionTableModel(CWallet* wallet, WalletModel *paren
         QAbstractTableModel(parent),
         wallet(wallet),
         walletModel(parent),
-        priv(new TransactionTablePriv(wallet, this))
+        priv(new TransactionTablePriv(wallet, this)),
+        fRefreshPending(false),
+        fRetryScheduled(false)
 {
     columns << QString() << tr("Date") << tr("Type") << tr("Address") << tr("Narration") << tr("Amount") << tr("Finality");
 
-    priv->refreshWallet();
+    fRefreshPending = !priv->refreshWallet();
+    if (fRefreshPending)
+        scheduleRetry();
 
     connect(walletModel->getOptionsModel(), SIGNAL(displayUnitChanged(int)), this, SLOT(updateDisplayUnit()));
 }
@@ -260,7 +265,49 @@ void TransactionTableModel::updateTransaction(const QString &hash, int status)
     uint256 updated;
     updated.SetHex(hash.toStdString());
 
-    priv->updateWallet(updated, status);
+    if (fRefreshPending || !priv->updateWallet(updated, status))
+    {
+        vPending.append(qMakePair(updated, status));
+        scheduleRetry();
+    }
+}
+
+void TransactionTableModel::scheduleRetry()
+{
+    if (fRetryScheduled)
+        return;
+    fRetryScheduled = true;
+    QTimer::singleShot(250, this, SLOT(retryPending()));
+}
+
+// Updates that met a busy cs_main or cs_wallet are applied later, not dropped.
+void TransactionTableModel::retryPending()
+{
+    fRetryScheduled = false;
+    if (fRefreshPending)
+    {
+        beginResetModel();
+        fRefreshPending = !priv->refreshWallet();
+        endResetModel();
+        if (fRefreshPending)
+        {
+            scheduleRetry();
+            return;
+        }
+        vPending.clear();
+        return;
+    }
+    QList<QPair<uint256, int> > vRetry;
+    vRetry.swap(vPending);
+    for (int i = 0; i < vRetry.size(); i++)
+    {
+        if (!priv->updateWallet(vRetry[i].first, vRetry[i].second))
+        {
+            vPending += vRetry.mid(i);
+            scheduleRetry();
+            return;
+        }
+    }
 }
 
 void TransactionTableModel::updateConfirmations()

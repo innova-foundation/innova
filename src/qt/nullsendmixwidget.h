@@ -47,6 +47,7 @@ private slots:
 private:
     void report(const QString& heading, const QString& body);
     void dropUnlockHold();
+    void showStatus(bool fOk, const Iv5Rpc::MixSnapshot& snap, const QString& error);
     void refreshSettings();
     bool applySetting(const QString& name, const QString& value);
     // The listed round whose coordinator and slot are in the join fields, or -1.
@@ -66,6 +67,8 @@ private:
     QPushButton *checkProxyButton;
     QLabel *proxyLabel;
     bool fSettingsLoaded;
+    bool fStatusPending;
+    bool fStatusAgain;
 
     QComboBox *tierCombo;
     QPushButton *prepareButton;

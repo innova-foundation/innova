@@ -80,6 +80,8 @@ NullSendMixWidget::NullSendMixWidget(QWidget *parent) :
     proxyLabel->setWordWrap(true);
     serviceLayout->addWidget(proxyLabel);
     fSettingsLoaded = false;
+    fStatusPending = false;
+    fStatusAgain = false;
     QLabel *coordHint = new QLabel(tr(
         "Running a round as its coordinator is an operator task: it needs "
         "-mixcoordinatorport, an onion service of its own and a directory, and is started "
@@ -492,11 +494,43 @@ void NullSendMixWidget::onJoin()
     onRefreshStatus();
 }
 
-void NullSendMixWidget::onRefreshStatus()
+namespace
 {
+struct MixReply
+{
+    bool fOk = false;
     Iv5Rpc::MixSnapshot snap;
     QString error;
-    if (!Iv5Rpc::FetchMix(snap, error))
+};
+}
+
+void NullSendMixWidget::onRefreshStatus()
+{
+    // mixstatus waits on the wallet; read it off the GUI thread and coalesce repeats.
+    if (fStatusPending)
+    {
+        fStatusAgain = true;
+        return;
+    }
+    fStatusPending = true;
+    Iv5Rpc::RunAsync(this, []() {
+        MixReply r;
+        r.fOk = Iv5Rpc::FetchMix(r.snap, r.error);
+        return r;
+    }, [this](const MixReply& r) {
+        fStatusPending = false;
+        showStatus(r.fOk, r.snap, r.error);
+        if (fStatusAgain)
+        {
+            fStatusAgain = false;
+            onRefreshStatus();
+        }
+    });
+}
+
+void NullSendMixWidget::showStatus(bool fOk, const Iv5Rpc::MixSnapshot& snap, const QString& error)
+{
+    if (!fOk)
     {
         serviceLabel->setText(tr("Could not read the mix service: %1").arg(error));
         return;

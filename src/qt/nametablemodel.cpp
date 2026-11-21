@@ -247,7 +247,22 @@ void NameTableModel::update(bool forced)
     // just do a complete table refresh, for simplicity sake
     if (wallet->vCheckNewNames.size() > 0 || nBestHeight != cachedNumBlocks || forced)
     {
-        priv->refreshNameTable(fMyNames, fOtherNames, fExpired);
+        if (!forced)
+        {
+            // Timer poll: take the refresh's locks in their usual order, or wait for the next tick.
+            TRY_LOCK(cs_main, lockMain);
+            if (!lockMain)
+                return;
+            TRY_LOCK(wallet->cs_wallet, lockWallet);
+            if (!lockWallet)
+                return;
+            TRY_LOCK(bitdb.cs_db, lockDb);
+            if (!lockDb)
+                return;
+            priv->refreshNameTable(fMyNames, fOtherNames, fExpired);
+        }
+        else
+            priv->refreshNameTable(fMyNames, fOtherNames, fExpired);
         wallet->vCheckNewNames.clear();
         cachedNumBlocks = nBestHeight;
     }

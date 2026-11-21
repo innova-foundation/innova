@@ -3,6 +3,10 @@
 
 #include <QAbstractTableModel>
 #include <QStringList>
+#include <QList>
+#include <QPair>
+
+#include "uint256.h"
 
 class CWallet;
 class TransactionTablePriv;
@@ -64,6 +68,11 @@ private:
     WalletModel *walletModel;
     QStringList columns;
     TransactionTablePriv *priv;
+    bool fRefreshPending;
+    bool fRetryScheduled;
+    QList<QPair<uint256, int> > vPending;
+
+    void scheduleRetry();
 
     QString lookupAddress(const std::string &address, bool tooltip) const;
     QVariant addressColor(const TransactionRecord *wtx) const;
@@ -83,6 +92,7 @@ public slots:
     void updateTransaction(const QString &hash, int status);
     void updateConfirmations();
     void updateDisplayUnit();
+    void retryPending();
 
     friend class TransactionTablePriv;
 };

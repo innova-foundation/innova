@@ -3,6 +3,7 @@
 
 #include <QAbstractTableModel>
 #include <QStringList>
+#include <QHash>
 
 class AddressTablePriv;
 class CWallet;
@@ -86,9 +87,12 @@ private:
     AddressTablePriv *priv;
     QStringList columns;
     EditStatus editStatus;
+    // Last labels read from the wallet, served while cs_wallet is busy.
+    mutable QHash<QString, QString> labelCache;
 
     /** Notify listeners that data changed. */
     void emitDataChanged(int index);
+    QString labelForAddressLocked(const QString &address) const;
 
 signals:
     void defaultAddressChanged(const QString &address);

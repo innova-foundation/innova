@@ -1,6 +1,8 @@
 #ifndef FINALITYSTATUSWIDGET_H
 #define FINALITYSTATUSWIDGET_H
 
+#include "iv5rpcbridge.h"
+
 #include <QWidget>
 
 class QLabel;
@@ -26,6 +28,9 @@ protected:
     void hideEvent(QHideEvent *event);
 
 private:
+    void showSnapshot(bool fOk, const Iv5Rpc::FinalitySnapshot& snap, const QString& error);
+
+    bool fPending;
     QGroupBox *committeeGroupBox;
     QLabel *labelError;
     QLabel *labelHeight;

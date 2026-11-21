@@ -237,12 +237,17 @@ private:
     int cachedNumBlocks;
     bool fForceBalanceCheck;
     int64_t nLastBalanceCheckMs;
+    bool fBalancePending;
+    bool fBalanceAgain;
 
     QTimer *pollTimer;
 
     void subscribeToCoreSignals();
     void unsubscribeFromCoreSignals();
     void checkBalanceChanged();
+    void applyBalances(const CWallet::Balances& bal, qint64 newPrivateBalance,
+                       qint64 newPrivatePendingBalance, qint64 newPrivateCollateralBalance,
+                       qint64 newPrivateHeldBalance, qint64 newPrivateWatchOnlyBalance);
 
 
 public slots:

@@ -11,6 +11,7 @@
 #include "json/json_spirit_reader_template.h"
 
 #include <QObject>
+#include <QThreadPool>
 #include <string>
 #include <vector>
 
@@ -759,6 +760,22 @@ QString MixJob::StateName() const
         }
     }
     return QObject::tr("state %1").arg(strState);
+}
+
+QThreadPool* Pool()
+{
+    static QThreadPool* pool = NULL;
+    if (!pool)
+    {
+        pool = new QThreadPool();
+        pool->setMaxThreadCount(2);
+    }
+    return pool;
+}
+
+void WaitIdle()
+{
+    Pool()->waitForDone();
 }
 
 bool Call(const QString& method, const QStringList& params,
