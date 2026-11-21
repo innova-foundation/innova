@@ -4358,15 +4358,15 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             if (!pState)
                 return error("CTxMemPool::accept() : CN payee state unavailable");
             const CCNPayeeState& state = *pState;
-            if (!CheckCNPayoutAttestation(state, effects, nEffectiveMempoolHeight, fBindingLocal,
-                                          strBindingError))
-                return error("CTxMemPool::accept() : %s", strBindingError.c_str());
             // Its publication must be mined first, or the key is consumed with no payee.
             {
                 LOCK(mempool.cs);
                 if (IsCNPayoutAttestationAwaitingPublication(effects, state, nEffectiveMempoolHeight))
                     return error("CTxMemPool::accept() : CN payout capsule publication is not yet mined");
             }
+            if (!CheckCNPayoutAttestation(state, effects, nEffectiveMempoolHeight, fBindingLocal,
+                                          strBindingError))
+                return error("CTxMemPool::accept() : %s", strBindingError.c_str());
         }
 
     }
@@ -11019,6 +11019,44 @@ const CCNPayoutPublication* FindCNPayoutPublication(const CCNPayeeState& state,
     return &it->second;
 }
 
+static const unsigned char CN_PAYOUT_ATTESTATION_TAG[4] = { 'I', 'C', 'A', 1 };
+
+uint256 CNPayoutAttestationContext(const uint256& descriptor)
+{
+    uint256 context = descriptor;
+    std::memcpy(context.begin(), CN_PAYOUT_ATTESTATION_TAG, 4);
+    return context;
+}
+
+bool IsCNPayoutAttestationContext(const uint256& context)
+{
+    return std::memcmp(context.begin(), CN_PAYOUT_ATTESTATION_TAG, 4) == 0;
+}
+
+// Tagged contexts share the descriptor's high 28 bytes, so matches are adjacent in the map.
+const CCNPayoutPublication* FindCNPayoutPublicationByContext(const CCNPayeeState& state,
+                                                             const uint256& context, int nHeight,
+                                                             bool* pfKnown, uint256* pDescriptor)
+{
+    if (pfKnown) *pfKnown = false;
+    if (!IsCNPayoutAttestationContext(context)) return NULL;
+    uint256 low = context;
+    std::memset(low.begin(), 0, 4);
+    const CCNPayoutPublication* found = NULL;
+    int nLive = 0;
+    for (auto it = state.publications.lower_bound(low); it != state.publications.end(); ++it)
+    {
+        if (std::memcmp(it->first.begin() + 4, context.begin() + 4, 28) != 0) break;
+        if (pfKnown) *pfKnown = true;
+        const CCNPayoutPublication* publication = FindCNPayoutPublication(state, it->first, nHeight);
+        if (!publication) continue;
+        ++nLive;
+        found = publication;
+        if (pDescriptor) *pDescriptor = it->first;
+    }
+    return nLive == 1 ? found : NULL;
+}
+
 bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
                               int nHeight, bool& fLocalFailure, std::string& error)
 {
@@ -11027,17 +11065,17 @@ bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStat
     if (!IsCNPayeeActiveAtHeight(nHeight) || effects.attestationKeyImages.empty() ||
         effects.HasMemberKey())
         return true;
-    const uint256 descriptor = CNDigestToUint256(effects.registrationContext);
-    const CCNPayoutPublication* publication = FindCNPayoutPublication(state, descriptor, nHeight);
+    const uint256 context = CNDigestToUint256(effects.registrationContext);
+    if (!IsCNPayoutAttestationContext(context)) return true;
+    bool fKnown = false;
+    const CCNPayoutPublication* publication =
+        FindCNPayoutPublicationByContext(state, context, nHeight, &fKnown, NULL);
     if (!publication)
     {
-        // A known capsule that is no longer live would consume the key with no payee.
-        if (state.publications.count(descriptor))
-        {
-            error = "CN payout capsule publication is not live";
-            return false;
-        }
-        return true;
+        // Same-block, unindexed, or expired: the key would be consumed with no payee.
+        error = fKnown ? "CN payout capsule publication is not live"
+                       : "CN payout capsule publication is not indexed";
+        return false;
     }
     CCNPayoutCapsule capsule;
     // Indexed capsules were decoded when published; a failure now is local.
@@ -11056,13 +11094,13 @@ bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStat
     return true;
 }
 
-bool IsCNPayoutPublicationPooled(const uint256& descriptor)
+bool IsCNPayoutPublicationPooled(const uint256& context)
 {
     AssertLockHeld(mempool.cs);
     std::vector<unsigned char> capsule;
     for (const auto& entry : mempool.mapTx)
         if (IsCNPayoutPublicationShape(entry.second, &capsule) &&
-            CNPayoutDescriptor(capsule) == descriptor)
+            CNPayoutAttestationContext(CNPayoutDescriptor(capsule)) == context)
             return true;
     return false;
 }
@@ -11072,10 +11110,11 @@ bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& ef
 {
     if (effects.attestationKeyImages.size() != 1 || effects.HasMemberKey())
         return false;
-    const uint256 descriptor = CNDigestToUint256(effects.registrationContext);
-    if (FindCNPayoutPublication(state, descriptor, nHeight))
+    const uint256 context = CNDigestToUint256(effects.registrationContext);
+    if (!IsCNPayoutAttestationContext(context) ||
+        FindCNPayoutPublicationByContext(state, context, nHeight, NULL, NULL))
         return false;
-    return IsCNPayoutPublicationPooled(descriptor);
+    return IsCNPayoutPublicationPooled(context);
 }
 
 bool IsCNPayoutAttestationTxAwaitingPublication(const CTransaction& tx,
@@ -11158,10 +11197,11 @@ bool ApplyCNPayeeShieldedEffects(CCNPayeeState& state, const PrivacyVNextStateEf
         RememberCNShieldedPayee(state, key, undo);
         state.shielded.erase(key);
     }
-    // Context v2: the full digest of a capsule published in an earlier block.
+    // Tagged context: a capsule published in an earlier block.
     if (effects.attestationKeyImages.size() != 1 || effects.HasMemberKey()) return true;
-    const uint256 descriptor = CNDigestToUint256(effects.registrationContext);
-    const CCNPayoutPublication* publication = FindCNPayoutPublication(state, descriptor, nHeight);
+    uint256 descriptor;
+    const CCNPayoutPublication* publication = FindCNPayoutPublicationByContext(
+        state, CNDigestToUint256(effects.registrationContext), nHeight, NULL, &descriptor);
     if (!publication) return true;
     CCNPayoutCapsule capsule;
     const CNPayoutDecode decoded = DecodeCNPayoutCapsule(publication->capsule, capsule);
@@ -17353,6 +17393,10 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
                         fPayeeStateLoaded = !fPayeeStateFailed;
                         if (fPayeeStateFailed) continue;
                     }
+                    // A publication still pooled keeps its attestation waiting.
+                    if (IsCNPayoutAttestationTxAwaitingPublication(it->second, *pPayeeState,
+                                                                   nBestHeight + 1))
+                        continue;
                     std::string strBindingError;
                     bool fBindingLocal = false;
                     if (!CheckCNPayoutAttestationTx(*pPayeeState, it->second, nBestHeight + 1,
@@ -17363,8 +17407,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
             }
             for (size_t i = 0; i < vMismatched.size(); ++i)
             {
-                printf("SetBestChain: evicting IV5 attestation %s, its capsule names "
-                       "another collateral\n",
+                printf("SetBestChain: evicting IV5 attestation %s, its capsule is not "
+                       "live or names another collateral\n",
                        vMismatched[i].GetHash().ToString().substr(0,10).c_str());
                 mempool.remove(vMismatched[i]);
             }

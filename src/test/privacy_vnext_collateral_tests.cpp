@@ -1962,7 +1962,7 @@ BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
     state.publications[CNPayoutDescriptor(foreign)] = publication;
 
     // A capsule naming another collateral is refused and registers nothing.
-    const uint256 foreignContext = CNPayoutDescriptor(foreign);
+    const uint256 foreignContext = CNPayoutAttestationContext(CNPayoutDescriptor(foreign));
     PrivacyVNextDigest registration;
     std::copy(foreignContext.begin(), foreignContext.end(), registration.begin());
     BOOST_REQUIRE(BuildPrivacyVNextCollateralAttestationPayload(
@@ -1980,8 +1980,10 @@ BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
     BOOST_CHECK(!CheckCNPayoutAttestationTx(state, foreignAttest, 1000, error, &fLocal));
     BOOST_CHECK(!fLocal);
     BOOST_CHECK(CheckCNPayoutAttestationTx(state, foreignAttest, 99, error, &fLocal));
-    // Accepted before the capsule was indexed.
-    BOOST_CHECK(CheckCNPayoutAttestationTx(CCNPayeeState(), foreignAttest, 1000, error, &fLocal));
+    // A tagged context whose capsule was never indexed is refused, not an ordinary attestation.
+    BOOST_CHECK(!CheckCNPayoutAttestationTx(CCNPayeeState(), foreignAttest, 1000, error, &fLocal));
+    BOOST_CHECK(!fLocal);
+    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not indexed");
     BOOST_REQUIRE(ApplyCNPayeeTx(state, CarryingTx(payload, 1500000089), 1000));
     BOOST_CHECK(state.shielded.empty());
 
@@ -1995,7 +1997,9 @@ BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
     BOOST_CHECK(state.shielded.empty());
 
     const uint256 context = CNPayoutDescriptor(capsule);
-    std::copy(context.begin(), context.end(), registration.begin());
+    const uint256 tagged = CNPayoutAttestationContext(context);
+    BOOST_CHECK(IsCNPayoutAttestationContext(tagged) && !IsCNPayoutAttestationContext(context));
+    std::copy(tagged.begin(), tagged.end(), registration.begin());
     BOOST_REQUIRE_MESSAGE(BuildPrivacyVNextCollateralAttestationPayload(
         LocalNetwork(), LocalGenesis(), note.finalizedRoot, note.nTreeSize,
         NoTransparentSide(), registration, note.spend, payload, image, error), error);
@@ -2024,8 +2028,17 @@ BOOST_AUTO_TEST_CASE(capsule_attest_then_spend_has_no_live_payee)
     BOOST_CHECK(!fLocal);
     BOOST_REQUIRE(ApplyCNPayeeTx(expired, attest, nExpired));
     BOOST_CHECK(expired.shielded.empty());
-    // A descriptor never indexed is an ordinary attestation context.
-    BOOST_CHECK(CheckCNPayoutAttestation(CCNPayeeState(), effects, 1000, fLocal, error));
+    // A tagged context never indexed is refused; the untagged descriptor is ordinary.
+    BOOST_CHECK(!CheckCNPayoutAttestation(CCNPayeeState(), effects, 1000, fLocal, error));
+    BOOST_CHECK(!CheckCNPayoutAttestationTx(CCNPayeeState(), attest, 1000, error, &fLocal));
+    {
+        PrivacyVNextStateEffects bare = effects;
+        std::copy(context.begin(), context.end(), bare.registrationContext.begin());
+        BOOST_CHECK(CheckCNPayoutAttestation(state, bare, 1000, fLocal, error));
+        CCNPayeeState applied = state;
+        BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(applied, bare, 1000));
+        BOOST_CHECK(applied.shielded.empty());
+    }
     // A member-key attestation is judged by neither the check nor the apply.
     {
         PrivacyVNextStateEffects member = effects;
@@ -2148,12 +2161,14 @@ BOOST_AUTO_TEST_CASE(capsule_publication_indexed_only_from_fork)
     // An attestation naming a pooled, unmined publication waits for it.
     {
         LOCK(mempool.cs);
-        BOOST_CHECK(!IsCNPayoutPublicationPooled(descriptor));
+        const uint256 tagged = CNPayoutAttestationContext(descriptor);
+        BOOST_CHECK(!IsCNPayoutPublicationPooled(tagged));
         mempool.mapTx[tx.GetHash()] = tx;
-        BOOST_CHECK(IsCNPayoutPublicationPooled(descriptor));
+        BOOST_CHECK(IsCNPayoutPublicationPooled(tagged));
+        BOOST_CHECK(!IsCNPayoutPublicationPooled(descriptor));
         PrivacyVNextStateEffects attestEffects;
         attestEffects.attestationKeyImages.resize(1);
-        std::copy(descriptor.begin(), descriptor.end(), attestEffects.registrationContext.begin());
+        std::copy(tagged.begin(), tagged.end(), attestEffects.registrationContext.begin());
         const CCNPayeeState none;
         BOOST_CHECK(IsCNPayoutAttestationAwaitingPublication(attestEffects, none, 150));
         // A live indexed publication is not held by a pooled copy.

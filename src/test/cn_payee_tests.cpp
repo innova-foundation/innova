@@ -702,7 +702,8 @@ BOOST_AUTO_TEST_CASE(shielded_insert_spend_order_and_union_depth)
     publication.capsule = capsule;
     state.publications[context] = publication;
     PrivacyVNextStateEffects attest, spend;
-    std::copy(context.begin(), context.end(), attest.registrationContext.begin());
+    const uint256 tagged = CNPayoutAttestationContext(context);
+    std::copy(tagged.begin(), tagged.end(), attest.registrationContext.begin());
     attest.attestationKeyImages.push_back(image);
     spend.keyImages.push_back(image);
     CCNPayeeUndo undo;
@@ -759,6 +760,93 @@ BOOST_AUTO_TEST_CASE(shielded_insert_spend_order_and_union_depth)
     BOOST_CHECK(restoredUndo.previousShielded == spendUndo.previousShielded);
 }
 
+BOOST_AUTO_TEST_CASE(capsule_attestation_context_is_tagged_and_needs_live_publication)
+{
+    Heights heights;
+    nRegtestCNPayeeHeight = 100;
+    PrivacyVNextDigest image;
+    image.fill(0x51);
+    const uint256 key(std::vector<unsigned char>(image.begin(), image.end()));
+    std::vector<unsigned char> capsule;
+    PrivacyVNextDerivedKeys keys;
+    std::string error;
+    BOOST_REQUIRE(MakeTestCNCapsule(key, 0x52, CN_PAYOUT_KIND_ATTESTED, capsule, keys, error));
+    const uint256 descriptor = CNPayoutDescriptor(capsule);
+    const uint256 tagged = CNPayoutAttestationContext(descriptor);
+    BOOST_CHECK(IsCNPayoutAttestationContext(tagged));
+    BOOST_CHECK(!IsCNPayoutAttestationContext(descriptor) || descriptor == tagged);
+    BOOST_CHECK(std::equal(tagged.begin() + 4, tagged.end(), descriptor.begin() + 4));
+
+    PrivacyVNextStateEffects effects;
+    std::copy(tagged.begin(), tagged.end(), effects.registrationContext.begin());
+    effects.attestationKeyImages.push_back(image);
+    CCNPayoutPublication publication;
+    publication.txid = uint256(7);
+    publication.capsule = capsule;
+    bool fLocal = false;
+
+    // Unindexed: refused and registers nothing.
+    CCNPayeeState none;
+    BOOST_CHECK(!CheckCNPayoutAttestation(none, effects, 200, fLocal, error));
+    BOOST_CHECK(!fLocal);
+    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not indexed");
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(none, effects, 200));
+    BOOST_CHECK(none.shielded.empty());
+
+    // Same block: indexed at the attestation's own height is not live.
+    CCNPayeeState same;
+    publication.height = 200;
+    same.publications[descriptor] = publication;
+    BOOST_CHECK(!CheckCNPayoutAttestation(same, effects, 200, fLocal, error));
+    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not live");
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(same, effects, 200));
+    BOOST_CHECK(same.shielded.empty());
+
+    // Tagged and live in the predecessor state: accepted and registered.
+    CCNPayeeState live;
+    publication.height = 150;
+    live.publications[descriptor] = publication;
+    BOOST_CHECK(CheckCNPayoutAttestation(live, effects, 200, fLocal, error));
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(live, effects, 200));
+    BOOST_REQUIRE_EQUAL(live.shielded.size(), 1U);
+    BOOST_CHECK(live.shielded[key].descriptor == descriptor);
+
+    // Neighbouring descriptors in the map do not match the tagged context.
+    CCNPayeeState crowded;
+    crowded.publications[descriptor] = publication;
+    uint256 below = descriptor, above = descriptor;
+    below.begin()[4] ^= 1;
+    above.begin()[31] ^= 0x80;
+    crowded.publications[below] = publication;
+    crowded.publications[above] = publication;
+    uint256 found;
+    BOOST_CHECK(FindCNPayoutPublicationByContext(crowded, tagged, 200, NULL, &found) != NULL);
+    BOOST_CHECK(found == descriptor);
+
+    // Ordinary attestations are unaffected, including the bare descriptor.
+    PrivacyVNextStateEffects ordinary = effects;
+    ordinary.registrationContext.fill(0x33);
+    BOOST_CHECK(CheckCNPayoutAttestation(none, ordinary, 200, fLocal, error));
+    BOOST_CHECK(CheckCNPayoutAttestation(live, ordinary, 200, fLocal, error));
+    PrivacyVNextStateEffects bare = effects;
+    std::copy(descriptor.begin(), descriptor.end(), bare.registrationContext.begin());
+    BOOST_CHECK(CheckCNPayoutAttestation(none, bare, 200, fLocal, error));
+    CCNPayeeState bareState;
+    bareState.publications[descriptor] = publication;
+    BOOST_CHECK(CheckCNPayoutAttestation(bareState, bare, 200, fLocal, error));
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(bareState, bare, 200));
+    BOOST_CHECK(bareState.shielded.empty());
+
+    // Below F nothing is judged or registered.
+    BOOST_CHECK(CheckCNPayoutAttestation(none, effects, 99, fLocal, error));
+    BOOST_CHECK(CheckCNPayoutAttestation(same, effects, 99, fLocal, error));
+    CCNPayeeState early;
+    publication.height = 50;
+    early.publications[descriptor] = publication;
+    BOOST_REQUIRE(ApplyCNPayeeShieldedEffects(early, effects, 99));
+    BOOST_CHECK(early.shielded.empty());
+}
+
 BOOST_AUTO_TEST_CASE(payee_seed_lags_parent_and_clamps_to_genesis)
 {
     Chain chain;
@@ -811,7 +899,8 @@ BOOST_AUTO_TEST_CASE(shielded_activation_and_payload_failure_contract)
     BOOST_REQUIRE(MakeTestCNCapsule(key, 0x46, CN_PAYOUT_KIND_ATTESTED, capsule, keys, error));
     const uint256 context = CNPayoutDescriptor(capsule);
     PrivacyVNextStateEffects effects;
-    std::copy(context.begin(), context.end(), effects.registrationContext.begin());
+    const uint256 tagged = CNPayoutAttestationContext(context);
+    std::copy(tagged.begin(), tagged.end(), effects.registrationContext.begin());
     effects.attestationKeyImages.push_back(image);
     CCNPayeeState state;
     CCNPayoutPublication publication;
@@ -832,12 +921,14 @@ BOOST_AUTO_TEST_CASE(shielded_activation_and_payload_failure_contract)
     publication.capsule = foreign;
     bound.publications[foreignContext] = publication;
     PrivacyVNextStateEffects mismatched = effects;
-    std::copy(foreignContext.begin(), foreignContext.end(), mismatched.registrationContext.begin());
+    const uint256 foreignTagged = CNPayoutAttestationContext(foreignContext);
+    std::copy(foreignTagged.begin(), foreignTagged.end(), mismatched.registrationContext.begin());
     bool fLocal = false;
     BOOST_CHECK(CheckCNPayoutAttestation(bound, mismatched, 99, fLocal, error));
     BOOST_CHECK(!CheckCNPayoutAttestation(bound, mismatched, 100, fLocal, error));
     BOOST_CHECK(!fLocal);
-    BOOST_CHECK(CheckCNPayoutAttestation(bound, effects, 100, fLocal, error));
+    BOOST_CHECK(!CheckCNPayoutAttestation(bound, effects, 100, fLocal, error));
+    BOOST_CHECK_EQUAL(error, "CN payout capsule publication is not indexed");
     CTransaction broken;
     broken.nVersion = SHIELDED_TX_VERSION_DSP;
     broken.privacyVNext.vchPayload.assign(9, 0);

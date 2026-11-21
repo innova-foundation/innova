@@ -14177,7 +14177,9 @@ bool CWallet::CreatePrivacyVNextCollateralAttestation(
     PrivacyVNextDigest finalizedRoot;
     std::memcpy(finalizedRoot.data(), &vchAnchorRoot[0], 32);
     PrivacyVNextDigest context;
-    std::memcpy(context.data(), hashContext.begin(), 32);
+    const uint256 hashSigned =
+        fCapsuleContext ? CNPayoutAttestationContext(hashContext) : hashContext;
+    std::memcpy(context.data(), hashSigned.begin(), 32);
 
     CTransaction txNew;
     txNew.nVersion = SHIELDED_TX_VERSION_DSP;

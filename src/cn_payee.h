@@ -136,18 +136,27 @@ struct CCNPayeeUndo
 uint256 CNShieldedRegistrationContext(const CKeyID& key);
 bool DecodeCNShieldedRegistrationContext(const uint256& context, CKeyID& key);
 
+// Signed context of a capsule-payout attestation: the descriptor with a tag in bytes 0..3.
+uint256 CNPayoutAttestationContext(const uint256& descriptor);
+bool IsCNPayoutAttestationContext(const uint256& context);
+// The single live publication a tagged context names at nHeight, or NULL; pfKnown is set
+// when any indexed publication matches.
+const CCNPayoutPublication* FindCNPayoutPublicationByContext(const CCNPayeeState& state,
+                                                             const uint256& context, int nHeight,
+                                                             bool* pfKnown, uint256* pDescriptor);
 // A publication usable by an attestation carried at nHeight, or NULL.
 const CCNPayoutPublication* FindCNPayoutPublication(const CCNPayeeState& state,
                                                     const uint256& descriptor, int nHeight);
-// From F a known capsule may only bind its own attested key image.
+// From F a tagged context must name a capsule indexed live before nHeight that binds its
+// own attested key image; untagged contexts are ordinary attestations.
 bool CheckCNPayoutAttestation(const CCNPayeeState& state, const PrivacyVNextStateEffects& effects,
                               int nHeight, bool& fLocalFailure, std::string& error);
 // The same check on a transaction's own payload.
 bool CheckCNPayoutAttestationTx(const CCNPayeeState& state, const CTransaction& tx, int nHeight,
                                 std::string& error, bool* pfLocalFailure = NULL);
-// Policy: whether a capsule publication for this descriptor is still in the mempool, so an
+// Policy: whether a capsule publication for this tagged context is still in the mempool, so an
 // attestation naming it must wait. Caller holds mempool.cs.
-bool IsCNPayoutPublicationPooled(const uint256& descriptor);
+bool IsCNPayoutPublicationPooled(const uint256& context);
 // A descriptor already indexed live at nHeight never waits.
 bool IsCNPayoutAttestationAwaitingPublication(const PrivacyVNextStateEffects& effects,
                                               const CCNPayeeState& state, int nHeight);
