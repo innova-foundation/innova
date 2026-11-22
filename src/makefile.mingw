@@ -162,6 +162,7 @@ OBJS= \
     obj/dagreach.o \
     obj/dagknight.o \
     obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/dagheaders.o \
     obj/mstimestamp.o \
     obj/muhash.o \

@@ -12,6 +12,7 @@
 #include "subsidy.h"
 #include "dag.h"
 #include "dagknight_shadow.h"
+#include "dagknight_consensus.h"
 #include "dagheaders.h"
 #include "blockprofile.h"
 #include "base58.h"
@@ -2632,6 +2633,16 @@ Value getdagknightinfo(const Array& params, bool fHelp)
     result.push_back(Pair("consensus_height_set", nG != PRIVACY_VNEXT_HEIGHT_UNSET));
     if (nG != PRIVACY_VNEXT_HEIGHT_UNSET)
         result.push_back(Pair("consensus_height", nG));
+    result.push_back(Pair("consensus_rule", std::string(DK_CONSENSUS_RULE)));
+    result.push_back(Pair("w_max", (int64_t)DK_W_MAX));
+    {
+        LOCK(cs_main);
+        if (DAGKnightForkChoiceActive(pindexBest))
+        {
+            const CBlockIndex* pv = DAGKnightVirtualTip();
+            result.push_back(Pair("consensus_virtual", pv ? pv->GetBlockHash().GetHex() : std::string()));
+        }
+    }
     result.push_back(Pair("timeout_ms", (int64_t)st.nTimeoutMs));
     result.push_back(Pair("max_bytes", (int64_t)st.nMaxBytes));
     result.push_back(Pair("window_depth", DK_SHADOW_WINDOW_DEPTH));
@@ -2680,6 +2691,49 @@ Value getdagknightinfo(const Array& params, bool fHelp)
     result.push_back(Pair("virtual", virt));
     result.push_back(Pair("peak_bytes", (int64_t)st.nPeakBytes));
     return result;
+}
+
+Value getdagknightselection(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "getdagknightselection <hash>\n"
+            "The consensus DAGKnight selected parent over the block's DAG parents, its work W and\n"
+            "whether the block's primary parent matches. Enforced only at or above the consensus height.\n");
+    uint256 hash;
+    hash.SetHex(params[0].get_str());
+    LOCK(cs_main);
+    std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
+    if (mi == mapBlockIndex.end())
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+    CBlockDAGData data;
+    std::vector<uint256> vParents;
+    if (g_dagManager.GetDAGData(hash, data))
+        vParents = data.vDAGParents;
+    else if (mi->second->pprev)
+        vParents.push_back(mi->second->pprev->GetBlockHash());
+    Object o;
+    o.push_back(Pair("hash", hash.GetHex()));
+    o.push_back(Pair("height", mi->second->nHeight));
+    o.push_back(Pair("enforced", IsDAGKnightConsensusActiveAtHeight(mi->second->nHeight)));
+    o.push_back(Pair("parents", (int)vParents.size()));
+    if (vParents.empty())
+        return o;
+    CDKSelection sel;
+    std::string strError;
+    const bool fOk = DAGKnightConsensusSelect(vParents, DK_W_MAX, sel, strError);
+    o.push_back(Pair("ok", fOk));
+    if (!fOk)
+        o.push_back(Pair("error", strError));
+    o.push_back(Pair("primary_parent", vParents[0].GetHex()));
+    o.push_back(Pair("selected_parent", sel.hashSelected.GetHex()));
+    o.push_back(Pair("agrees", fOk && sel.hashSelected == vParents[0]));
+    o.push_back(Pair("w", (int64_t)sel.nW));
+    o.push_back(Pair("window", sel.nWindow));
+    o.push_back(Pair("levels", sel.nLevels));
+    o.push_back(Pair("top_rank", sel.nTopRank));
+    o.push_back(Pair("ms", sel.dMs));
+    return o;
 }
 
 Value getdaginfo(const Array& params, bool fHelp)

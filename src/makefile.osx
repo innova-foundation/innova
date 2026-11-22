@@ -200,6 +200,7 @@ OBJS= \
     obj/dagreach.o \
     obj/dagknight.o \
     obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/dagheaders.o \
     obj/mstimestamp.o \
     obj/muhash.o \
@@ -320,6 +321,7 @@ TEST_OBJS= \
     obj/test/dagknight_hardening_tests.o \
     obj/test/dag_reachability_tests.o \
     obj/test/dagknight_shadow_tests.o \
+    obj/test/dagknight_consensus_tests.o \
     obj/test/dag_privacy_interaction_tests.o \
     obj/test/finality_settlement_tests.o \
     obj/test/finality_hardening_tests.o \

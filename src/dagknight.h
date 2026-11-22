@@ -33,15 +33,16 @@ struct Level
 
 struct Limits
 {
-    int64_t nTimeoutMs = 2000;
+    int64_t nTimeoutMs = 2000;   // <= 0: no time limit
     size_t nMaxBytes = (size_t)256 << 20;
     int nKMax = 0;               // 0 = graph size (uncapped: rank <= zone)
     bool fOpt = true;            // value-identical reuse across k
     bool fColourings = false;    // fill Result::vLevelBlues
     const std::atomic<bool>* pfAbort = nullptr;  // set: the run ends with TIMEOUT "stopped"
+    uint64_t nWMax = 0;          // 0 = no budget; else a run with W > nWMax ends with BUDGET (spec §16.9)
 };
 
-enum Status { OK = 0, TIMEOUT, MEMORY, INVALID };
+enum Status { OK = 0, TIMEOUT, MEMORY, INVALID, BUDGET };
 const char* StatusName(Status s);
 
 struct Result
@@ -57,6 +58,7 @@ struct Result
     double dMs = 0;
     size_t nPeakBytes = 0;
     uint64_t nKEvals = 0, nColourings = 0, nVotes = 0;
+    uint64_t nW = 0;                             // spec §16.9 work, all runs of this call
 };
 
 class IRule

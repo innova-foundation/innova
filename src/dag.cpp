@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "dag.h"
+#include "dagknight_shadow.h"
 #include "main.h"
 #include "txdb.h"
 #include "finality.h"
@@ -4316,6 +4317,10 @@ uint256 CDAGManager::GetDAGKnightSelectedParent(
         return uint256();
     // Anchor height follows the primary parent.
     std::map<uint256, CBlockIndex*>::const_iterator pmi = mapBlockIndex.find(vParents[0]);
+    // From G the primary parent is the DAGKnight selected parent (checked at acceptance).
+    if (pmi != mapBlockIndex.end() && pmi->second &&
+        IsDAGKnightConsensusActiveAtHeight(pmi->second->nHeight + 1))
+        return vParents[0];
     if (pmi != mapBlockIndex.end() && pmi->second &&
         IsDAGWorkActiveAtHeight(pmi->second->nHeight + 1))
         return GetDAGWorkSelectedParent(vParents);

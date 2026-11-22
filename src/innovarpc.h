@@ -305,6 +305,7 @@ extern json_spirit::Value submitfinalitytallycert(const json_spirit::Array& para
 extern json_spirit::Value isblockfinalized(const json_spirit::Array& params, bool fHelp); // in rpcblockchain.cpp
 extern json_spirit::Value getdaginfo(const json_spirit::Array& params, bool fHelp);      // in rpcblockchain.cpp
 extern json_spirit::Value getdagknightinfo(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value getdagknightselection(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getdagtips(const json_spirit::Array& params, bool fHelp);      // in rpcblockchain.cpp
 extern json_spirit::Value getdagorder(const json_spirit::Array& params, bool fHelp);     // in rpcblockchain.cpp
 extern json_spirit::Value getepochinfo(const json_spirit::Array& params, bool fHelp);    // in rpcblockchain.cpp

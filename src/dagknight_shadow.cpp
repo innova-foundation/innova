@@ -35,8 +35,14 @@ int GetDAGKnightShadowHeight()
     return MAINNET_FORK_5205_HEIGHT;
 }
 
+int nRegtestDAGKnightConsensusHeight = -1;
+
 int GetDAGKnightConsensusHeight()
 {
+    if (fRegTest)
+        return nRegtestDAGKnightConsensusHeight >= 0 ? nRegtestDAGKnightConsensusHeight : PRIVACY_VNEXT_HEIGHT_UNSET;
+    if (fTestNet)
+        return PRIVACY_VNEXT_HEIGHT_UNSET;
     return MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT;
 }
 

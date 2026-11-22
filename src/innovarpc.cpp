@@ -556,6 +556,7 @@ static const CRPCCommand vRPCCommands[] =
     /* DAG consensus commands */
     { "getdaginfo",             &getdaginfo,             true,   false },
     { "getdagknightinfo",       &getdagknightinfo,       true,   false },
+    { "getdagknightselection",  &getdagknightselection,  true,   false },
     { "getdagtips",             &getdagtips,             true,   false },
     { "getdagorder",            &getdagorder,            true,   false },
     { "getepochinfo",           &getepochinfo,           true,   false },

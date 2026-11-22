@@ -896,6 +896,7 @@ std::string HelpMessage()
         "  -regtestdagwork=<n>     " + _("Regtest only: work-weighted fork choice activation height (default: unset)") + "\n" +
         "  -regtestdagprunedepth=<n> " + _("Regtest only: DAG prune depth (default: 100000)") + "\n" +
         "  -regtestdagknightshadowheight=<n> " + _("Regtest only: first height the DAGKnight shadow runs at (default: DAG height)") + "\n" +
+        "  -regtestdagknightconsensus=<n> " + _("Regtest only: DAGKnight parent selection and fork choice in consensus from this height (default: unset)") + "\n" +
         "  -dagknightshadow        " + _("Run DAGKnight parent selection in shadow mode on a background thread; no consensus effect (default: 1)") + "\n" +
         "  -dagknightshadowrule=<r> " + _("Shadow rule: innova or innova_r5 (default: innova)") + "\n" +
         "  -dagknightshadowtimeout=<ms> " + _("Abort a shadow run after this long (default: 2000)") + "\n" +
@@ -1773,6 +1774,17 @@ bool AppInit2()
             return InitError(_("-regtestdagknightshadowheight out of range"));
         extern int nRegtestDAGKnightShadowHeight;
         nRegtestDAGKnightShadowHeight = (int)nH;
+    }
+
+    if (mapArgs.count("-regtestdagknightconsensus"))
+    {
+        if (!fRegTest)
+            return InitError(_("-regtestdagknightconsensus requires -regtest"));
+        const int64_t nG = GetArg("-regtestdagknightconsensus", 0);
+        if (nG < (int64_t)GetForkHeightDAG() || nG >= (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
+            return InitError(_("-regtestdagknightconsensus must be at or above the DAG height"));
+        nRegtestDAGKnightConsensusHeight = (int)nG;
+        printf("DAGKnight consensus height: %d (regtest only)\n", nRegtestDAGKnightConsensusHeight);
     }
 
     if (mapArgs.count("-regtestdagprunedepth") || mapArgs.count("-regtestkillatdagrecord"))

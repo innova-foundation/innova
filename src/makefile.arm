@@ -357,6 +357,7 @@ OBJS= \
     obj/dagreach.o \
     obj/dagknight.o \
     obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/nyxembed.o \
     obj/nyxext.o \
     obj/nyxgroup.o \
@@ -460,6 +461,7 @@ OBJS= \
     obj/dagreach.o \
     obj/dagknight.o \
     obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/nyxembed.o \
     obj/nyxext.o \
     obj/nyxgroup.o \

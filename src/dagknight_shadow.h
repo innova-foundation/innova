@@ -63,6 +63,7 @@ struct CDKShadowStats
 
 int GetDAGKnightShadowHeight();
 // Consensus activation height G for DAGKnight parent selection. Unset: no activation.
+extern int nRegtestDAGKnightConsensusHeight;
 int GetDAGKnightConsensusHeight();
 bool IsDAGKnightConsensusActiveAtHeight(int nHeight);
 

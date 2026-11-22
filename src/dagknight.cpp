@@ -17,6 +17,7 @@ const char* StatusName(Status s)
     case OK: return "ok";
     case TIMEOUT: return "timeout";
     case MEMORY: return "memory";
+    case BUDGET: return "budget";
     default: return "invalid";
     }
 }
@@ -71,6 +72,8 @@ struct DK
     struct PrevVote { long e = -1; std::vector<u64> U, C; std::vector<int> order; std::vector<char> sign; };
     std::unordered_map<int, PrevVote> prevVote;
     uint64_t kEvals = 0, colourings = 0, votes = 0;
+    u64 specW = 0, wMax = 0;
+    bool fDeadline = true;
 
     clk::time_point deadline;
     size_t maxBytes, peakBytes = 0, umcBytes = 0, kidsBytes = 0, pvBytes = 0;
@@ -82,6 +85,8 @@ struct DK
         W = (cap + 63) / 64;
         maxBytes = lim.nMaxBytes;
         pfAbort = lim.pfAbort;
+        wMax = lim.nWMax;
+        fDeadline = lim.nTimeoutMs > 0;
         deadline = clk::now() + std::chrono::milliseconds(lim.nTimeoutMs);
         if ((size_t)3 * cap * W * 8 > maxBytes) throw Abort{MEMORY, "graph bitsets"};
         pastB.assign((size_t)cap * W, 0);
@@ -119,7 +124,7 @@ struct DK
         Need(0);
         if ((++ticks & 63) != 0) return;
         if (pfAbort && pfAbort->load(std::memory_order_relaxed)) throw Abort{TIMEOUT, "stopped"};
-        if (clk::now() > deadline) throw Abort{TIMEOUT, "time limit"};
+        if (fDeadline && clk::now() > deadline) throw Abort{TIMEOUT, "time limit"};
     }
 
     u64* past(int b) { return &pastB[(size_t)b * W]; }
@@ -515,6 +520,7 @@ struct DK
         tips.erase(std::unique(tips.begin(), tips.end()), tips.end());
         if (tips.size() == 1) return tips[0];
         memoL.clear(); umcMemo.clear(); prevVote.clear(); umcBytes = 0; pvBytes = 0;
+        const u64 specW0 = specW;
         std::vector<u64> G(W, 0);
         for (int t : tips) { const u64* p = past(t); for (int w = 0; w < W; w++) G[w] |= p[w]; sb(G.data(), t); }
         std::vector<int> P = tips;
@@ -552,8 +558,19 @@ struct DK
             std::vector<int> win;
             std::vector<std::vector<int>> AK(keys.size());
             for (size_t i = 0; i < keys.size(); i++) AK[i].assign(R[i].size(), -1);
+            // §16.9: the level adds (min(k, kmax) + 1) * |reps|; in budget iff an acceptor exists at k <= klim
+            u64 nr = 0;
+            for (const std::vector<int>& r : R) nr += r.size();
+            int klim = kmax;
+            if (wMax && nr)
+            {
+                const u64 used = specW - specW0, q = used > wMax ? 0 : (wMax - used) / nr;
+                if (q == 0) throw Abort{BUDGET, "work budget"};
+                if (q - 1 < (u64)kmax) klim = (int)(q - 1);
+            }
             for (k = 0; k <= kmax; k++)
             {
+                if (k > klim) throw Abort{BUDGET, "work budget"};
                 bool allKnown = true;
                 int nextK = kmax + 1;
                 for (int i : ord)
@@ -576,7 +593,9 @@ struct DK
                 if (!win.empty()) break;
                 if (satOpt && allKnown) k = nextK - 1;
             }
+            if (win.empty() && klim < kmax) throw Abort{BUDGET, "work budget"};
             if (win.empty()) win = ord;
+            specW += (u64)(std::min(k, kmax) + 1) * nr;
             int wi;
             if (win.size() == 1) wi = win[0];
             else
@@ -654,11 +673,13 @@ public:
             res.nKEvals = d.kEvals;
             res.nColourings = d.colourings;
             res.nVotes = d.votes;
+            res.nW = d.specW;
             res.nPeakBytes = std::max(d.peakBytes, d.Bytes());
         }
         catch (const Abort& a)
         {
             if (pd) res.nPeakBytes = std::max(pd->peakBytes, pd->Bytes());
+            if (pd) res.nW = pd->specW;
             res.status = a.status;
             res.strError = a.strWhy;
             res.nSelected = -1;

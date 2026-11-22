@@ -38,6 +38,7 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 #include <atomic>
 #include "dag.h"
 #include "dagknight_shadow.h"
+#include "dagknight_consensus.h"
 #include "dagheaders.h"
 #include "blockprofile.h"
 #include "privacy_vnext_ffi.h"
@@ -19121,6 +19122,12 @@ bool CBlock::AcceptBlock()
             if (!g_dagManager.CheckMergesetParentSet(vDAGParents, nHeight, strMergesetError))
                 return DoS(100, error("AcceptBlock() : %s", strMergesetError.c_str()));
         }
+        if (IsDAGKnightConsensusActiveAtHeight(nHeight))
+        {
+            std::string strDKError;
+            if (!CheckDAGKnightConsensusParents(vDAGParents, nHeight, strDKError))
+                return DoS(100, error("AcceptBlock() : %s", strDKError.c_str()));
+        }
     }
 
     // Write block to history file
@@ -19233,6 +19240,12 @@ uint256 GetLoadedChainTrust(CBlockIndex* pindex)
 // Strictly beats the current tip; equal post-fork trust breaks on the lower hash.
 bool BeatsBestTip(const CBlockIndex* pindex)
 {
+    if (DAGKnightForkChoiceActive(pindex))
+    {
+        const CBlockIndex* pVirtual = DAGKnightVirtualTip(pindex);
+        if (pVirtual)
+            return pindex == pVirtual && pindex != pindexBest;
+    }
     if (pindex->nChainTrust != nBestChainTrust || !pindexBest || pindex == pindexBest)
         return pindex->nChainTrust > nBestChainTrust;
     return IsDAGWorkActiveAtHeight(pindex->nHeight) &&

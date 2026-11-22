@@ -6,6 +6,8 @@
 
 #include "txdb.h"
 #include "miner.h"
+#include "dagknight_consensus.h"
+#include "dagknight_shadow.h"
 #include "kernel.h"
 #include "collateralnode.h"
 #include "dag.h"
@@ -430,6 +432,11 @@ static CBlockIndex* SelectBestPoWTemplateParent(CBlockIndex* pPreferred,
 {
     CBlockIndex* pBest = NULL;
 
+    // From G the template builds on the node's tip, which is the DAGKnight virtual.
+    if (pPreferred && pPreferred == pindexBest && DAGKnightForkChoiceActive(pPreferred) &&
+        !pPreferred->IsInvalid() && !IsPostDAGProofOfStakeIndex(pPreferred))
+        return pPreferred;
+
     if (IsBetterPoWTemplateParent(pPreferred, pBest, tv))
         pBest = pPreferred;
 
@@ -687,6 +694,14 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             std::string strMergesetError;
             while (vDAGParentsForBlock.size() > 1 &&
                    !g_dagManager.CheckMergesetParentSet(vDAGParentsForBlock, nHeight, strMergesetError))
+                vDAGParentsForBlock.pop_back();
+        }
+        if (IsDAGKnightConsensusActiveAtHeight(nHeight))
+        {
+            LOCK(cs_main);
+            std::string strDKError;
+            while (vDAGParentsForBlock.size() > 1 &&
+                   !CheckDAGKnightConsensusParents(vDAGParentsForBlock, nHeight, strDKError))
                 vDAGParentsForBlock.pop_back();
         }
 
