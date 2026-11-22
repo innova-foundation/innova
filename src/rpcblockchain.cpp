@@ -2595,7 +2595,8 @@ Value isblockfinalized(const Array& params, bool fHelp)
 static Object DAGKnightShadowToJSON(const CDKShadowBlockResult& r)
 {
     Object o;
-    o.push_back(Pair("status", std::string(dagknight::StatusName((dagknight::Status)r.nStatus))));
+    o.push_back(Pair("status", r.fOutOfWindow ? std::string("out_of_window")
+                                              : std::string(dagknight::StatusName((dagknight::Status)r.nStatus))));
     if (!r.strError.empty())
         o.push_back(Pair("error", r.strError));
     o.push_back(Pair("selected_parent", r.hashDKParent.GetHex()));

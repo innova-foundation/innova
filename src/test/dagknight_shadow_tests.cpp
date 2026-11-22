@@ -261,7 +261,8 @@ BOOST_AUTO_TEST_CASE(shadow_service_matches_engine)
         const uint64_t nHi = (uint64_t)(di + 1) << 48;
         std::vector<uint256> hashes(d.vBlocks.size());
         std::vector<int> depth(d.vBlocks.size(), 0);
-        for (size_t i = 0; i < d.vBlocks.size(); i++) hashes[i] = uint256(nHi | d.vBlocks[i].nKey);
+        // lower hash wins ties in the node, so a higher engine key maps to a lower hash
+        for (size_t i = 0; i < d.vBlocks.size(); i++) hashes[i] = uint256(nHi | (0xfffffffffffeULL - d.vBlocks[i].nKey));
         const int nH0 = nBase + 1000 * (int)di;
         DAGKnightShadowOnBlock(hashes[0], nH0, std::vector<uint256>(1, uint256(nHi | 0xffffffffffffULL)));
         for (size_t i = 1; i < d.vBlocks.size(); i++)

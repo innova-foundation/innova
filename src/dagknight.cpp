@@ -102,12 +102,22 @@ struct DK
                (memo.size() + memoL.size() + ncaMemo.size()) * 48 + umcBytes + kidsBytes + pvBytes +
                prevVote.size() * 64;
     }
-    void Check()
+    // refuse growth that would cross the limit, before allocating it
+    void Need(size_t add)
     {
-        if ((++ticks & 63) != 0) return;
-        size_t b = Bytes();
+        size_t b = Bytes() + add;
         peakBytes = std::max(peakBytes, b);
         if (b > maxBytes) throw Abort{MEMORY, "memory limit"};
+    }
+    template <class V> static size_t Grow(const V& v, size_t extra)
+    {
+        if (v.size() + extra <= v.capacity()) return 0;
+        return std::max(v.capacity(), extra) * sizeof(typename V::value_type);
+    }
+    void Check()
+    {
+        Need(0);
+        if ((++ticks & 63) != 0) return;
         if (pfAbort && pfAbort->load(std::memory_order_relaxed)) throw Abort{TIMEOUT, "stopped"};
         if (clk::now() > deadline) throw Abort{TIMEOUT, "time limit"};
     }
@@ -176,6 +186,7 @@ struct DK
     size_t alloc()
     {
         size_t o = arena.size();
+        Need(Grow(arena, W));
         arena.resize(o + W, 0);
         return o;
     }
@@ -281,6 +292,7 @@ struct DK
         }
         bool fz = sat && candStable;
         for (int kd : kids) fz = fz && cols[kd].frozen;
+        Need(Grow(cols, 1) + kids.capacity() * sizeof(int) + 32);
         kidsBytes += kids.capacity() * sizeof(int) + 32;
         cols.push_back({ob, oc, nb, bestB, sat, std::move(kids), fz});
         return (int)cols.size() - 1;
@@ -330,6 +342,7 @@ struct DK
         }
         long v = e;
         for (int w = 0; w < W; w++) v += pc(pos[w]) - pc(neg[w]) - pc(ctx[w] & ~U[w]);
+        Need((size_t)W * 16 + us.size() * sizeof(int) + sign.size() + 96);
         pvBytes -= std::min(pvBytes, PvSize(pv));
         pv.e = e; pv.U = U; pv.C.assign(ctx, ctx + W); pv.order = std::move(us); pv.sign = std::move(sign);
         pvBytes += PvSize(pv);
@@ -416,6 +429,7 @@ struct DK
             for (auto& ent : vec)
                 if (ent.r == r && ent.e == e && ent.U == U && ent.C == ctx) return ent.res;
             bool res = satOpt ? umcIncr(r, ctx.data(), U, e) : umc(ctx.data(), U.data(), e);
+            Need((size_t)W * 16 + 160);
             vec.push_back({r, e, U, ctx, res});
             umcBytes += (size_t)W * 16 + 160;
             return res;

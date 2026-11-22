@@ -116,6 +116,7 @@ public:
     uint64_t nInserts = 0;
     uint256 hashLastLogged, hashLastLoggedCur;
     uint256 hashBest;  // mtx; published by the validation thread
+    uint64_t nBestSeq = 0, nBestComparedSeq = 0, nQueuedAtBest = 0, nPopped = 0;  // mtx
 
     void Insert(const Item& it)
     {
@@ -199,8 +200,8 @@ public:
         {
             const Node& n = store[vOrder[i]];
             dagknight::Block& b = vBlocks[i + 1];
-            b.nKey = (uint64_t)(std::lower_bound(sorted.begin(), sorted.end(), vOrder[i]) - sorted.begin()) + 1;
-            // the key only orders blocks against each other; the root sorts below every block
+            // lower hash gets the higher key, matching the node's tie-break; the root sorts below every block
+            b.nKey = (uint64_t)(sorted.end() - std::lower_bound(sorted.begin(), sorted.end(), vOrder[i]));
             b.nPast = n.nPast - nMinPast + 1;
             if (n.fSeed) fExact = false;
             int nBestPar = -1;
@@ -402,7 +403,10 @@ public:
         if (tips.size() > 1) virtualMs.Add(dMs);
         if (nStatus != dagknight::OK) { stats.nVirtualAborted++; return; }
         stats.hashVirtual = hashDK;
-        if (hashBest == 0) { stats.nVirtualSkipped++; return; }
+        // compare once per published tip, over exactly the blocks the node had when it published it
+        if (hashBest == 0 || nBestSeq == nBestComparedSeq) return;
+        if (nPopped + stats.nDropped != nQueuedAtBest) { stats.nVirtualSkipped++; nBestComparedSeq = nBestSeq; return; }
+        nBestComparedSeq = nBestSeq;
         hashCur = hashBest;
         stats.hashVirtualCurrent = hashCur;
         stats.fVirtualAgree = hashCur == hashDK;
@@ -441,6 +445,7 @@ public:
                 {
                     it = std::move(queue.front());
                     queue.pop_front();
+                    nPopped++;
                 }
                 else
                 {
@@ -618,6 +623,8 @@ void DAGKnightShadowOnBestTip(const uint256& hash)
         std::lock_guard<std::mutex> lk(s->mtx);
         if (s->fStop || s->hashBest == hash) return;
         s->hashBest = hash;
+        s->nBestSeq++;
+        s->nQueuedAtBest = s->stats.nQueued;
         s->fVirtualDirty = true;
     }
     s->cv.notify_one();
