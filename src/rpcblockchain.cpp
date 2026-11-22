@@ -1976,7 +1976,7 @@ Value downloadbootstrap(const Array& params, bool fHelp)
             "its chain data (blk*.dat, txleveldb) with it before the chain loads, then rescans the wallet.\n"
             "wallet.dat, innova.conf, peers and messages are kept. A failed bootstrap keeps the current chain.\n"
             "\nArguments:\n"
-            "1. url    (string, optional) Custom bootstrap or manifest URL. Default: latest GitHub release\n"
+            "1. url    (string, optional) Custom manifest URL ending in /innovabootstrap.sha256. Default: latest GitHub release\n"
             "2. force  (bool, optional) Schedule even if the chain is not far behind. Default: false\n"
             "\nResult:\n"
             "{\n"
@@ -1992,6 +1992,10 @@ Value downloadbootstrap(const Array& params, bool fHelp)
 
     std::string url = params.size() > 0 ? params[0].get_str() : "";
     bool force = params.size() > 1 ? params[1].get_bool() : false;
+    const std::string strSuffix = "/" + Bootstrap::BOOTSTRAP_MANIFEST;
+    if (!url.empty() && (url.size() <= strSuffix.size() || url.compare(url.size() - strSuffix.size(), strSuffix.size(), strSuffix) != 0 ||
+                         !Bootstrap::IsUrlAllowed(url)))
+        throw runtime_error("The URL must be an https manifest URL on an allowed host ending in " + strSuffix);
 
     int nLocal = 0;
     int64_t nTipTime = 0;

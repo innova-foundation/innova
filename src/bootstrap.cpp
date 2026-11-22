@@ -6,6 +6,7 @@
 #include "util.h"
 #include "ui_interface.h"
 #include "main.h"
+#include "version.h"
 
 #include <leveldb/db.h>
 #include <set>
@@ -15,6 +16,9 @@
 #include <boost/algorithm/string.hpp>
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #ifndef WIN32
@@ -70,24 +74,33 @@ static unzFile OpenZip(const boost::filesystem::path& path)
 #endif
 }
 
-static size_t WriteFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream)
+static int64_t FileTell(FILE* f)
 {
-    return fwrite(ptr, size, nmemb, stream);
+#ifdef WIN32
+    return _ftelli64(f);
+#else
+    return ftello(f);
+#endif
 }
 
-struct ProgressData {
-    ProgressCallback callback;
-    int64_t lastReportedPercent;
-};
+static int FileSeek(FILE* f, int64_t nPos)
+{
+#ifdef WIN32
+    return _fseeki64(f, nPos, SEEK_SET);
+#else
+    return fseeko(f, (off_t)nPos, SEEK_SET);
+#endif
+}
+
+bool Stopping()
+{
+    return fShutdown || fRequestShutdown;
+}
 
 static int CurlProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow,
                                  curl_off_t ultotal, curl_off_t ulnow)
 {
-    ProgressData* data = static_cast<ProgressData*>(clientp);
-    if (data && data->callback && dltotal > 0) {
-        data->callback(dlnow, dltotal);
-    }
-    return 0;
+    return Stopping() ? 1 : 0;
 }
 
 static bool PathExists(const char* p)
@@ -137,38 +150,46 @@ static const std::vector<std::string> ALLOWED_DOMAINS = {
     "release-assets.githubusercontent.com"
 };
 
-static bool IsUrlAllowed(const std::string& url);
-
-static void SetHttpsOnlyRedirects(CURL* curl)
+static void SetHttpsOnly(CURL* curl, bool fAnyScheme)
 {
+    if (fAnyScheme)
+        return;
 #if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
 #else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
 #endif
 }
 
-static bool IsUrlAllowed(const std::string& url)
+bool IsUrlAllowed(const std::string& url)
 {
     if (url.compare(0, 8, "https://") != 0) {
         printf("Bootstrap: SECURITY - URL must use HTTPS: %s\n", url.c_str());
         return false;
     }
-
-    size_t domainStart = 8;
-    size_t domainEnd = url.find('/', domainStart);
-    if (domainEnd == std::string::npos) {
-        domainEnd = url.length();
+    std::string authority = url.substr(8, url.find('/', 8) == std::string::npos ? std::string::npos : url.find('/', 8) - 8);
+    if (authority.find_first_of("@?#\\") != std::string::npos) {
+        printf("Bootstrap: SECURITY - URL authority not allowed: %s\n", url.c_str());
+        return false;
     }
-
-    std::string domain = url.substr(domainStart, domainEnd - domainStart);
-
+    std::string domain = authority;
     size_t portPos = domain.find(':');
     if (portPos != std::string::npos) {
+        std::string port = domain.substr(portPos + 1);
         domain = domain.substr(0, portPos);
+        if (port.empty() || port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return isdigit((unsigned char)c); })) {
+            printf("Bootstrap: SECURITY - Bad port in URL: %s\n", url.c_str());
+            return false;
+        }
     }
-
     std::transform(domain.begin(), domain.end(), domain.begin(), ::tolower);
+    if (domain.empty() || !std::all_of(domain.begin(), domain.end(), [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'; })) {
+        printf("Bootstrap: SECURITY - Bad host in URL: %s\n", url.c_str());
+        return false;
+    }
 
     for (const auto& allowed : ALLOWED_DOMAINS) {
         if (domain == allowed ||
@@ -180,6 +201,100 @@ static bool IsUrlAllowed(const std::string& url)
 
     printf("Bootstrap: SECURITY - Domain not in allowed list: %s\n", domain.c_str());
     return false;
+}
+
+static std::atomic<bool> fNativeTorReady(false);
+
+void SetNativeTorReady(bool fReady)
+{
+    fNativeTorReady = fReady;
+}
+
+static std::string WithPort(const std::string& addr, unsigned short nDefault)
+{
+    // host, host:port, [v6] or [v6]:port
+    if (!addr.empty() && addr[0] == '[')
+        return addr.find("]:") != std::string::npos ? addr : addr + strprintf(":%u", nDefault);
+    if (std::count(addr.begin(), addr.end(), ':') == 1)
+        return addr;
+    if (addr.find(':') != std::string::npos)
+        return "[" + addr + "]" + strprintf(":%u", nDefault);
+    return addr + strprintf(":%u", nDefault);
+}
+
+bool ResolveProxy(const NetSettings& s, std::string& strProxy)
+{
+    strProxy.clear();
+    if (!s.strProxy.empty()) {
+        strProxy = std::string(s.nSocks == 4 ? "socks4a://" : "socks5h://") + WithPort(s.strProxy, 9089);
+        return true;
+    }
+    bool fTorOnly = s.fNativeTor;
+    if (!s.vOnlyNet.empty()) {
+        fTorOnly = true;
+        for (std::string n : s.vOnlyNet) {
+            boost::to_lower(n);
+            if (n == "ipv4" || n == "ipv6")
+                fTorOnly = false;
+        }
+    }
+    if (!fTorOnly)
+        return true;
+    if (!s.strTor.empty() && s.strTor != "0") {
+        strProxy = "socks5h://" + WithPort(s.strTor, 9089);
+        return true;
+    }
+    if (s.fNativeTor && s.fTorReady) {
+        strProxy = "socks5h://127.0.0.1:9089";
+        return true;
+    }
+    return false;
+}
+
+static bool NetProxy(std::string& strProxy)
+{
+    NetSettings s;
+    s.strProxy = GetArg("-proxy", "");
+    s.strTor = GetArg("-tor", "");
+    s.nSocks = GetArg("-socks", 5);
+    s.fNativeTor = GetBoolArg("-nativetor", false);
+    s.fTorReady = fNativeTorReady;
+    if (mapMultiArgs.count("-onlynet"))
+        s.vOnlyNet = mapMultiArgs["-onlynet"];
+    if (ResolveProxy(s, strProxy))
+        return true;
+    printf("Bootstrap: the node is limited to Tor and no proxy is usable, not contacting the release server\n");
+    return false;
+}
+
+// Common options; NULL when the network settings forbid a direct connection
+static CURL* NewHandle(const std::string& url, long nConnectSecs, bool fAnyScheme = false)
+{
+    std::string strProxy;
+    if (!NetProxy(strProxy))
+        return NULL;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        printf("Bootstrap: Failed to initialize CURL\n");
+        return NULL;
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    SetupCurlTls(curl);
+    SetHttpsOnly(curl, fAnyScheme);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Innova-Core");
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, nConnectSecs);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (!strProxy.empty())
+        curl_easy_setopt(curl, CURLOPT_PROXY, strProxy.c_str());
+    // Lets shutdown abort a transfer
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlProgressCallback);
+    return curl;
 }
 
 static std::string ExtractJsonString(const std::string& json, const std::string& key)
@@ -235,26 +350,13 @@ static size_t WriteStringCallbackLimited(void* ptr, size_t size, size_t nmemb, v
 
 static bool FetchString(const std::string& url, std::string& response, bool fGitHubApi, long nTimeoutSecs = 30)
 {
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        printf("Bootstrap: Failed to initialize CURL\n");
-        return false;
-    }
-
     response.clear();
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    SetupCurlTls(curl);
+    CURL* curl = NewHandle(url, nTimeoutSecs);
+    if (!curl)
+        return false;
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteStringCallbackLimited);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    SetHttpsOnlyRedirects(curl);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, nTimeoutSecs);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, nTimeoutSecs);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Innova-Core");
-    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
     struct curl_slist* headers = NULL;
     if (fGitHubApi) {
@@ -279,6 +381,8 @@ std::vector<std::string> FetchManifestUrls()
     std::vector<std::string> vUrls;
     std::string response;
     if (!FetchString(GITHUB_API_RELEASES, response, true)) {
+        if (Stopping())
+            return vUrls;
         // API is rate limited per IP; the latest-release redirect is not
         printf("Bootstrap: Release list unavailable, trying %s\n", LATEST_MANIFEST_URL.c_str());
         vUrls.push_back(LATEST_MANIFEST_URL);
@@ -308,145 +412,526 @@ std::string FetchLatestManifestUrl()
     return vUrls.empty() ? "" : vUrls[0];
 }
 
-std::string FetchLatestBootstrapUrl()
+void RateMeter::Add(int64_t nBytes, int64_t nMillis)
 {
-    std::string response;
-    if (!FetchString(GITHUB_API_LATEST, response, true))
-        return "";
-
-    size_t pos = 0;
-    while ((pos = response.find(BOOTSTRAP_FILENAME, pos)) != std::string::npos) {
-        size_t assetStart = response.rfind('{', pos);
-        if (assetStart == std::string::npos) {
-            pos++;
-            continue;
-        }
-
-        size_t assetEnd = response.find('}', pos);
-        if (assetEnd == std::string::npos) {
-            pos++;
-            continue;
-        }
-
-        std::string assetJson = response.substr(assetStart, assetEnd - assetStart + 1);
-
-        std::string downloadUrl = ExtractJsonString(assetJson, "browser_download_url");
-        const std::string suffix = "/" + BOOTSTRAP_FILENAME;
-        if (downloadUrl.size() > suffix.size() &&
-            downloadUrl.compare(downloadUrl.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            if (!IsUrlAllowed(downloadUrl)) {
-                printf("Bootstrap: SECURITY - Extracted URL failed validation\n");
-                return "";
-            }
-            printf("Bootstrap: Found latest release URL: %s\n", downloadUrl.c_str());
-            return downloadUrl;
-        }
-
-        pos++;
-    }
-
-    printf("Bootstrap: Could not find %s in latest release\n", BOOTSTRAP_FILENAME.c_str());
-    return "";
+    if (!d.empty() && nMillis - d.back().second < 200)
+        return;
+    d.push_back(std::make_pair(nBytes, nMillis));
+    while (d.size() > 2 && nMillis - d[1].second >= 10000)
+        d.pop_front();
 }
 
-std::string GetDefaultUrl()
+double RateMeter::Rate() const
 {
-    return FetchLatestBootstrapUrl();
+    if (d.size() < 2 || d.back().second - d.front().second < 1000)
+        return 0;
+    return (double)(d.back().first - d.front().first) * 1000.0 / (double)(d.back().second - d.front().second);
 }
 
-bool Download(const std::string& url,
-              const boost::filesystem::path& destPath,
-              ProgressCallback progressCallback)
+std::string FormatEta(int64_t nSecs)
 {
-    if (!IsUrlAllowed(url)) {
-        printf("Bootstrap: SECURITY - Download URL failed validation: %s\n", url.c_str());
-        return false;
+    if (nSecs >= 3600)
+        return strprintf("%dh%02dm", (int)(nSecs / 3600), (int)(nSecs % 3600 / 60));
+    if (nSecs >= 60)
+        return strprintf("%dm%02ds", (int)(nSecs / 60), (int)(nSecs % 60));
+    return strprintf("%ds", (int)nSecs);
+}
+
+std::string RateMeter::Describe(int64_t nNow, int64_t nTotal) const
+{
+    int nPercent = nTotal > 0 ? (int)std::min<int64_t>(100, std::max<int64_t>(0, nNow * 100 / nTotal)) : 0;
+    std::string s = strprintf("%d%% (%d / %d MB", nPercent, (int)(nNow / 1048576), (int)(nTotal / 1048576));
+    double r = Rate();
+    if (r > 0) {
+        s += strprintf(", %.1f MB/s", r / 1048576.0);
+        if (nTotal > nNow)
+            s += ", " + FormatEta((int64_t)((nTotal - nNow) / r)) + " left";
     }
+    return s + ")";
+}
 
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        printf("Bootstrap: Failed to initialize CURL for download\n");
-        return false;
+static int64_t RemoteSize(const std::string& url)
+{
+    CURL* curl = NewHandle(url, 30);
+    if (!curl)
+        return -1;
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_off_t nSize = -1;
+    if (curl_easy_perform(curl) == CURLE_OK)
+        curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &nSize);
+    curl_easy_cleanup(curl);
+    return nSize;
+}
+
+static std::string FinalHex(EVP_MD_CTX* ctx)
+{
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int mdLen = 0;
+    EVP_DigestFinal_ex(ctx, md, &mdLen);
+    return HexStr(md, md + mdLen);
+}
+
+typedef std::unique_ptr<EVP_MD_CTX, void (*)(EVP_MD_CTX*)> HashPtr;
+
+static HashPtr NewSha256()
+{
+    HashPtr p(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    EVP_DigestInit_ex(p.get(), EVP_sha256(), NULL);
+    return p;
+}
+
+static const int64_t MAX_PART_SIZE = 8LL << 30;
+static const int64_t MAX_TOTAL_SIZE = 64LL << 30;
+
+namespace {
+
+struct Span {
+    int nPart;
+    int64_t nOff;   // in the joined file
+    int64_t nLen;
+    std::atomic<int64_t> nGot;
+};
+
+struct Fetch {
+    std::vector<PartSpec> vParts;
+    std::vector<int64_t> vOff;
+    std::vector<std::unique_ptr<Span> > vSpans;
+    boost::filesystem::path file;
+    bool fAnyScheme = false;
+    bool fWholeOnly = false;
+    std::atomic<size_t> nNext{0};
+    std::atomic<bool> fFail{false}, fNoRange{false}, fBadSize{false};
+};
+
+struct SpanWrite {
+    Fetch* f;
+    Span* s;
+    FILE* fp;
+    CURL* curl;
+    bool fRanged, fChecked, fNoRange, fOver;
+    int64_t nSkip;
+};
+
+size_t SpanWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    SpanWrite* w = static_cast<SpanWrite*>(userdata);
+    const size_t n = size * nmemb;
+    if (!w->fChecked) {
+        long nCode = 0;
+        curl_easy_getinfo(w->curl, CURLINFO_RESPONSE_CODE, &nCode);
+        // A server that ignores Range sends the whole part; file:// reports 0
+        if (w->fRanged && nCode != 206 && nCode != 0) {
+            w->fNoRange = true;
+            return 0;
+        }
+        w->fChecked = true;
     }
-
-    FILE* fp = OpenFile(destPath, "wb");
-    if (!fp) {
-        printf("Bootstrap: Failed to open destination file: %s\n", destPath.string().c_str());
-        curl_easy_cleanup(curl);
-        return false;
+    if (w->nSkip > 0) {
+        const size_t nDrop = (size_t)std::min<int64_t>(w->nSkip, n);
+        w->nSkip -= nDrop;
+        if (nDrop == n)
+            return n;
+        ptr = static_cast<char*>(ptr) + nDrop;
+        const size_t nRest = n - nDrop;
+        return SpanWriteCallback(ptr, 1, nRest, userdata) == nRest ? n : 0;
     }
-
-    int64_t nResume = 0;
-    ProgressData progressData;
-    progressData.callback = progressCallback;
-    progressData.lastReportedPercent = -1;
-    if (progressCallback) {
-        progressData.callback = [&](int64_t now, int64_t total) {
-            progressCallback(nResume + now, nResume + total);
-        };
+    const int64_t nGot = w->s->nGot.load();
+    if (nGot + (int64_t)n > w->s->nLen) {
+        w->fOver = true;
+        return 0;
     }
+    if (fwrite(ptr, 1, n, w->fp) != n)
+        return 0;
+    w->s->nGot.store(nGot + n);
+    return n;
+}
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    SetupCurlTls(curl);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteFileCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    SetHttpsOnlyRedirects(curl);
-    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Innova-Core");
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+int SpanProgressCallback(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+{
+    Fetch* f = static_cast<Fetch*>(clientp);
+    return (f->fFail || Stopping()) ? 1 : 0;
+}
 
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-
-    if (progressCallback) {
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlProgressCallback);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progressData);
-    }
-
-    printf("Bootstrap: Downloading from %s\n", url.c_str());
-
-    CURLcode res = curl_easy_perform(curl);
-    for (int nRetry = 1; res != CURLE_OK && nRetry <= 3 && !fShutdown; ++nRetry) {
-        if (fflush(fp) != 0 || res == CURLE_WRITE_ERROR)
-            break;
+bool FetchSpan(CURL* curl, FILE* fp, Fetch& f, Span& s)
+{
+    const PartSpec& part = f.vParts[s.nPart];
+    const int64_t nPartOff = f.vOff[s.nPart];
+    bool fShort = false;
+    for (int nTry = 0;; ++nTry) {
+        const int64_t nGot = s.nGot;
+        if (nGot == s.nLen)
+            return true;
+        if (FileSeek(fp, s.nOff + nGot) != 0)
+            return false;
+        const int64_t a = s.nOff - nPartOff + nGot, b = s.nOff - nPartOff + s.nLen - 1;
+        // Without range support a retry refetches the whole part and skips what is written
+        const bool fRanged = !(a == 0 && b == part.nSize - 1) && !f.fWholeOnly;
+        const std::string strRange = strprintf("%lld-%lld", (long long)a, (long long)b);
+        SpanWrite w = {&f, &s, fp, curl, fRanged, false, false, false, f.fWholeOnly ? nGot : 0};
+        curl_easy_setopt(curl, CURLOPT_URL, part.url.c_str());
+        curl_easy_setopt(curl, CURLOPT_RANGE, fRanged ? strRange.c_str() : NULL);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &w);
+        CURLcode res = curl_easy_perform(curl);
+        if (w.fNoRange) {
+            f.fNoRange = true;
+            return false;
+        }
+        if (w.fOver) {
+            printf("Bootstrap: %s is larger than its advertised size\n", part.url.c_str());
+            f.fBadSize = true;
+            return false;
+        }
+        if (res == CURLE_OK && s.nGot == s.nLen)
+            return true;
+        fShort = res == CURLE_OK;
+        if (Stopping() || f.fFail || res == CURLE_WRITE_ERROR || res == CURLE_ABORTED_BY_CALLBACK ||
+            res == CURLE_FILE_COULDNT_READ_FILE || res == CURLE_UNSUPPORTED_PROTOCOL || res == CURLE_URL_MALFORMAT ||
+            res == CURLE_COULDNT_RESOLVE_PROXY) {
+            if (!Stopping() && !f.fFail)
+                printf("Bootstrap: %s failed: %s\n", part.url.c_str(), curl_easy_strerror(res));
+            return false;
+        }
         if (res == CURLE_HTTP_RETURNED_ERROR) {
             long nCode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &nCode);
-            // 416 on a resume means the part was already complete; the hash check decides
-            if (nCode == 416 && nResume > 0)
-                res = CURLE_OK;
+            if (nCode < 500 && nCode != 429) {
+                printf("Bootstrap: HTTP %ld for %s\n", nCode, part.url.c_str());
+                return false;
+            }
+        }
+        if (nTry >= 5) {
+            if (fShort)
+                f.fBadSize = true;
+            printf("Bootstrap: giving up on %s at %lld\n", part.url.c_str(), (long long)(a));
+            return false;
+        }
+        printf("Bootstrap: %s interrupted (%s) at %lld, retry %d\n", part.url.c_str(),
+               fShort ? "short response" : curl_easy_strerror(res), (long long)(s.nOff - nPartOff + s.nGot), nTry + 1);
+        for (int i = 0; i < 5 * (nTry + 1) && !Stopping() && !f.fFail; ++i)
+            MilliSleep(1000);
+    }
+}
+
+void SpanWorker(Fetch* f)
+{
+    try {
+        FILE* fp = OpenFile(f->file, "r+b");
+        CURL* curl = fp ? NewHandle(f->vParts[0].url, 30, f->fAnyScheme) : NULL;
+        if (!fp || !curl) {
+            if (fp)
+                fclose(fp);
+            f->fFail = true;
+            return;
+        }
+        // Unbuffered: a byte counted in nGot is already in the file for the hasher
+        setvbuf(fp, NULL, _IONBF, 0);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, SpanWriteCallback);
+        curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 512L * 1024);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, SpanProgressCallback);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, f);
+        for (size_t i; !f->fFail && !Stopping() && (i = f->nNext++) < f->vSpans.size();) {
+            if (!FetchSpan(curl, fp, *f, *f->vSpans[i]))
+                f->fFail = true;
+        }
+        curl_easy_cleanup(curl);
+        if (fclose(fp) != 0)
+            f->fFail = true;
+    } catch (const std::exception& e) {
+        printf("Bootstrap: download worker: %s\n", e.what());
+        f->fFail = true;
+    }
+}
+
+bool HashRange(FILE* fr, int64_t nOff, int64_t nLen, std::vector<char>& vBuf, EVP_MD_CTX* a, EVP_MD_CTX* b)
+{
+    if (FileSeek(fr, nOff) != 0)
+        return false;
+    while (nLen > 0) {
+        size_t n = (size_t)std::min<int64_t>(nLen, vBuf.size());
+        if (fread(vBuf.data(), 1, n, fr) != n)
+            return false;
+        EVP_DigestUpdate(a, vBuf.data(), n);
+        if (b)
+            EVP_DigestUpdate(b, vBuf.data(), n);
+        nLen -= n;
+    }
+    return true;
+}
+
+}
+
+static std::vector<bool> ReadPartsState(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts,
+                                        const std::vector<int64_t>& vOff);
+
+// The zip is preallocated, so its size says nothing about what was fetched
+static int64_t VerifiedBytes(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts)
+{
+    std::vector<int64_t> vOff;
+    int64_t nOff = 0;
+    for (const auto& p : vParts)
+        nOff += p.nSize;
+    boost::system::error_code ec;
+    if ((int64_t)boost::filesystem::file_size(stateFile.parent_path() / TEMP_ZIP, ec) != nOff || ec)
+        return 0;
+    nOff = 0;
+    for (const auto& p : vParts) {
+        vOff.push_back(nOff);
+        nOff += p.nSize;
+    }
+    std::vector<bool> vHave = ReadPartsState(stateFile, vParts, vOff);
+    int64_t n = 0;
+    for (size_t i = 0; i < vParts.size(); ++i)
+        if (vHave[i])
+            n += vParts[i].nSize;
+    return n;
+}
+
+static std::vector<bool> ReadPartsState(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts,
+                                        const std::vector<int64_t>& vOff)
+{
+    std::vector<bool> vHave(vParts.size(), false);
+    FILE* f = OpenFile(stateFile, "rb");
+    if (!f)
+        return vHave;
+    std::string body;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && body.size() < 1048576)
+        body.append(buf, n);
+    fclose(f);
+    std::vector<std::string> vLines;
+    boost::split(vLines, body, boost::is_any_of("\n"));
+    for (size_t i = 0; i < vParts.size(); ++i) {
+        const std::string want = strprintf("%s %lld %lld", vParts[i].hash.c_str(), (long long)vOff[i], (long long)vParts[i].nSize);
+        vHave[i] = std::find(vLines.begin(), vLines.end(), want) != vLines.end();
+    }
+    return vHave;
+}
+
+DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& strZipHash,
+                       const boost::filesystem::path& file, const boost::filesystem::path& stateFile,
+                       int nConns, int64_t nChunk, ProgressCallback progressCallback, bool fAnyScheme,
+                       bool fWholeOnly)
+{
+    namespace fs = boost::filesystem;
+    boost::system::error_code ec;
+    if (vParts.empty())
+        return DL_FAIL;
+    Fetch f;
+    f.vParts = vParts;
+    f.file = file;
+    f.fAnyScheme = fAnyScheme;
+    f.fWholeOnly = fWholeOnly && nChunk == 0;
+    int64_t nTotal = 0;
+    for (const auto& p : vParts) {
+        if (p.nSize <= 0 || p.nSize > MAX_PART_SIZE) {
+            printf("Bootstrap: part size %lld out of range\n", (long long)p.nSize);
+            return DL_BADHASH;
+        }
+        f.vOff.push_back(nTotal);
+        nTotal += p.nSize;
+    }
+    if (nTotal > MAX_TOTAL_SIZE)
+        return DL_BADHASH;
+
+    std::vector<bool> vHave;
+    if ((int64_t)fs::file_size(file, ec) == nTotal && !ec)
+        vHave = ReadPartsState(stateFile, vParts, f.vOff);
+    else
+        vHave.assign(vParts.size(), false);
+
+    if (std::find(vHave.begin(), vHave.end(), true) == vHave.end()) {
+        fs::remove(stateFile, ec);
+        fs::remove(file, ec);
+        FILE* fc = OpenFile(file, "wb");
+        if (!fc)
+            return DL_FAIL;
+        fclose(fc);
+        fs::resize_file(file, nTotal, ec);
+        if (ec) {
+            printf("Bootstrap: could not size %s: %s\n", file.string().c_str(), ec.message().c_str());
+            return DL_FAIL;
+        }
+    }
+
+    FILE* fr = OpenFile(file, "rb");
+    if (!fr)
+        return DL_FAIL;
+    setvbuf(fr, NULL, _IONBF, 0);
+    std::vector<char> vBuf(4 << 20);
+    HashPtr ctxZip = NewSha256(), ctxPart = NewSha256();
+
+    // Re-hash the parts kept from an earlier run; a leading run also feeds the joined hash
+    int64_t nCursor = 0;
+    size_t nPart = 0;
+    bool fPrefix = true;
+    int64_t nHaveBytes = 0;
+    for (size_t i = 0; i < vParts.size() && !Stopping(); ++i) {
+        if (!vHave[i]) {
+            fPrefix = false;
+            continue;
+        }
+        HashPtr ctx = NewSha256();
+        bool fOk = HashRange(fr, f.vOff[i], vParts[i].nSize, vBuf, ctx.get(), fPrefix ? ctxZip.get() : NULL) &&
+                   FinalHex(ctx.get()) == vParts[i].hash;
+        if (!fOk) {
+            printf("Bootstrap: kept part %u no longer matches, fetching it again\n", (unsigned)i + 1);
+            vHave[i] = false;
+            if (fPrefix) {
+                fclose(fr);
+                fs::remove(stateFile, ec);
+                fs::remove(file, ec);
+                return DownloadParts(vParts, strZipHash, file, stateFile, nConns, nChunk, progressCallback, fAnyScheme, fWholeOnly);
+            }
+            continue;
+        }
+        nHaveBytes += vParts[i].nSize;
+        if (fPrefix) {
+            nCursor += vParts[i].nSize;
+            nPart = i + 1;
+        }
+    }
+    if (Stopping()) {
+        fclose(fr);
+        return DL_FAIL;
+    }
+    if (nHaveBytes > 0)
+        printf("Bootstrap: resuming, %lld MB of verified parts kept\n", (long long)(nHaveBytes / 1048576));
+
+    for (size_t i = 0; i < vParts.size(); ++i) {
+        int64_t nStep = (nChunk > 0 && !vHave[i]) ? nChunk : vParts[i].nSize;
+        for (int64_t o = 0; o < vParts[i].nSize; o += nStep) {
+            std::unique_ptr<Span> s(new Span);
+            s->nPart = i;
+            s->nOff = f.vOff[i] + o;
+            s->nLen = std::min(nStep, vParts[i].nSize - o);
+            s->nGot = vHave[i] ? s->nLen : 0;
+            f.vSpans.push_back(std::move(s));
+        }
+    }
+
+    FILE* fState = OpenFile(stateFile, "ab");
+    if (!fState) {
+        fclose(fr);
+        return DL_FAIL;
+    }
+
+    nConns = std::max(1, std::min(nConns, 16));
+    nConns = std::min<int>(nConns, f.vSpans.size());
+    printf("Bootstrap: fetching %u parts, %lld MB, over %d connection%s%s\n", (unsigned)vParts.size(),
+           (long long)(nTotal / 1048576), nConns, nConns == 1 ? "" : "s",
+           nChunk > 0 ? strprintf(" in %lld MB ranges", (long long)(nChunk / 1048576)).c_str() : "");
+    const int64_t nStart = GetTimeMillis();
+    int64_t nPartStart = nStart;
+    std::vector<std::thread> vThreads;
+    try {
+        for (int t = 0; t < nConns; ++t)
+            vThreads.emplace_back(SpanWorker, &f);
+    } catch (const std::exception& e) {
+        printf("Bootstrap: could not start download threads: %s\n", e.what());
+        f.fFail = true;
+    }
+
+    // Hash in file order as the contiguous written prefix grows
+    DlResult result = DL_OK;
+    size_t iSpan = 0;
+    while (iSpan < f.vSpans.size() && f.vSpans[iSpan]->nOff + f.vSpans[iSpan]->nLen <= nCursor)
+        ++iSpan;
+    int64_t nLastReport = 0;
+    for (;;) {
+        bool fMoved = false;
+        while (nCursor < nTotal && result == DL_OK) {
+            Span& s = *f.vSpans[iSpan];
+            int64_t nAvail = s.nOff + s.nGot.load() - nCursor;
+            if (nAvail <= 0)
+                break;
+            int64_t n = std::min<int64_t>(nAvail, vBuf.size());
+            if (!HashRange(fr, nCursor, n, vBuf, ctxZip.get(), ctxPart.get())) {
+                result = DL_FAIL;
+                break;
+            }
+            nCursor += n;
+            fMoved = true;
+            if (nCursor == s.nOff + s.nLen)
+                ++iSpan;
+            if (nCursor == f.vOff[nPart] + vParts[nPart].nSize) {
+                std::string strHash = FinalHex(ctxPart.get());
+                ctxPart = NewSha256();
+                if (strHash != vParts[nPart].hash) {
+                    printf("Bootstrap: Checksum mismatch on part %u\n", (unsigned)nPart + 1);
+                    result = DL_BADHASH;
+                    break;
+                }
+                const int64_t nNow = GetTimeMillis();
+                printf("Bootstrap: part %u of %u verified (%lld MB, %.1fs)\n", (unsigned)nPart + 1, (unsigned)vParts.size(),
+                       (long long)(vParts[nPart].nSize / 1048576), (nNow - nPartStart) / 1000.0);
+                nPartStart = nNow;
+                if (!vHave[nPart]) {
+                    std::string line = strprintf("%s %lld %lld\n", vParts[nPart].hash.c_str(),
+                                                 (long long)f.vOff[nPart], (long long)vParts[nPart].nSize);
+                    fwrite(line.data(), 1, line.size(), fState);
+                    fflush(fState);
+                }
+                ++nPart;
+            }
+        }
+        if (result != DL_OK)
+            f.fFail = true;
+        const int64_t nNow = GetTimeMillis();
+        if (progressCallback && (nNow - nLastReport >= 250 || nCursor == nTotal)) {
+            int64_t nDone = 0;
+            for (const auto& s : f.vSpans)
+                nDone += s->nGot.load();
+            progressCallback(nDone, nTotal);
+            nLastReport = nNow;
+        }
+        if (nCursor == nTotal || result != DL_OK)
+            break;
+        if (f.fFail || Stopping()) {
+            // Drain what the workers finished so their parts are recorded
+            bool fRunning = false;
+            for (auto& t : vThreads)
+                fRunning |= t.joinable();
+            for (auto& t : vThreads)
+                if (t.joinable())
+                    t.join();
+            if (fRunning)
+                continue;
             break;
         }
-        nResume = (int64_t)boost::filesystem::file_size(destPath);
-        printf("Bootstrap: Download interrupted (%s), resuming at %lld (retry %d)\n",
-               curl_easy_strerror(res), (long long)nResume, nRetry);
-        MilliSleep(5000 * nRetry);
-        curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)nResume);
-        res = curl_easy_perform(curl);
+        if (!fMoved)
+            MilliSleep(20);
     }
+    f.fFail = f.fFail || result != DL_OK;
+    for (auto& t : vThreads)
+        if (t.joinable())
+            t.join();
+    FileCommit(fState);
+    fclose(fState);
+    fclose(fr);
 
-    fclose(fp);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
-        printf("Bootstrap: Download failed: %s\n", curl_easy_strerror(res));
-        boost::filesystem::remove(destPath);
-        return false;
+    if (result == DL_OK && nCursor == nTotal) {
+        if (FinalHex(ctxZip.get()) != strZipHash) {
+            printf("Bootstrap: Checksum mismatch on the joined zip\n");
+            result = DL_BADHASH;
+        } else {
+            const int64_t nMillis = std::max<int64_t>(1, GetTimeMillis() - nStart);
+            printf("Bootstrap: fetched %lld MB in %.1fs, %.1f MB/s\n", (long long)((nTotal - nHaveBytes) / 1048576),
+                   nMillis / 1000.0, (nTotal - nHaveBytes) / 1048576.0 * 1000.0 / nMillis);
+            return DL_OK;
+        }
+    } else if (result == DL_OK) {
+        result = f.fNoRange ? DL_NORANGE : f.fBadSize ? DL_BADHASH : DL_FAIL;
     }
-
-    if (!boost::filesystem::exists(destPath) || boost::filesystem::file_size(destPath) == 0) {
-        printf("Bootstrap: Downloaded file is empty or missing\n");
-        return false;
+    if (result == DL_BADHASH) {
+        fs::remove(stateFile, ec);
+        fs::remove(file, ec);
     }
-
-    printf("Bootstrap: Download complete (%lld bytes)\n",
-           (long long)boost::filesystem::file_size(destPath));
-    return true;
+    return result;
 }
 
 static bool IsPathSafe(const boost::filesystem::path& basePath,
@@ -525,6 +1010,87 @@ static std::string SanitizeZipFilename(const std::string& filename)
     return result;
 }
 
+struct ZipEntry {
+    unz64_file_pos pos;
+    boost::filesystem::path outPath;
+    std::string name;
+    uint64_t nSize;
+};
+
+static const uint64_t MAX_ENTRY_SIZE = 10737418240ULL;
+
+static bool ExtractEntry(unzFile zf, const ZipEntry& e, std::vector<char>& vRead, std::vector<char>& vOut)
+{
+    if (unzGoToFilePos64(zf, &e.pos) != UNZ_OK || unzOpenCurrentFile(zf) != UNZ_OK) {
+        printf("Bootstrap: Failed to open file in zip: %s\n", e.name.c_str());
+        return false;
+    }
+    FILE* fout = OpenFile(e.outPath, "wb");
+    if (!fout) {
+        printf("Bootstrap: Failed to create output file: %s\n", e.outPath.string().c_str());
+        unzCloseCurrentFile(zf);
+        return false;
+    }
+    setvbuf(fout, vOut.data(), _IOFBF, vOut.size());
+
+    int len;
+    uint64_t nWritten = 0;
+#ifdef __linux__
+    uint64_t nKicked = 0, nWaited = 0;
+#endif
+    bool fOk = true;
+    while ((len = unzReadCurrentFile(zf, vRead.data(), vRead.size())) > 0) {
+        if (Stopping()) {
+            fOk = false;
+            break;
+        }
+        nWritten += len;
+        // The declared size bounds the inflate, whatever the stream says
+        if (nWritten > e.nSize) {
+            printf("Bootstrap: Entry larger than declared: %s\n", e.name.c_str());
+            fOk = false;
+            break;
+        }
+        if (fwrite(vRead.data(), 1, len, fout) != (size_t)len) {
+            printf("Bootstrap: Write error (disk full?): %s\n", e.name.c_str());
+            fOk = false;
+            break;
+        }
+#ifdef __linux__
+        // Write back as we go so the closing fsync, and a stop, stay short
+        if (nWritten - nKicked >= (64u << 20) && fflush(fout) == 0) {
+            const int fd = fileno(fout);
+            if (nKicked > nWaited)
+                sync_file_range(fd, nWaited, nKicked - nWaited,
+                                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+            sync_file_range(fd, nKicked, nWritten - nKicked, SYNC_FILE_RANGE_WRITE);
+            nWaited = nKicked;
+            nKicked = nWritten;
+        }
+#endif
+    }
+    // On disk before the old chain is dropped
+    if (fOk && !FileCommit(fout)) {
+        printf("Bootstrap: Could not sync %s\n", e.name.c_str());
+        fOk = false;
+    }
+    if (fclose(fout) != 0) {
+        printf("Bootstrap: Write error (disk full?): %s\n", e.name.c_str());
+        fOk = false;
+    }
+    // UNZ_CRCERROR is only reported here
+    int nClose = unzCloseCurrentFile(zf);
+    if (fOk && (len < 0 || nClose != UNZ_OK || nWritten != e.nSize)) {
+        printf("Bootstrap: Corrupt or unreadable entry in zip: %s\n", e.name.c_str());
+        fOk = false;
+    }
+    if (!fOk) {
+        boost::system::error_code ec;
+        boost::filesystem::remove(e.outPath, ec);
+    }
+    return fOk;
+}
+
 bool ExtractZip(const boost::filesystem::path& zipPath,
                 const boost::filesystem::path& destDir)
 {
@@ -549,10 +1115,16 @@ bool ExtractZip(const boost::filesystem::path& zipPath,
 
     printf("Bootstrap: Extracting %llu files...\n", (unsigned long long)gi.number_entry);
 
+    // Validate every name before writing anything
+    std::vector<ZipEntry> vEntries;
+    std::set<std::string> setNames;
     char filename[512];
-    char buf[8192];
-
     for (ZPOS64_T i = 0; i < gi.number_entry; i++) {
+        if (i > 0 && unzGoToNextFile(zf) != UNZ_OK) {
+            printf("Bootstrap: Failed to move to next file in zip\n");
+            unzClose(zf);
+            return false;
+        }
         unz_file_info64 fi;
         if (unzGetCurrentFileInfo64(zf, &fi, filename, sizeof(filename),
                                    NULL, 0, NULL, 0) != UNZ_OK) {
@@ -560,18 +1132,28 @@ bool ExtractZip(const boost::filesystem::path& zipPath,
             unzClose(zf);
             return false;
         }
+        // minizip leaves a full buffer unterminated
+        if (fi.size_filename >= sizeof(filename)) {
+            printf("Bootstrap: Entry name too long in zip\n");
+            unzClose(zf);
+            return false;
+        }
 
         std::string safeFilename = SanitizeZipFilename(filename);
         if (safeFilename.empty()) {
             printf("Bootstrap: Skipping invalid filename in zip\n");
-            if (i + 1 < gi.number_entry && unzGoToNextFile(zf) != UNZ_OK) {
-                unzClose(zf);
-                return false;
-            }
             continue;
         }
 
         boost::filesystem::path outPath = destDir / safeFilename;
+        std::string strKey = boost::to_lower_copy(safeFilename);
+        if (!strKey.empty() && strKey[strKey.size() - 1] == '/')
+            strKey.erase(strKey.size() - 1);
+        if (!setNames.insert(strKey).second) {
+            printf("Bootstrap: Duplicate entry in zip: %s\n", safeFilename.c_str());
+            unzClose(zf);
+            return false;
+        }
 
         try {
             if (!IsPathSafe(destDir, outPath)) {
@@ -579,92 +1161,88 @@ bool ExtractZip(const boost::filesystem::path& zipPath,
                 unzClose(zf);
                 return false;
             }
+            if (safeFilename[safeFilename.length() - 1] == '/') {
+                boost::filesystem::create_directories(outPath);
+                continue;
+            }
+            boost::filesystem::create_directories(outPath.parent_path());
         } catch (const boost::filesystem::filesystem_error& e) {
             printf("Bootstrap: Path validation error: %s\n", e.what());
             unzClose(zf);
             return false;
         }
 
-        size_t filenameLen = safeFilename.length();
-
-        if (filenameLen > 0 && safeFilename[filenameLen - 1] == '/') {
-            boost::filesystem::create_directories(outPath);
-        } else {
-            if (fi.uncompressed_size > 10737418240ULL) { // 10GB max per file
-                printf("Bootstrap: File too large in zip: %s (%lu bytes)\n",
-                       safeFilename.c_str(), (unsigned long)fi.uncompressed_size);
-                unzClose(zf);
-                return false;
-            }
-
-            boost::filesystem::create_directories(outPath.parent_path());
-
-            if (unzOpenCurrentFile(zf) != UNZ_OK) {
-                printf("Bootstrap: Failed to open file in zip: %s\n", safeFilename.c_str());
-                unzClose(zf);
-                return false;
-            }
-
-            FILE* fout = OpenFile(outPath, "wb");
-            if (!fout) {
-                printf("Bootstrap: Failed to create output file: %s\n", outPath.string().c_str());
-                unzCloseCurrentFile(zf);
-                unzClose(zf);
-                return false;
-            }
-
-            int len;
-            uint64_t totalWritten = 0;
-            bool writeError = false;
-            while ((len = unzReadCurrentFile(zf, buf, sizeof(buf))) > 0) {
-                size_t written = fwrite(buf, 1, len, fout);
-                if (written != (size_t)len) {
-                    printf("Bootstrap: Write error (disk full?): %s\n", safeFilename.c_str());
-                    writeError = true;
-                    break;
-                }
-                totalWritten += len;
-            
-                if (totalWritten > 10737418240ULL) {
-                    printf("Bootstrap: Extraction exceeded size limit, aborting\n");
-                    fclose(fout);
-                    unzCloseCurrentFile(zf);
-                    unzClose(zf);
-                    boost::filesystem::remove(outPath);
-                    return false;
-                }
-            }
-
-            if (writeError) {
-                fclose(fout);
-                unzCloseCurrentFile(zf);
-                unzClose(zf);
-                boost::filesystem::remove(outPath);
-                return false;
-            }
-
-            fclose(fout);
-            unzCloseCurrentFile(zf);
-
-            if (len < 0) {
-                printf("Bootstrap: Error reading file from zip: %s\n", safeFilename.c_str());
-                unzClose(zf);
-                return false;
-            }
-
-            printf("Bootstrap: Extracted %s\n", safeFilename.c_str());
+        if (fi.uncompressed_size > MAX_ENTRY_SIZE) {
+            printf("Bootstrap: File too large in zip: %s (%llu bytes)\n",
+                   safeFilename.c_str(), (unsigned long long)fi.uncompressed_size);
+            unzClose(zf);
+            return false;
         }
 
-        if (i + 1 < gi.number_entry) {
-            if (unzGoToNextFile(zf) != UNZ_OK) {
-                printf("Bootstrap: Failed to move to next file in zip\n");
-                unzClose(zf);
-                return false;
-            }
+        ZipEntry e;
+        if (unzGetFilePos64(zf, &e.pos) != UNZ_OK) {
+            unzClose(zf);
+            return false;
         }
+        e.outPath = outPath;
+        e.name = safeFilename;
+        e.nSize = fi.uncompressed_size;
+        vEntries.push_back(e);
+    }
+    unzClose(zf);
+
+    uint64_t nUnpacked = 0;
+    for (const auto& e : vEntries)
+        nUnpacked += e.nSize;
+    boost::system::error_code ecSpace;
+    boost::filesystem::space_info si = boost::filesystem::space(destDir, ecSpace);
+    if (!ecSpace && si.available < nUnpacked + 268435456ULL) {
+        printf("Bootstrap: Not enough disk space to extract, need %llu MB free\n",
+               (unsigned long long)(nUnpacked / 1048576));
+        return false;
     }
 
-    unzClose(zf);
+    // Largest first so the big block files overlap
+    std::stable_sort(vEntries.begin(), vEntries.end(),
+                     [](const ZipEntry& a, const ZipEntry& b) { return a.nSize > b.nSize; });
+
+    unsigned nThreads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    nThreads = std::min<unsigned>(nThreads, std::max<size_t>(1, vEntries.size()));
+    std::atomic<size_t> nNext(0);
+    std::atomic<bool> fFailed(false);
+    auto worker = [&]() {
+        unzFile wz = NULL;
+        try {
+            wz = OpenZip(zipPath);
+            if (!wz) {
+                fFailed = true;
+                return;
+            }
+            std::vector<char> vRead(1 << 20), vOut(4 << 20);
+            for (size_t i; !fFailed && !Stopping() && (i = nNext++) < vEntries.size();) {
+                if (!ExtractEntry(wz, vEntries[i], vRead, vOut))
+                    fFailed = true;
+            }
+        } catch (const std::exception& e) {
+            printf("Bootstrap: extract worker: %s\n", e.what());
+            fFailed = true;
+        }
+        if (wz)
+            unzClose(wz);
+    };
+    std::vector<std::thread> vThreads;
+    try {
+        for (unsigned t = 1; t < nThreads; ++t)
+            vThreads.emplace_back(worker);
+    } catch (const std::exception& e) {
+        printf("Bootstrap: could not start extract threads: %s\n", e.what());
+    }
+    worker();
+    for (auto& t : vThreads)
+        t.join();
+
+    if (fFailed || Stopping())
+        return false;
     printf("Bootstrap: Extraction complete\n");
     return true;
 }
@@ -687,6 +1265,17 @@ static void SyncDir(const boost::filesystem::path& dir)
 #endif
 }
 
+static void SyncTree(const boost::filesystem::path& root)
+{
+    namespace fs = boost::filesystem;
+    boost::system::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (fs::is_directory(it->path(), ec))
+            SyncDir(it->path());
+    }
+    SyncDir(root);
+}
+
 static bool WriteJournal(const boost::filesystem::path& dataDir, const std::string& body)
 {
     boost::filesystem::path tmp = dataDir / (JOURNAL_FILENAME + ".tmp");
@@ -702,33 +1291,50 @@ static bool WriteJournal(const boost::filesystem::path& dataDir, const std::stri
     return fOk;
 }
 
-static void UndoEntries(const boost::filesystem::path& stage, const boost::filesystem::path& dataDir,
-                        const std::vector<std::pair<std::string, bool> >& vEntries)
+namespace {
+struct JournalEntry {
+    std::string name;
+    bool fPlace;
+    int nPrev;   // target existed before the apply: 1, 0, or -1 (unrecorded)
+};
+}
+
+// False when a moved-aside item could not be put back
+static bool UndoEntries(const boost::filesystem::path& stage, const boost::filesystem::path& dataDir,
+                        const std::vector<JournalEntry>& vEntries)
 {
     namespace fs = boost::filesystem;
     boost::system::error_code ec;
+    bool fOk = true;
     for (auto it = vEntries.rbegin(); it != vEntries.rend(); ++it) {
-        fs::path target = dataDir / it->first;
+        fs::path target = dataDir / it->name;
         fs::path old = target.string() + ".bootstrap-old";
-        // rename is atomic: a staged item gone from the stage is the one at target
-        if (it->second && !fs::exists(stage / it->first))
+        if (it->fPlace) {
+            // Nothing stood here before, so whatever does is ours
+            if (it->nPrev == 0)
+                fs::remove_all(target, ec);
+            else if (it->nPrev < 0 && !fs::exists(stage / it->name, ec))
+                fs::remove_all(target, ec);
+        }
+        if (fs::exists(old, ec)) {
             fs::remove_all(target, ec);
-        if (fs::exists(old)) {
-            fs::remove_all(target, ec);
+            ec.clear();
             fs::rename(old, target, ec);
-            if (ec)
+            if (ec) {
                 printf("Bootstrap: Could not restore %s: %s\n", target.string().c_str(), ec.message().c_str());
+                fOk = false;
+            }
         }
     }
     SyncDir(dataDir);
+    return fOk;
 }
 
-static void DropBackups(const boost::filesystem::path& dataDir,
-                        const std::vector<std::pair<std::string, bool> >& vEntries)
+static void DropBackups(const boost::filesystem::path& dataDir, const std::vector<JournalEntry>& vEntries)
 {
     boost::system::error_code ec;
     for (const auto& e : vEntries)
-        boost::filesystem::remove_all(dataDir / (e.first + ".bootstrap-old"), ec);
+        boost::filesystem::remove_all(dataDir / (e.name + ".bootstrap-old"), ec);
     SyncDir(dataDir);
 }
 
@@ -747,30 +1353,38 @@ bool RecoverJournal(const boost::filesystem::path& dataDir)
         body.append(buf, n);
     fclose(f);
 
-    fs::path stage;
     bool fCommit = false;
-    std::vector<std::pair<std::string, bool> > vEntries;
+    std::vector<JournalEntry> vEntries;
     std::vector<std::string> vLines;
     boost::split(vLines, body, boost::is_any_of("\n"));
     for (const auto& line : vLines) {
-        size_t sp = line.find(' ');
-        std::string op = line.substr(0, sp), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
-        if (op == "stage")
-            stage = arg;
-        else if ((op == "aside" || op == "place") && !arg.empty() && arg.find('/') == std::string::npos &&
-                 arg.find('\\') == std::string::npos && arg != "." && arg != ".." && arg != "wallet.dat")
-            vEntries.push_back(std::make_pair(arg, op == "place"));
-        else if (op == "commit")
+        std::vector<std::string> v;
+        boost::split(v, line, boost::is_any_of(" "));
+        const std::string& op = v[0];
+        if ((op == "aside" || op == "place") && v.size() >= 2 && v.size() <= 3) {
+            const std::string& arg = v[1];
+            if (arg.empty() || arg.find('/') != std::string::npos || arg.find('\\') != std::string::npos ||
+                arg == "." || arg == ".." || arg == "wallet.dat")
+                continue;
+            JournalEntry e = {arg, op == "place", -1};
+            if (v.size() == 3)
+                e.nPrev = v[2] == "1" ? 1 : 0;
+            vEntries.push_back(e);
+        } else if (op == "commit") {
             fCommit = true;
+        }
     }
-    if (stage.empty())
-        stage = dataDir / "bootstrap_extract";
+    // The recorded stage path may not resolve after a move; the stage is always here
+    const fs::path stage = dataDir / "bootstrap_extract";
     if (fCommit) {
         printf("Bootstrap: finishing an interrupted apply\n");
         DropBackups(dataDir, vEntries);
     } else {
         printf("Bootstrap: rolling back an interrupted apply\n");
-        UndoEntries(stage, dataDir, vEntries);
+        if (!UndoEntries(stage, dataDir, vEntries)) {
+            printf("Bootstrap: rollback incomplete, keeping %s to retry on the next start\n", JOURNAL_FILENAME.c_str());
+            return true;
+        }
     }
     fs::remove(dataDir / JOURNAL_FILENAME, ec);
     SyncDir(dataDir);
@@ -790,10 +1404,11 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
     boost::system::error_code ec;
     std::vector<fs::path> vItems;
     std::set<std::string> setNames;
-    for (fs::directory_iterator it(stage), end; it != end; ++it) {
+    for (fs::directory_iterator it(stage, ec), end; !ec && it != end; it.increment(ec)) {
         std::string name = it->path().filename().string();
-        bool fChain = (IsBlkName(name) && fs::is_regular_file(it->path())) ||
-                      (name == "txleveldb" && fs::is_directory(it->path()));
+        boost::system::error_code ecType;
+        bool fChain = (IsBlkName(name) && fs::is_regular_file(it->path(), ecType)) ||
+                      (name == "txleveldb" && fs::is_directory(it->path(), ecType));
         if (!fChain) {
             printf("Bootstrap: Skipping archive entry %s, not chain data\n", name.c_str());
             continue;
@@ -801,27 +1416,37 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
         vItems.push_back(it->path());
         setNames.insert(it->path().filename().string());
     }
+    if (ec) {
+        printf("Bootstrap: Could not list %s: %s\n", stage.string().c_str(), ec.message().c_str());
+        return false;
+    }
     // txleveldb last: IsNeeded() keys on it, so a partial move is retried next start
     std::stable_partition(vItems.begin(), vItems.end(),
         [](const fs::path& p) { return p.filename() != "txleveldb"; });
 
     // Block files past the bootstrap's last one would not match its index
     std::vector<fs::path> vStale;
-    for (fs::directory_iterator it(dataDir), end; it != end; ++it) {
+    for (fs::directory_iterator it(dataDir, ec), end; !ec && it != end; it.increment(ec)) {
         std::string name = it->path().filename().string();
         if ((IsBlkName(name) && !setNames.count(name)) || IsDerivedName(name))
             vStale.push_back(it->path());
     }
+    if (ec) {
+        printf("Bootstrap: Could not list %s: %s\n", dataDir.string().c_str(), ec.message().c_str());
+        return false;
+    }
 
-    std::vector<std::pair<std::string, bool> > vEntries;
-    std::string strJournal = "stage " + fs::absolute(stage).string() + "\n";
+    std::vector<JournalEntry> vEntries;
+    std::string strJournal;
     for (const auto& p : vStale) {
-        vEntries.push_back(std::make_pair(p.filename().string(), false));
+        vEntries.push_back({p.filename().string(), false, 1});
         strJournal += "aside " + p.filename().string() + "\n";
     }
     for (const auto& p : vItems) {
-        vEntries.push_back(std::make_pair(p.filename().string(), true));
-        strJournal += "place " + p.filename().string() + "\n";
+        boost::system::error_code ecExists;
+        int nPrev = fs::exists(dataDir / p.filename(), ecExists) ? 1 : 0;
+        vEntries.push_back({p.filename().string(), true, nPrev});
+        strJournal += strprintf("place %s %d\n", p.filename().string().c_str(), nPrev);
     }
 
     int nStep = 0;
@@ -833,16 +1458,18 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
         printf("Bootstrap: Could not write %s\n", JOURNAL_FILENAME.c_str());
         return false;
     }
-    std::vector<std::pair<std::string, bool> > vTouched;
+    std::vector<JournalEntry> vTouched;
     auto rollback = [&]() {
-        UndoEntries(stage, dataDir, vTouched);
-        fs::remove(dataDir / JOURNAL_FILENAME, ec);
+        if (UndoEntries(stage, dataDir, vTouched))
+            fs::remove(dataDir / JOURNAL_FILENAME, ec);
+        else
+            printf("Bootstrap: rollback incomplete, keeping %s to retry on the next start\n", JOURNAL_FILENAME.c_str());
         SyncDir(dataDir);
     };
     auto aside = [&](const fs::path& target) {
         fs::path backup = target.string() + ".bootstrap-old";
         fs::remove_all(backup, ec);
-        if (!fs::exists(target))
+        if (!fs::exists(target, ec))
             return true;
         fs::rename(target, backup, ec);
         if (ec) {
@@ -852,10 +1479,11 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
         return true;
     };
 
+    size_t iEntry = 0;
     for (const auto& target : vStale) {
         if (crash())
             return false;
-        vTouched.push_back(std::make_pair(target.filename().string(), false));
+        vTouched.push_back(vEntries[iEntry++]);
         if (!aside(target)) {
             rollback();
             return false;
@@ -865,7 +1493,7 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
         fs::path target = dataDir / item.filename();
         if (crash())
             return false;
-        vTouched.push_back(std::make_pair(item.filename().string(), true));
+        vTouched.push_back(vEntries[iEntry++]);
         if (!aside(target)) {
             rollback();
             return false;
@@ -909,54 +1537,14 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
     return true;
 }
 
-// Extract to a staging dir so a failed run leaves the datadir untouched
-static bool ExtractStaged(const boost::filesystem::path& zipPath,
-                          const boost::filesystem::path& dataDir)
-{
-    boost::filesystem::path stage = dataDir / "bootstrap_extract";
-    boost::system::error_code ec;
-    boost::filesystem::remove_all(stage, ec);
-    boost::filesystem::create_directories(stage);
-
-    bool fOk = ExtractZip(zipPath, stage);
-    if (fOk && !boost::filesystem::exists(stage / "txleveldb")) {
-        printf("Bootstrap: Archive has no txleveldb\n");
-        fOk = false;
-    }
-    if (fOk)
-        fOk = SwapInStaged(stage, dataDir);
-    boost::filesystem::remove_all(stage, ec);
-    return fOk;
-}
-
-bool IsNeeded(const boost::filesystem::path& dataDir)
-{
-    boost::filesystem::path blkFile = dataDir / "blk0001.dat";
-    boost::filesystem::path txdbDir = dataDir / "txleveldb";
-
-    bool hasBlkFile = boost::filesystem::exists(blkFile);
-    bool hasTxDb = boost::filesystem::exists(txdbDir);
-
-    return !hasBlkFile && !hasTxDb;
-}
-
-Offer Decide(bool fEmpty, int nLocalHeight, int64_t nTipTime, int nManifestHeight, int64_t nNow)
-{
-    if (fEmpty)
-        return OFFER_EMPTY;
-    if (nNow - nTipTime <= STALE_TIP_SECONDS || nManifestHeight < 0)
-        return OFFER_NONE;
-    if (nLocalHeight >= nManifestHeight - FAR_BEHIND_BLOCKS)
-        return OFFER_NONE;
-    return OFFER_BEHIND;
-}
-
-bool ReadLocalTip(const boost::filesystem::path& dataDir, int& nHeight, int64_t& nTipTime)
+static bool ReadTxDb(const boost::filesystem::path& dir, int& nHeight, int64_t& nTipTime, int* pnVersion)
 {
     nHeight = 0;
     nTipTime = 0;
-    boost::filesystem::path dir = dataDir / "txleveldb";
-    if (!boost::filesystem::exists(dir / "CURRENT"))
+    if (pnVersion)
+        *pnVersion = 0;
+    boost::system::error_code ec;
+    if (!boost::filesystem::exists(dir / "CURRENT", ec))
         return false;
     leveldb::Options options;
     options.create_if_missing = false;
@@ -964,14 +1552,22 @@ bool ReadLocalTip(const boost::filesystem::path& dataDir, int& nHeight, int64_t&
     leveldb::DB* db = nullptr;
     leveldb::Status status = leveldb::DB::Open(options, dir.string(), &db);
     if (!status.ok()) {
-        printf("Bootstrap: Could not read the local chain: %s\n", status.ToString().c_str());
+        printf("Bootstrap: Could not read the chain at %s: %s\n", dir.string().c_str(), status.ToString().c_str());
         return false;
     }
     bool fOk = false;
     try {
+        std::string strValue;
+        if (pnVersion) {
+            CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+            ssKey << std::string("version");
+            if (db->Get(leveldb::ReadOptions(), leveldb::Slice(&ssKey[0], ssKey.size()), &strValue).ok()) {
+                CDataStream ssValue(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
+                ssValue >> *pnVersion;
+            }
+        }
         CDataStream ssKey(SER_DISK, CLIENT_VERSION);
         ssKey << std::string("hashBestChain");
-        std::string strValue;
         if (db->Get(leveldb::ReadOptions(), leveldb::Slice(&ssKey[0], ssKey.size()), &strValue).ok()) {
             uint256 hashBest;
             CDataStream ssHash(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
@@ -988,10 +1584,117 @@ bool ReadLocalTip(const boost::filesystem::path& dataDir, int& nHeight, int64_t&
             }
         }
     } catch (const std::exception& e) {
-        printf("Bootstrap: Could not decode the local tip: %s\n", e.what());
+        printf("Bootstrap: Could not decode the tip at %s: %s\n", dir.string().c_str(), e.what());
+        fOk = false;
     }
     delete db;
     return fOk;
+}
+
+bool ReadLocalTip(const boost::filesystem::path& dataDir, int& nHeight, int64_t& nTipTime)
+{
+    return ReadTxDb(dataDir / "txleveldb", nHeight, nTipTime, NULL);
+}
+
+bool IsNeeded(const boost::filesystem::path& dataDir)
+{
+    boost::system::error_code ec;
+    bool hasBlkFile = boost::filesystem::exists(dataDir / "blk0001.dat", ec);
+    bool hasTxDb = boost::filesystem::exists(dataDir / "txleveldb", ec);
+    return !hasBlkFile && !hasTxDb;
+}
+
+bool CheckStaged(const boost::filesystem::path& stage, const boost::filesystem::path& dataDir)
+{
+    int nStaged = 0, nVersion = 0;
+    int64_t nTime = 0;
+    if (!ReadTxDb(stage / "txleveldb", nStaged, nTime, &nVersion)) {
+        printf("Bootstrap: the archive's chain database is unreadable\n");
+        return false;
+    }
+    if (nVersion < DATABASE_VERSION) {
+        printf("Bootstrap: the archive's database version %d is below %d\n", nVersion, DATABASE_VERSION);
+        return false;
+    }
+    if (!IsNeeded(dataDir)) {
+        int nLocal = 0;
+        int64_t nLocalTime = 0;
+        ReadLocalTip(dataDir, nLocal, nLocalTime);
+        if (nStaged <= nLocal) {
+            printf("Bootstrap: the archive's chain (height %d) is not above the local height %d\n", nStaged, nLocal);
+            return false;
+        }
+    }
+    printf("Bootstrap: archive chain height %d, database version %d\n", nStaged, nVersion);
+    return true;
+}
+
+static void WriteRescanMarker(const boost::filesystem::path& dataDir)
+{
+    FILE* f = OpenFile(dataDir / RESCAN_FILENAME, "wb");
+    if (f) {
+        FileCommit(f);
+        fclose(f);
+    }
+    SyncDir(dataDir);
+}
+
+// Extract to a staging dir so a failed run leaves the datadir untouched
+static bool ExtractStaged(const boost::filesystem::path& zipPath,
+                          const boost::filesystem::path& dataDir)
+{
+    boost::filesystem::path stage = dataDir / "bootstrap_extract";
+    boost::system::error_code ec;
+    boost::filesystem::remove_all(stage, ec);
+    boost::filesystem::create_directories(stage, ec);
+    if (ec) {
+        printf("Bootstrap: Could not create %s: %s\n", stage.string().c_str(), ec.message().c_str());
+        return false;
+    }
+
+    const int64_t nStart = GetTimeMillis();
+    bool fOk = ExtractZip(zipPath, stage);
+    if (fOk && !boost::filesystem::exists(stage / "txleveldb", ec)) {
+        printf("Bootstrap: Archive has no txleveldb\n");
+        fOk = false;
+    }
+    if (fOk) {
+        SyncTree(stage);
+        printf("Bootstrap: unpacked and synced in %.1fs\n", (GetTimeMillis() - nStart) / 1000.0);
+        fOk = CheckStaged(stage, dataDir);
+    }
+    if (fOk && !Stopping()) {
+        // Before the swap: a crash after it must still rescan the wallet
+        if (!IsNeeded(dataDir))
+            WriteRescanMarker(dataDir);
+        fOk = SwapInStaged(stage, dataDir);
+    } else {
+        fOk = false;
+    }
+    boost::filesystem::remove_all(stage, ec);
+    return fOk;
+}
+
+void CleanupTempFiles(const boost::filesystem::path& dataDir, bool fKeepDownload)
+{
+    boost::system::error_code ec;
+    if (!fKeepDownload) {
+        boost::filesystem::remove(dataDir / TEMP_ZIP, ec);
+        boost::filesystem::remove(dataDir / PARTS_STATE, ec);
+    }
+    boost::filesystem::remove(dataDir / "bootstrap_part.tmp", ec);
+    boost::filesystem::remove_all(dataDir / "bootstrap_extract", ec);
+}
+
+Offer Decide(bool fEmpty, int nLocalHeight, int64_t nTipTime, int nManifestHeight, int64_t nNow)
+{
+    if (fEmpty)
+        return OFFER_EMPTY;
+    if (nNow - nTipTime <= STALE_TIP_SECONDS || nManifestHeight < 0)
+        return OFFER_NONE;
+    if (nLocalHeight >= nManifestHeight - FAR_BEHIND_BLOCKS)
+        return OFFER_NONE;
+    return OFFER_BEHIND;
 }
 
 int ParseManifestHeight(const std::string& manifest)
@@ -1011,13 +1714,16 @@ int ParseManifestHeight(const std::string& manifest)
     return -1;
 }
 
+static bool IsManifestUrl(const std::string& url)
+{
+    const std::string suffix = "/" + BOOTSTRAP_MANIFEST;
+    return url.size() > suffix.size() && url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 int FetchManifestHeight(const std::string& url, long nTimeoutSecs)
 {
     std::string manifestUrl = url.empty() ? LATEST_MANIFEST_URL : url;
-    const std::string suffix = "/" + BOOTSTRAP_MANIFEST;
-    if (manifestUrl.size() <= suffix.size() ||
-        manifestUrl.compare(manifestUrl.size() - suffix.size(), suffix.size(), suffix) != 0 ||
-        !IsUrlAllowed(manifestUrl))
+    if (!IsManifestUrl(manifestUrl) || !IsUrlAllowed(manifestUrl))
         return -1;
     std::string manifest;
     if (!FetchString(manifestUrl, manifest, false, nTimeoutSecs))
@@ -1033,6 +1739,7 @@ Offer Evaluate(const boost::filesystem::path& dataDir, int64_t nNow, int* pnLoca
     bool fEmpty = IsNeeded(dataDir);
     if (!fEmpty)
         ReadLocalTip(dataDir, nLocal, nTipTime);
+    // NewHandle refuses when the node is confined to Tor without a usable proxy
     if (!fEmpty && nNow - nTipTime > STALE_TIP_SECONDS)
         nManifest = FetchManifestHeight(url, nTimeoutSecs);
     if (pnLocalHeight)
@@ -1074,54 +1781,6 @@ void ClearRequest(const boost::filesystem::path& dataDir)
     boost::filesystem::remove(dataDir / REQUEST_FILENAME, ec);
 }
 
-void CleanupTempFiles(const boost::filesystem::path& dataDir)
-{
-    boost::filesystem::remove(dataDir / "bootstrap_temp.zip");
-    boost::filesystem::remove(dataDir / "bootstrap_part.tmp");
-    boost::system::error_code ec;
-    boost::filesystem::remove_all(dataDir / "bootstrap_extract", ec);
-}
-
-static std::string Sha256File(const boost::filesystem::path& path)
-{
-    FILE* f = OpenFile(path, "rb");
-    if (!f)
-        return "";
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
-    std::vector<unsigned char> buf(1 << 20);
-    size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0)
-        EVP_DigestUpdate(ctx, buf.data(), n);
-    bool fError = ferror(f) != 0;
-    fclose(f);
-    unsigned char md[EVP_MAX_MD_SIZE];
-    unsigned int mdLen = 0;
-    EVP_DigestFinal_ex(ctx, md, &mdLen);
-    EVP_MD_CTX_free(ctx);
-    if (fError)
-        return "";
-    return HexStr(md, md + mdLen);
-}
-
-static bool AppendFile(const boost::filesystem::path& from, const boost::filesystem::path& to)
-{
-    FILE* in = OpenFile(from, "rb");
-    FILE* out = OpenFile(to, "ab");
-    bool fOk = in && out;
-    std::vector<char> buf(1 << 20);
-    size_t n;
-    while (fOk && (n = fread(buf.data(), 1, buf.size(), in)) > 0)
-        fOk = fwrite(buf.data(), 1, n, out) == n;
-    if (fOk && ferror(in))
-        fOk = false;
-    if (in)
-        fclose(in);
-    if (out && fclose(out) != 0)
-        fOk = false;
-    return fOk;
-}
-
 static bool IsPartName(const std::string& name)
 {
     // innovabootstrap.zip.NNN
@@ -1131,31 +1790,10 @@ static bool IsPartName(const std::string& name)
            isdigit((unsigned char)name[name.size() - 2]) && isdigit((unsigned char)name[name.size() - 1]);
 }
 
-static int64_t RemoteSize(const std::string& url)
+// The joined zip and the extracted copy (about 1.7x the zip) are on disk together
+static bool HasSpaceFor(const boost::filesystem::path& dataDir, int64_t nZipSize, int64_t nHave)
 {
-    CURL* curl = curl_easy_init();
-    if (!curl)
-        return -1;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    SetupCurlTls(curl);
-    curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    SetHttpsOnlyRedirects(curl);
-    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Innova-Core");
-    curl_off_t nSize = -1;
-    if (curl_easy_perform(curl) == CURLE_OK)
-        curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &nSize);
-    curl_easy_cleanup(curl);
-    return nSize;
-}
-
-// The joined zip and the extracted copy are on disk together
-static bool HasSpaceFor(const boost::filesystem::path& dataDir, int64_t nPartSize, int nParts)
-{
-    const uint64_t nNeed = (uint64_t)nPartSize * nParts * 2 + 1073741824ULL;
+    const uint64_t nNeed = (uint64_t)nZipSize * 3 + 1073741824ULL - (uint64_t)std::min(nHave, nZipSize);
     boost::system::error_code ec;
     boost::filesystem::space_info si = boost::filesystem::space(dataDir, ec);
     if (!ec && si.available < nNeed) {
@@ -1196,6 +1834,7 @@ bool ApplyManifest(const std::string& manifestUrl,
     std::string manifest;
     if (!FetchString(manifestUrl, manifest, false)) {
         printf("Bootstrap: Could not download the manifest\n");
+        fTryOlder = !Stopping();
         return false;
     }
 
@@ -1243,65 +1882,61 @@ bool ApplyManifest(const std::string& manifestUrl,
     }
 
     const std::string base = manifestUrl.substr(0, manifestUrl.rfind('/') + 1);
-    boost::filesystem::path tempZip = dataDir / "bootstrap_temp.zip";
-    boost::filesystem::path tempPart = dataDir / "bootstrap_part.tmp";
-    CleanupTempFiles(dataDir);
+    const boost::filesystem::path tempZip = dataDir / TEMP_ZIP;
+    CleanupTempFiles(dataDir, true);
 
-    int nPart = 0;
-    const int nParts = mapParts.size();
-    int64_t nPartSize = RemoteSize(base + mapParts.begin()->first);
-    fTryOlder = false;
-    if (nPartSize > 0 && !HasSpaceFor(dataDir, nPartSize, nParts))
-        return false;
+    std::vector<PartSpec> vParts;
+    int64_t nTotal = 0;
     for (const auto& item : mapParts) {
-        ++nPart;
-        uiInterface.InitMessage(strprintf(_("Downloading blockchain bootstrap (part %d of %d)..."), nPart, nParts));
-        printf("Bootstrap: Part %d of %d: %s\n", nPart, nParts, item.first.c_str());
-
-        auto partProgress = [&](int64_t downloaded, int64_t total) {
-            if (!progressCallback || total <= 0)
-                return;
-            const int64_t nFull = nPartSize > 0 ? nPartSize : total;
-            const int64_t nAll = (int64_t)(nParts - 1) * nFull + (nPart == nParts ? total : nFull);
-            progressCallback((int64_t)(nPart - 1) * nFull + downloaded, nAll);
-        };
-
-        if (!Download(base + item.first, tempPart, partProgress)) {
-            CleanupTempFiles(dataDir);
+        if (Stopping())
+            return false;
+        PartSpec p;
+        p.url = base + item.first;
+        p.hash = item.second;
+        p.nSize = RemoteSize(p.url);
+        if (p.nSize <= 0) {
+            printf("Bootstrap: Could not get the size of %s\n", p.url.c_str());
+            fTryOlder = false;
             return false;
         }
-        if (Sha256File(tempPart) != item.second) {
-            printf("Bootstrap: Checksum mismatch on %s\n", item.first.c_str());
-            fTryOlder = true;
-            CleanupTempFiles(dataDir);
-            return false;
-        }
-        if (!AppendFile(tempPart, tempZip)) {
-            printf("Bootstrap: Could not join %s (disk full?)\n", item.first.c_str());
-            CleanupTempFiles(dataDir);
-            return false;
-        }
-        if (nPart == 1) {
-            nPartSize = boost::filesystem::file_size(tempPart);
-            if (!HasSpaceFor(dataDir, nPartSize, nParts)) {
-                CleanupTempFiles(dataDir);
-                return false;
-            }
-        }
-        boost::filesystem::remove(tempPart);
+        nTotal += p.nSize;
+        vParts.push_back(p);
     }
+    fTryOlder = false;
+    if (Stopping() || !HasSpaceFor(dataDir, nTotal, VerifiedBytes(dataDir / PARTS_STATE, vParts)))
+        return false;
 
-    uiInterface.InitMessage(_("Verifying blockchain bootstrap..."));
-    if (Sha256File(tempZip) != strZipHash) {
-        printf("Bootstrap: Checksum mismatch on the joined zip\n");
+    uiInterface.InitMessage(_("Downloading blockchain bootstrap..."));
+    const int nConns = std::max(1, std::min(16, (int)GetArg("-bootstrapconnections", 4)));
+    const int64_t nChunk = std::max<int64_t>(1, std::min<int64_t>(1024, GetArg("-bootstrapchunkmb", 64))) << 20;
+    DlResult r = DownloadParts(vParts, strZipHash, tempZip, dataDir / PARTS_STATE,
+                               nConns, nConns > 1 ? nChunk : 0, progressCallback);
+    if (r == DL_NORANGE && !Stopping()) {
+        printf("Bootstrap: the server ignores ranges, continuing over one connection\n");
+        r = DownloadParts(vParts, strZipHash, tempZip, dataDir / PARTS_STATE, 1, 0, progressCallback, false, true);
+    }
+    if (r == DL_BADHASH) {
         fTryOlder = true;
         CleanupTempFiles(dataDir);
+        return false;
+    }
+    if (r != DL_OK) {
+        if (Stopping()) {
+            printf("Bootstrap: download stopped, verified parts kept\n");
+        } else {
+            // Not resumed without a new request, so not left in a running datadir
+            printf("Bootstrap: download failed\n");
+            CleanupTempFiles(dataDir);
+        }
         return false;
     }
 
     uiInterface.InitMessage(_("Extracting blockchain bootstrap..."));
     bool fOk = ExtractStaged(tempZip, dataDir);
-    CleanupTempFiles(dataDir);
+    if (fOk || !Stopping())
+        CleanupTempFiles(dataDir);
+    else
+        CleanupTempFiles(dataDir, true);
     if (fOk) {
         uiInterface.InitMessage(_("Bootstrap applied successfully."));
         printf("Bootstrap: Applied successfully to %s\n", dataDir.string().c_str());
@@ -1309,68 +1944,44 @@ bool ApplyManifest(const std::string& manifestUrl,
     return fOk;
 }
 
+static bool DownloadAndApplyImpl(const std::string& url,
+                                 const boost::filesystem::path& dataDir,
+                                 ProgressCallback progressCallback)
+{
+    boost::system::error_code ec;
+    boost::filesystem::create_directories(dataDir, ec);
+
+    if (!url.empty()) {
+        // A plain zip has no checksum to verify against
+        if (!IsManifestUrl(url)) {
+            printf("Bootstrap: a custom URL must name a manifest ending in /%s\n", BOOTSTRAP_MANIFEST.c_str());
+            return false;
+        }
+        return ApplyManifest(url, dataDir, progressCallback);
+    }
+    printf("Bootstrap: Looking for the newest release with a bootstrap...\n");
+    std::vector<std::string> vUrls = FetchManifestUrls();
+    for (const auto& u : vUrls) {
+        bool fTryOlder = false;
+        if (ApplyManifest(u, dataDir, progressCallback, &fTryOlder))
+            return true;
+        if (Stopping() || !fTryOlder)
+            return false;
+    }
+    printf("Bootstrap: No release with a usable bootstrap\n");
+    return false;
+}
+
 bool DownloadAndApply(const std::string& url,
                       const boost::filesystem::path& dataDir,
                       ProgressCallback progressCallback)
 {
-    if (!boost::filesystem::exists(dataDir)) {
-        boost::filesystem::create_directories(dataDir);
+    try {
+        return DownloadAndApplyImpl(url, dataDir, progressCallback);
+    } catch (const std::exception& e) {
+        printf("Bootstrap: failed: %s\n", e.what());
     }
-
-    const std::string manifestSuffix = "/" + BOOTSTRAP_MANIFEST;
-    std::string manifestUrl;
-    if (url.empty()) {
-        printf("Bootstrap: Looking for the newest release with a bootstrap...\n");
-        std::vector<std::string> vUrls = FetchManifestUrls();
-        for (const auto& u : vUrls) {
-            bool fTryOlder = false;
-            if (ApplyManifest(u, dataDir, progressCallback, &fTryOlder))
-                return true;
-            if (fShutdown || !fTryOlder)
-                return false;
-        }
-        if (!vUrls.empty())
-            return false;
-    } else if (url.size() > manifestSuffix.size() &&
-               url.compare(url.size() - manifestSuffix.size(), manifestSuffix.size(), manifestSuffix) == 0) {
-        manifestUrl = url;
-    }
-    if (!manifestUrl.empty())
-        return ApplyManifest(manifestUrl, dataDir, progressCallback);
-
-    std::string downloadUrl = url;
-    if (downloadUrl.empty()) {
-        downloadUrl = GetDefaultUrl();
-    }
-
-    if (downloadUrl.empty()) {
-        printf("Bootstrap: No valid download URL available\n");
-        return false;
-    }
-
-    boost::filesystem::path tempZip = dataDir / "bootstrap_temp.zip";
-
-    CleanupTempFiles(dataDir);
-
-    uiInterface.InitMessage(_("Downloading blockchain bootstrap..."));
-
-    if (!Download(downloadUrl, tempZip, progressCallback)) {
-        return false;
-    }
-
-    uiInterface.InitMessage(_("Extracting blockchain bootstrap..."));
-
-    if (!ExtractStaged(tempZip, dataDir)) {
-        CleanupTempFiles(dataDir);
-        return false;
-    }
-
-    CleanupTempFiles(dataDir);
-
-    uiInterface.InitMessage(_("Bootstrap applied successfully."));
-    printf("Bootstrap: Applied successfully to %s\n", dataDir.string().c_str());
-
-    return true;
+    return false;
 }
 
 }

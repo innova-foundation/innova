@@ -1,6 +1,6 @@
-# Collateral-node registration for height 9,391,600
+# Collateral-node registration for height 9,438,100
 
-Mainnet switches to deterministic CN payments at **9,391,600**. Upgrade and
+Mainnet switches to deterministic CN payments at **9,438,100**. Upgrade and
 confirm a visible registration before activation. Registration is available as
 soon as the network's fork height is configured; there is no fixed preparation
 window. Existing visible collateral stays in place.
@@ -27,7 +27,7 @@ window. Existing visible collateral stays in place.
 `confirmations` counts its confirmations. For an alias, `pubkey_matches` must
 also be true. `pending` and `pending_txid` identify an unconfirmed transaction in
 the local mempool. `eligible_from_height` is the first possible payment height:
-the later of 9,391,600 and 101 blocks after both collateral and registration
+the later of 9,438,100 and 101 blocks after both collateral and registration
 confirmation heights. `-1` means no eligible height can yet be calculated.
 `eligible` applies to the next block; `not_eligible_reason` explains any wait or
 key mismatch. Eligibility does not guarantee selection for every block.
@@ -44,7 +44,7 @@ Registrations can confirm before the fork. Historical blocks keep their payment
 rules; valid registrations are collected during replay from genesis, and invalid
 pre-fork records are ignored. Spending the collateral removes its eligibility.
 
-Shielded CN registration also starts at **9,391,600**. Rewards are paid as a
+Shielded CN registration also starts at **9,438,100**. Rewards are paid as a
 shielded note inside the coinbase IV5 payload, never to a transparent address.
 ICNS v1 (transparent payout key) attestations are never eligible.
 

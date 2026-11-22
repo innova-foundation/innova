@@ -1,9 +1,17 @@
 #include <boost/test/unit_test.hpp>
 #include <boost/filesystem.hpp>
 #include <fstream>
+#include <boost/algorithm/string.hpp>
+#include <vector>
+#include <zlib.h>
+
+#include <leveldb/db.h>
+#include <openssl/sha.h>
 
 #include "../bootstrap.h"
+#include "../main.h"
 #include "../util.h"
+#include "../version.h"
 
 namespace fs = boost::filesystem;
 
@@ -73,6 +81,112 @@ struct Dirs
         return n;
     }
 };
+
+void Le(std::string& s, uint64_t v, int n)
+{
+    for (int i = 0; i < n; ++i)
+        s += (char)((v >> (8 * i)) & 0xff);
+}
+
+struct ZipItem { std::string name, body; uint32_t crcXor; uint32_t sizeAdd; };
+
+// Stored entries; crcXor and sizeAdd corrupt the central directory
+std::string MakeZip(const std::vector<ZipItem>& items)
+{
+    std::string out, cd;
+    for (const auto& it : items) {
+        uint32_t crc = crc32(0, (const Bytef*)it.body.data(), it.body.size()) ^ it.crcXor;
+        uint32_t off = out.size();
+        Le(out, 0x04034b50, 4); Le(out, 20, 2); Le(out, 0, 2); Le(out, 0, 2); Le(out, 0, 4);
+        Le(out, crc, 4); Le(out, it.body.size(), 4); Le(out, it.body.size(), 4);
+        Le(out, it.name.size(), 2); Le(out, 0, 2);
+        out += it.name + it.body;
+        Le(cd, 0x02014b50, 4); Le(cd, 20, 2); Le(cd, 20, 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 4);
+        Le(cd, crc, 4); Le(cd, it.body.size(), 4); Le(cd, it.body.size() + it.sizeAdd, 4);
+        Le(cd, it.name.size(), 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 2); Le(cd, 0, 4);
+        Le(cd, off, 4);
+        cd += it.name;
+    }
+    uint32_t cdOff = out.size();
+    out += cd;
+    Le(out, 0x06054b50, 4); Le(out, 0, 2); Le(out, 0, 2); Le(out, items.size(), 2); Le(out, items.size(), 2);
+    Le(out, cd.size(), 4); Le(out, cdOff, 4); Le(out, 0, 2);
+    return out;
+}
+
+std::string Sha(const std::string& s)
+{
+    unsigned char md[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char*)s.data(), s.size(), md);
+    return HexStr(md, md + sizeof(md));
+}
+
+std::string Body(size_t n, int seed)
+{
+    std::string s(n, 0);
+    uint32_t x = 2166136261u ^ seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 16777619u + 7;
+        s[i] = (char)(x >> 24);
+    }
+    return s;
+}
+
+struct Parts
+{
+    fs::path root;
+    std::vector<std::string> vBody;
+    std::vector<Bootstrap::PartSpec> vSpec;
+    std::string joined;
+    Parts(const std::vector<size_t>& vSize)
+    {
+        root = fs::temp_directory_path() / fs::unique_path("bootstrap-dl-%%%%%%%%");
+        for (size_t i = 0; i < vSize.size(); ++i) {
+            vBody.push_back(Body(vSize[i], i));
+            fs::path p = root / "src" / strprintf("innovabootstrap.zip.%03d", (int)i + 1);
+            Put(p, vBody[i]);
+            vSpec.push_back({"file://" + p.string(), Sha(vBody[i]), (int64_t)vSize[i]});
+            joined += vBody[i];
+        }
+    }
+    ~Parts() { boost::system::error_code ec; fs::remove_all(root, ec); }
+    fs::path Zip() const { return root / "dl" / "bootstrap_temp.zip"; }
+    fs::path State() const { return root / "dl" / "bootstrap_temp.parts"; }
+    Bootstrap::DlResult Run(int nConns, int64_t nChunk, const std::string& zipHash = "")
+    {
+        fs::create_directories(Zip().parent_path());
+        return Bootstrap::DownloadParts(vSpec, zipHash.empty() ? Sha(joined) : zipHash, Zip(), State(),
+                                        nConns, nChunk, nullptr, true);
+    }
+};
+
+void WriteTxDb(const fs::path& dir, int nHeight, int nVersion)
+{
+    fs::create_directories(dir);
+    leveldb::Options options;
+    options.create_if_missing = true;
+    leveldb::DB* db = nullptr;
+    BOOST_REQUIRE(leveldb::DB::Open(options, dir.string(), &db).ok());
+    uint256 hash = 12345;
+    CDataStream k1(SER_DISK, CLIENT_VERSION), v1(SER_DISK, CLIENT_VERSION);
+    k1 << std::string("hashBestChain");
+    v1 << hash;
+    db->Put(leveldb::WriteOptions(), leveldb::Slice(&k1[0], k1.size()), leveldb::Slice(&v1[0], v1.size()));
+    CDiskBlockIndex di;
+    di.nHeight = nHeight;
+    di.nTime = 1700000000;
+    CDataStream k2(SER_DISK, CLIENT_VERSION), v2(SER_DISK, CLIENT_VERSION);
+    k2 << std::make_pair(std::string("blockindex"), hash);
+    v2 << di;
+    db->Put(leveldb::WriteOptions(), leveldb::Slice(&k2[0], k2.size()), leveldb::Slice(&v2[0], v2.size()));
+    if (nVersion > 0) {
+        CDataStream k3(SER_DISK, CLIENT_VERSION), v3(SER_DISK, CLIENT_VERSION);
+        k3 << std::string("version");
+        v3 << nVersion;
+        db->Put(leveldb::WriteOptions(), leveldb::Slice(&k3[0], k3.size()), leveldb::Slice(&v3[0], v3.size()));
+    }
+    delete db;
+}
 
 }
 
@@ -253,6 +367,304 @@ BOOST_AUTO_TEST_CASE(local_tip_missing)
     BOOST_CHECK(!Bootstrap::ReadLocalTip(d.data, nHeight, nTime));
     BOOST_CHECK_EQUAL(nHeight, 0);
     BOOST_CHECK_EQUAL(nTime, 0);
+}
+
+BOOST_AUTO_TEST_CASE(extract_many_entries)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", std::string(3 << 20, 'b'), 0, 0});
+    for (int i = 0; i < 40; ++i)
+        items.push_back({strprintf("txleveldb/%06d.ldb", i), strprintf("ldb%d", i), 0, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(Bootstrap::ExtractZip(d.root / "a.zip", out));
+    BOOST_CHECK(Get(out / "blk0001.dat") == items[0].body);
+    for (int i = 0; i < 40; ++i)
+        BOOST_CHECK_EQUAL(Get(out / strprintf("txleveldb/%06d.ldb", i)), strprintf("ldb%d", i));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_bad_crc)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", "good", 0, 0});
+    items.push_back({"blk0002.dat", "flipped", 1, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(!Bootstrap::ExtractZip(d.root / "a.zip", out));
+    BOOST_CHECK(!fs::exists(out / "blk0002.dat"));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_size_mismatch)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", "short", 0, 3});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(!Bootstrap::ExtractZip(d.root / "a.zip", out));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_traversal)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"../escape.dat", "x", 0, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    Bootstrap::ExtractZip(d.root / "a.zip", out);
+    BOOST_CHECK(!fs::exists(d.root / "escape.dat"));
+}
+
+BOOST_AUTO_TEST_CASE(url_allowlist)
+{
+    BOOST_CHECK(Bootstrap::IsUrlAllowed("https://github.com/INNOVA-FOUNDATION/INNOVA/releases/latest/download/innovabootstrap.sha256"));
+    BOOST_CHECK(Bootstrap::IsUrlAllowed("https://objects.githubusercontent.com/x"));
+    BOOST_CHECK(Bootstrap::IsUrlAllowed("https://github.com:443/x"));
+    BOOST_CHECK(Bootstrap::IsUrlAllowed("https://GitHub.com"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("http://github.com/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://example.com?a=.github.com/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://example.com#.github.com/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://github.com@example.com/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://example.com\\.github.com/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://evilgithub.com/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://github.com.evil.org/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://github.com:x/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https://exa%6dple.github.com/x"));
+    BOOST_CHECK(!Bootstrap::IsUrlAllowed("https:///x"));
+}
+
+BOOST_AUTO_TEST_CASE(proxy_policy)
+{
+    Bootstrap::NetSettings s;
+    std::string p;
+    BOOST_CHECK(Bootstrap::ResolveProxy(s, p));
+    BOOST_CHECK(p.empty());
+    s.strProxy = "127.0.0.1:9050";
+    BOOST_CHECK(Bootstrap::ResolveProxy(s, p));
+    BOOST_CHECK_EQUAL(p, "socks5h://127.0.0.1:9050");
+    s.strProxy = "10.0.0.1";
+    s.nSocks = 4;
+    BOOST_CHECK(Bootstrap::ResolveProxy(s, p));
+    BOOST_CHECK_EQUAL(p, "socks4a://10.0.0.1:9089");
+    // Tor only, no usable proxy: no traffic
+    Bootstrap::NetSettings t;
+    t.vOnlyNet.push_back("tor");
+    BOOST_CHECK(!Bootstrap::ResolveProxy(t, p));
+    t.strTor = "127.0.0.1:9150";
+    BOOST_CHECK(Bootstrap::ResolveProxy(t, p));
+    BOOST_CHECK_EQUAL(p, "socks5h://127.0.0.1:9150");
+    // -tor alone covers onions; clearnet stays direct
+    Bootstrap::NetSettings u;
+    u.strTor = "127.0.0.1:9150";
+    BOOST_CHECK(Bootstrap::ResolveProxy(u, p));
+    BOOST_CHECK(p.empty());
+    u.vOnlyNet.push_back("IPv4");
+    u.vOnlyNet.push_back("tor");
+    BOOST_CHECK(Bootstrap::ResolveProxy(u, p));
+    BOOST_CHECK(p.empty());
+    Bootstrap::NetSettings n;
+    n.fNativeTor = true;
+    BOOST_CHECK(!Bootstrap::ResolveProxy(n, p));
+    n.fTorReady = true;
+    BOOST_CHECK(Bootstrap::ResolveProxy(n, p));
+    BOOST_CHECK_EQUAL(p, "socks5h://127.0.0.1:9089");
+}
+
+BOOST_AUTO_TEST_CASE(rate_and_eta)
+{
+    Bootstrap::RateMeter m;
+    BOOST_CHECK_EQUAL(m.Rate(), 0);
+    BOOST_CHECK_EQUAL(m.Describe(0, 100 << 20), "0% (0 / 100 MB)");
+    for (int i = 0; i <= 20; ++i)
+        m.Add((int64_t)i * (1 << 20), 1000 + i * 500);
+    BOOST_CHECK_CLOSE(m.Rate(), 2.0 * (1 << 20), 0.1);
+    BOOST_CHECK_EQUAL(m.Describe(10 << 20, 100 << 20), "10% (10 / 100 MB, 2.0 MB/s, 45s left)");
+    BOOST_CHECK_EQUAL(Bootstrap::FormatEta(59), "59s");
+    BOOST_CHECK_EQUAL(Bootstrap::FormatEta(3599), "59m59s");
+    BOOST_CHECK_EQUAL(Bootstrap::FormatEta(7322), "2h02m");
+}
+
+BOOST_AUTO_TEST_CASE(download_parts_parallel_matches_single)
+{
+    Parts p({700000, 650001, 123457});
+    BOOST_CHECK(p.Run(1, 0) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+    fs::remove(p.Zip());
+    fs::remove(p.State());
+    BOOST_CHECK(p.Run(4, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+    fs::remove(p.Zip());
+    fs::remove(p.State());
+    BOOST_CHECK(p.Run(16, 4099) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+}
+
+BOOST_AUTO_TEST_CASE(download_parts_bad_hash)
+{
+    Parts p({300000, 200000});
+    BOOST_CHECK(p.Run(4, 65536, std::string(64, '0')) == Bootstrap::DL_BADHASH);
+    BOOST_CHECK(!fs::exists(p.Zip()));
+    BOOST_CHECK(!fs::exists(p.State()));
+    p.vSpec[1].hash = std::string(64, 'f');
+    BOOST_CHECK(p.Run(4, 65536) == Bootstrap::DL_BADHASH);
+    // A part longer than its advertised size
+    Parts q({300000, 200000});
+    q.vSpec[0].nSize -= 10;
+    BOOST_CHECK(q.Run(3, 65536) == Bootstrap::DL_BADHASH);
+}
+
+BOOST_AUTO_TEST_CASE(download_parts_resume_keeps_verified)
+{
+    Parts p({400000, 300000, 200000});
+    BOOST_REQUIRE(p.Run(4, 65536) == Bootstrap::DL_OK);
+    const std::string state = Get(p.State());
+    BOOST_CHECK_EQUAL(std::count(state.begin(), state.end(), '\n'), 3);
+    std::vector<std::string> v;
+    boost::split(v, state, boost::is_any_of("\n"));
+    // Parts 1 and 3 kept, part 2 lost: only part 2 is fetched again
+    Put(p.State(), v[0] + "\n" + v[2] + "\n");
+    fs::remove(p.root / "src" / "innovabootstrap.zip.001");
+    fs::remove(p.root / "src" / "innovabootstrap.zip.003");
+    BOOST_CHECK(p.Run(4, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+    BOOST_CHECK_EQUAL(Get(p.State()), v[0] + "\n" + v[2] + "\n" + v[1] + "\n");
+}
+
+BOOST_AUTO_TEST_CASE(download_parts_resume_rehashes)
+{
+    Parts p({400000, 300000});
+    BOOST_REQUIRE(p.Run(2, 65536) == Bootstrap::DL_OK);
+    // A kept part that no longer matches is fetched again
+    std::string z = Get(p.Zip());
+    z[10] ^= 1;
+    Put(p.Zip(), z);
+    BOOST_CHECK(p.Run(2, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+    // A state from another release is ignored
+    Put(p.State(), std::string(64, 'a') + " 0 400000\n");
+    fs::remove(p.Zip());
+    BOOST_CHECK(p.Run(2, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+}
+
+BOOST_AUTO_TEST_CASE(download_parts_missing_source_keeps_progress)
+{
+    Parts p({300000, 300000});
+    fs::rename(p.root / "src" / "innovabootstrap.zip.002", p.root / "held");
+    BOOST_CHECK(p.Run(1, 65536) == Bootstrap::DL_FAIL);
+    BOOST_CHECK(fs::exists(p.Zip()));
+    BOOST_CHECK_EQUAL(Get(p.State()), p.vSpec[0].hash + " 0 300000\n");
+    fs::rename(p.root / "held", p.root / "src" / "innovabootstrap.zip.002");
+    fs::remove(p.root / "src" / "innovabootstrap.zip.001");
+    BOOST_CHECK(p.Run(2, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+}
+
+BOOST_AUTO_TEST_CASE(cleanup_keeps_download_on_request)
+{
+    Dirs d;
+    Put(d.data / Bootstrap::TEMP_ZIP, "z");
+    Put(d.data / Bootstrap::PARTS_STATE, "s");
+    Put(d.data / "bootstrap_extract" / "blk0001.dat", "x");
+    Bootstrap::CleanupTempFiles(d.data, true);
+    BOOST_CHECK(fs::exists(d.data / Bootstrap::TEMP_ZIP));
+    BOOST_CHECK(fs::exists(d.data / Bootstrap::PARTS_STATE));
+    BOOST_CHECK(!fs::exists(d.data / "bootstrap_extract"));
+    Bootstrap::CleanupTempFiles(d.data);
+    BOOST_CHECK(!fs::exists(d.data / Bootstrap::TEMP_ZIP));
+    BOOST_CHECK(!fs::exists(d.data / Bootstrap::PARTS_STATE));
+}
+
+BOOST_AUTO_TEST_CASE(journal_recovery_keeps_untouched_original)
+{
+    Dirs d;
+    // Crash after the journal, before anything moved; the stage path is gone
+    Put(d.data / Bootstrap::JOURNAL_FILENAME, "stage /nonexistent\nplace blk0001.dat 1\nplace txleveldb 1\n");
+    fs::remove_all(d.stage);
+    BOOST_CHECK(Bootstrap::RecoverJournal(d.data));
+    BOOST_CHECK_EQUAL(Get(d.data / "blk0001.dat"), "old1");
+    BOOST_CHECK_EQUAL(Get(d.data / "txleveldb" / "000005.ldb"), "oldidx");
+    // A target that did not exist before is removed
+    Put(d.data / "blk0007.dat", "new7");
+    Put(d.data / Bootstrap::JOURNAL_FILENAME, "place blk0007.dat 0\n");
+    BOOST_CHECK(Bootstrap::RecoverJournal(d.data));
+    BOOST_CHECK(!fs::exists(d.data / "blk0007.dat"));
+}
+
+#ifndef WIN32
+BOOST_AUTO_TEST_CASE(journal_kept_when_restore_fails)
+{
+    Dirs d;
+    // The new item cannot be removed, so the original cannot come back
+    Put(d.data / "blk0002.dat.bootstrap-old", "old2");
+    fs::remove(d.data / "blk0002.dat");
+    Put(d.data / "blk0002.dat" / "locked" / "f", "x");
+    fs::permissions(d.data / "blk0002.dat" / "locked", fs::owner_read | fs::owner_exe);
+    Put(d.data / Bootstrap::JOURNAL_FILENAME, "place blk0002.dat 1\n");
+    BOOST_CHECK(Bootstrap::RecoverJournal(d.data));
+    BOOST_CHECK(fs::exists(d.data / Bootstrap::JOURNAL_FILENAME));
+    BOOST_CHECK_EQUAL(Get(d.data / "blk0002.dat.bootstrap-old"), "old2");
+    fs::permissions(d.data / "blk0002.dat" / "locked", fs::owner_all);
+    BOOST_CHECK(Bootstrap::RecoverJournal(d.data));
+    BOOST_CHECK(!fs::exists(d.data / Bootstrap::JOURNAL_FILENAME));
+    BOOST_CHECK_EQUAL(Get(d.data / "blk0002.dat"), "old2");
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(extract_rejects_long_name)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({std::string(600, 'a'), "x", 0, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(!Bootstrap::ExtractZip(d.root / "a.zip", out));
+}
+
+BOOST_AUTO_TEST_CASE(extract_rejects_duplicates)
+{
+    Dirs d;
+    std::vector<ZipItem> items;
+    items.push_back({"blk0001.dat", "a", 0, 0});
+    items.push_back({"BLK0001.dat", "b", 0, 0});
+    Put(d.root / "a.zip", MakeZip(items));
+    fs::path out = d.root / "out";
+    fs::create_directories(out);
+    BOOST_CHECK(!Bootstrap::ExtractZip(d.root / "a.zip", out));
+    BOOST_CHECK(!fs::exists(out / "blk0001.dat"));
+}
+
+BOOST_AUTO_TEST_CASE(staged_chain_checked)
+{
+    Dirs d;
+    // Placeholder stage: unreadable
+    BOOST_CHECK(!Bootstrap::CheckStaged(d.stage, d.data));
+    fs::remove_all(d.stage / "txleveldb");
+    WriteTxDb(d.stage / "txleveldb", 500, DATABASE_VERSION - 1);
+    BOOST_CHECK(!Bootstrap::CheckStaged(d.stage, d.data));
+    fs::remove_all(d.stage / "txleveldb");
+    WriteTxDb(d.stage / "txleveldb", 500, 0);
+    BOOST_CHECK(!Bootstrap::CheckStaged(d.stage, d.data));
+    fs::remove_all(d.stage / "txleveldb");
+    WriteTxDb(d.stage / "txleveldb", 500, DATABASE_VERSION);
+    BOOST_CHECK(Bootstrap::CheckStaged(d.stage, d.data));
+    int nHeight = 0;
+    int64_t nTime = 0;
+    fs::remove_all(d.data / "txleveldb");
+    WriteTxDb(d.data / "txleveldb", 500, DATABASE_VERSION);
+    BOOST_CHECK(Bootstrap::ReadLocalTip(d.data, nHeight, nTime));
+    BOOST_CHECK_EQUAL(nHeight, 500);
+    BOOST_CHECK(!Bootstrap::CheckStaged(d.stage, d.data));
+    fs::remove_all(d.data / "txleveldb");
+    WriteTxDb(d.data / "txleveldb", 499, DATABASE_VERSION);
+    BOOST_CHECK(Bootstrap::CheckStaged(d.stage, d.data));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
