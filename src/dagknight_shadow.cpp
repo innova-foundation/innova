@@ -8,6 +8,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -17,6 +18,10 @@
 #include <set>
 #if defined(__linux__)
 #include <sys/resource.h>
+#elif defined(__APPLE__)
+#include <pthread/qos.h>
+#elif defined(WIN32)
+#include <windows.h>
 #endif
 
 int nRegtestDAGKnightShadowHeight = -1;
@@ -94,6 +99,7 @@ public:
     std::condition_variable cv, cvIdle;
     std::deque<Item> queue;
     bool fStop = false, fRunning = false, fBusy = false, fVirtualDirty = false;
+    std::atomic<bool> fAbort{false};
     pthread_t thread;
     std::unique_ptr<dagknight::IRule> rule;
     dagknight::Limits limits;
@@ -218,20 +224,20 @@ public:
         return true;
     }
 
-    // mtx held
-    void Tally(const uint256& hash, int nHeight, const CDKShadowBlockResult& r)
+    // mtx held; true when the block disagrees
+    bool Tally(const CDKShadowBlockResult& r)
     {
-        if (r.nStatus != dagknight::OK) return;
-        if (r.fAgree) { stats.nAgree++; return; }
+        if (r.nStatus != dagknight::OK || r.fOutOfWindow) return false;
+        if (r.fAgree) { stats.nAgree++; return false; }
         stats.nDisagree++;
-        printf("dagknight-shadow: disagree block %s height %d rule %s current %s (%s) rank %d window %d %.2f ms\n",
-               Short(hash).c_str(), nHeight, Short(r.hashDKParent).c_str(), Short(r.hashCurrentParent).c_str(),
-               r.strCurrentSource.c_str(), r.nTopRank, r.nWindow, r.dMs);
+        return true;
     }
 
-    void Count(int nStatus)
+    void Count(const CDKShadowBlockResult& r)
     {
-        if (nStatus == dagknight::TIMEOUT) stats.nTimeout++;
+        const int nStatus = r.nStatus;
+        if (r.fOutOfWindow) stats.nOutOfWindow++;
+        else if (nStatus == dagknight::TIMEOUT) stats.nTimeout++;
         else if (nStatus == dagknight::MEMORY) stats.nMemory++;
         else if (nStatus != dagknight::OK) stats.nInvalid++;
     }
@@ -275,13 +281,19 @@ public:
                     auto mi = mapIdx.find(p);
                     if (mi != mapIdx.end()) self.vParents.push_back(mi->second);
                 }
-                if (self.vParents.empty()) self.vParents.push_back(0);
+                if (self.vParents.size() != it.vParents.size())
+                {
+                    // a parent below the window floor or missing from the store: nothing to compare
+                    r.fOutOfWindow = true;
+                    r.strError = "out_of_window";
+                }
                 self.nKey = (uint64_t)vOrder.size() + 1;
                 self.nPast = 0;
                 vBlocks.push_back(self);
                 const int nSelf = (int)vBlocks.size() - 1;
                 r.nWindow = nSelf - 1;
-                dagknight::Result res = rule->Run(vBlocks, std::vector<int>(1, nSelf), limits);
+                dagknight::Result res;
+                if (!r.fOutOfWindow) res = rule->Run(vBlocks, std::vector<int>(1, nSelf), limits);
                 r.nStatus = res.status;
                 r.strError = res.strError;
                 {
@@ -307,18 +319,20 @@ public:
         r.hashCurrentParent = it.hashCurrent;
         r.strCurrentSource = it.fAnchor ? "anchor" : "primary_parent";
         r.fAgree = r.nStatus == dagknight::OK && r.hashDKParent == r.hashCurrentParent;
-        if (r.nStatus != dagknight::OK)
+        if (r.nStatus != dagknight::OK && !r.fOutOfWindow && !fAbort.load())
             printf("dagknight-shadow: block %s height %d aborted: %s %s (%.2f ms)\n", Short(it.hash).c_str(),
                    it.nHeight, dagknight::StatusName((dagknight::Status)r.nStatus), r.strError.c_str(), r.dMs);
 
+        bool fDisagree;
+        {
         std::lock_guard<std::mutex> lk(mtx);
         stats.nProcessed++;
         stats.nStoreSize = (int)store.size();
         if (r.nParents == 1) stats.nSingleParent++;
-        Count(r.nStatus);
+        Count(r);
         if (r.nStatus == dagknight::OK)
             stats.nMaxTopRank = std::max(stats.nMaxTopRank, r.nTopRank);
-        Tally(it.hash, it.nHeight, r);
+        fDisagree = Tally(r);
         stats.nMaxWindow = std::max(stats.nMaxWindow, r.nWindow);
         if (r.nParents > 1) blockMs.Add(r.dMs);
         if (!results.count(it.hash)) resultOrder.push_back(it.hash);
@@ -328,6 +342,11 @@ public:
             results.erase(resultOrder.front());
             resultOrder.pop_front();
         }
+        }
+        if (fDisagree)
+            printf("dagknight-shadow: disagree block %s height %d rule %s current %s (%s) rank %d window %d %.2f ms\n",
+                   Short(it.hash).c_str(), it.nHeight, Short(r.hashDKParent).c_str(), Short(r.hashCurrentParent).c_str(),
+                   r.strCurrentSource.c_str(), r.nTopRank, r.nWindow, r.dMs);
     }
 
     void ProcessVirtual()
@@ -371,6 +390,9 @@ public:
             }
         }
         const double dMs = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        bool fLog = false;
+        uint256 hashCur;
+        {
         std::lock_guard<std::mutex> lk(mtx);
         stats.nVirtualRuns++;
         stats.nVirtualStatus = nStatus;
@@ -381,7 +403,7 @@ public:
         if (nStatus != dagknight::OK) { stats.nVirtualAborted++; return; }
         stats.hashVirtual = hashDK;
         if (hashBest == 0) { stats.nVirtualSkipped++; return; }
-        const uint256 hashCur = hashBest;
+        hashCur = hashBest;
         stats.hashVirtualCurrent = hashCur;
         stats.fVirtualAgree = hashCur == hashDK;
         if (stats.fVirtualAgree) stats.nVirtualAgree++;
@@ -393,10 +415,13 @@ public:
             {
                 hashLastLogged = hashDK;
                 hashLastLoggedCur = hashCur;
-                printf("dagknight-shadow: disagree virtual rule %s current %s candidates %d rank %d %.2f ms\n",
-                          Short(hashDK).c_str(), Short(hashCur).c_str(), (int)tips.size(), nRank, dMs);
+                fLog = true;
             }
         }
+        }
+        if (fLog)
+            printf("dagknight-shadow: disagree virtual rule %s current %s candidates %d rank %d %.2f ms\n",
+                   Short(hashDK).c_str(), Short(hashCur).c_str(), (int)tips.size(), nRank, dMs);
     }
 
     void Loop()
@@ -429,13 +454,18 @@ public:
     }
 };
 
-Shadow* g_shadow = NULL;
+std::atomic<Shadow*> g_shadow{NULL};
 
 void* ShadowThread(void* p)
 {
     RenameThread("innova-dkshadow");
+    // lowest priority for this thread only; validation keeps the CPU
 #if defined(__linux__)
-    setpriority(PRIO_PROCESS, 0, 19);  // this thread only on Linux; validation keeps the CPU
+    setpriority(PRIO_PROCESS, 0, 19);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#elif defined(WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
 #endif
     static_cast<Shadow*>(p)->Loop();
     return NULL;
@@ -459,6 +489,7 @@ bool StartDAGKnightShadow(std::string& strError)
     s->limits.nTimeoutMs = nTimeout;
     s->limits.nMaxBytes = (size_t)nMaxMB << 20;
     s->limits.fOpt = true;
+    s->limits.pfAbort = &s->fAbort;
     s->stats.fEnabled = true;
     s->stats.strRule = strRule;
     s->stats.nStartHeight = GetDAGKnightShadowHeight();
@@ -469,7 +500,12 @@ bool StartDAGKnightShadow(std::string& strError)
     pthread_attr_setstacksize(&attr, (size_t)64 << 20);  // colouring recursion follows the selected chain
     const int rc = pthread_create(&s->thread, &attr, ShadowThread, s);
     pthread_attr_destroy(&attr);
-    if (rc != 0) { delete s; strError = "cannot start the DAGKnight shadow thread"; return false; }
+    if (rc != 0)
+    {
+        delete s;
+        printf("dagknight-shadow: cannot start the worker thread, shadow disabled\n");
+        return true;
+    }
     s->fRunning = true;
     s->stats.fRunning = true;
     g_shadow = s;
@@ -534,10 +570,18 @@ void StopDAGKnightShadow()
         s->fStop = true;
         s->stats.fRunning = false;
     }
+    s->fAbort = true;
     s->cv.notify_all();
     pthread_join(s->thread, NULL);
+    // Not freed: a validation or RPC thread may still hold the pointer. Callers see fStop.
+    std::lock_guard<std::mutex> lk(s->mtx);
+    s->queue.clear();
+    s->results.clear();
+    s->resultOrder.clear();
+    s->store.clear();
+    s->pendingChildren.clear();
+    s->rule.reset();
     g_shadow = NULL;
-    delete s;
 }
 
 void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<uint256>& vParents)
@@ -550,6 +594,7 @@ void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<
     if (!fAnchor) hashCurrent = vParents[0];
     {
         std::lock_guard<std::mutex> lk(s->mtx);
+        if (s->fStop) return;
         if ((int)s->queue.size() >= DK_SHADOW_QUEUE_MAX)
         {
             s->queue.pop_front();
@@ -571,7 +616,7 @@ void DAGKnightShadowOnBestTip(const uint256& hash)
     if (!s) return;
     {
         std::lock_guard<std::mutex> lk(s->mtx);
-        if (s->hashBest == hash) return;
+        if (s->fStop || s->hashBest == hash) return;
         s->hashBest = hash;
         s->fVirtualDirty = true;
     }

@@ -20,7 +20,7 @@ static const int DK_SHADOW_ZONE_MAX = 256;          // virtual candidates: npast
 static const int DK_SHADOW_QUEUE_MAX = 20000;
 static const int DK_SHADOW_RESULTS_MAX = 50000;
 static const int64_t DK_SHADOW_DEFAULT_TIMEOUT_MS = 2000;
-static const int64_t DK_SHADOW_DEFAULT_MAX_MB = 256;
+static const int64_t DK_SHADOW_DEFAULT_MAX_MB = 64;
 
 struct CDKShadowBlockResult
 {
@@ -31,6 +31,7 @@ struct CDKShadowBlockResult
     std::string strCurrentSource;
     bool fAgree = false;
     bool fExact = false;         // every window block had a known past size
+    bool fOutOfWindow = false;   // a parent outside the window or store: not compared
     int nParents = 0;
     int nLevels = 0;
     int nTopRank = -1;
@@ -46,7 +47,7 @@ struct CDKShadowStats
     int nStartHeight = 0;
     int64_t nTimeoutMs = 0, nMaxBytes = 0;
     uint64_t nQueued = 0, nProcessed = 0, nSingleParent = 0, nAgree = 0, nDisagree = 0;
-    uint64_t nTimeout = 0, nMemory = 0, nInvalid = 0, nDropped = 0;
+    uint64_t nTimeout = 0, nMemory = 0, nInvalid = 0, nDropped = 0, nOutOfWindow = 0;
     uint64_t nVirtualRuns = 0, nVirtualAgree = 0, nVirtualDisagree = 0, nVirtualSkipped = 0;
     uint64_t nVirtualAborted = 0;
     int nQueueDepth = 0, nStoreSize = 0, nResults = 0, nMaxTopRank = -1, nMaxWindow = 0;

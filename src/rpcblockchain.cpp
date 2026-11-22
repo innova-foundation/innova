@@ -2603,6 +2603,7 @@ static Object DAGKnightShadowToJSON(const CDKShadowBlockResult& r)
     o.push_back(Pair("current_source", r.strCurrentSource));
     o.push_back(Pair("agrees", r.fAgree));
     o.push_back(Pair("exact", r.fExact));
+    o.push_back(Pair("out_of_window", r.fOutOfWindow));
     o.push_back(Pair("parents", r.nParents));
     o.push_back(Pair("levels", r.nLevels));
     o.push_back(Pair("top_rank", r.nTopRank));
@@ -2647,6 +2648,7 @@ Value getdagknightinfo(const Array& params, bool fHelp)
     blocks.push_back(Pair("timeout", (int64_t)st.nTimeout));
     blocks.push_back(Pair("memory", (int64_t)st.nMemory));
     blocks.push_back(Pair("invalid", (int64_t)st.nInvalid));
+    blocks.push_back(Pair("out_of_window", (int64_t)st.nOutOfWindow));
     blocks.push_back(Pair("max_top_rank", st.nMaxTopRank));
     blocks.push_back(Pair("max_window", st.nMaxWindow));
     blocks.push_back(Pair("ms_p50", st.dBlockP50));

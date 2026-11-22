@@ -899,7 +899,7 @@ std::string HelpMessage()
         "  -dagknightshadow        " + _("Run DAGKnight parent selection in shadow mode on a background thread; no consensus effect (default: 1)") + "\n" +
         "  -dagknightshadowrule=<r> " + _("Shadow rule: innova or innova_r5 (default: innova)") + "\n" +
         "  -dagknightshadowtimeout=<ms> " + _("Abort a shadow run after this long (default: 2000)") + "\n" +
-        "  -dagknightshadowmaxmb=<n> " + _("Abort a shadow run above this much memory (default: 256)") + "\n" +
+        "  -dagknightshadowmaxmb=<n> " + _("Abort a shadow run above this much memory (default: 64)") + "\n" +
         "  -regtestkillatdagrecord=<n> " + _("Regtest only: exit inside the Nth DAG link/record batch (crash injection)") + "\n" +
         "  -regtestcnpayeedropundo=<n> " + _("Regtest only: drop the newest <n> CN payee undo records at startup (state too with -regtestcnpayeedropstate)") + "\n" +
         "  -regtestmigration=<n>    " + _("Regtest only: fee-exempt migration activation height") + "\n" +

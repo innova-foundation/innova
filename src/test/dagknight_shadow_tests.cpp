@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <atomic>
 #include <vector>
 
 using namespace dagknight;
@@ -173,6 +174,16 @@ BOOST_AUTO_TEST_CASE(time_and_memory_limits_abort)
     lim.nMaxBytes = 64 << 10;
     r = rule->Run(dags[0].vBlocks, dags[0].vTips, lim);
     BOOST_CHECK_EQUAL(r.status, MEMORY);
+    BOOST_CHECK(r.nPeakBytes > (size_t)(64 << 10));
+
+    std::atomic<bool> fAbort(true);
+    lim.nMaxBytes = (size_t)256 << 20;
+    lim.pfAbort = &fAbort;
+    r = rule->Run(dags[0].vBlocks, dags[0].vTips, lim);
+    BOOST_CHECK_EQUAL(r.status, TIMEOUT);
+    BOOST_CHECK_EQUAL(r.strError, "stopped");
+    BOOST_CHECK(r.dMs < 1000);
+    lim.pfAbort = nullptr;
 
     lim.nMaxBytes = (size_t)256 << 20;
     r = rule->Run(dags[0].vBlocks, dags[0].vTips, lim);
@@ -281,11 +292,25 @@ BOOST_AUTO_TEST_CASE(shadow_service_matches_engine)
     CDKShadowStats st = GetDAGKnightShadowStats();
     BOOST_CHECK(st.fRunning);
     BOOST_CHECK_EQUAL(st.strRule, "innova");
-    BOOST_CHECK_EQUAL(st.nTimeout + st.nMemory + st.nInvalid + st.nDropped, 0U);
+    BOOST_CHECK_EQUAL(st.nTimeout + st.nMemory + st.nInvalid + st.nDropped + st.nOutOfWindow, 0U);
     BOOST_CHECK_EQUAL(st.nAgree + st.nDisagree, st.nProcessed);
     BOOST_CHECK(st.nProcessed >= (uint64_t)nCompared);
     BOOST_CHECK(st.nVirtualRuns > 0);
     BOOST_CHECK(nMulti > 100);
+
+    // parents outside the store are not compared
+    const uint256 hashOrphan(uint256(0xabcdefULL) << 200);
+    DAGKnightShadowOnBlock(hashOrphan, nBase + 90000, {uint256(0x1111ULL) << 200, uint256(0x2222ULL) << 200});
+    BOOST_REQUIRE(DAGKnightShadowWaitIdle(120000));
+    CDKShadowBlockResult ro;
+    BOOST_REQUIRE(GetDAGKnightShadowResult(hashOrphan, ro));
+    BOOST_CHECK(ro.fOutOfWindow);
+    BOOST_CHECK(!ro.fAgree);
+    CDKShadowStats st2 = GetDAGKnightShadowStats();
+    BOOST_CHECK_EQUAL(st2.nOutOfWindow, 1U);
+    BOOST_CHECK_EQUAL(st2.nDisagree, st.nDisagree);
+    BOOST_CHECK_EQUAL(st2.nInvalid, 0U);
+    st = st2;
 
     // below the start height nothing is queued
     const uint64_t nQueued = st.nQueued;

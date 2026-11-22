@@ -4,6 +4,7 @@
 #ifndef INN_DAGKNIGHT_H
 #define INN_DAGKNIGHT_H
 
+#include <atomic>
 #include <memory>
 #include <stddef.h>
 #include <stdint.h>
@@ -37,6 +38,7 @@ struct Limits
     int nKMax = 0;               // 0 = graph size (uncapped: rank <= zone)
     bool fOpt = true;            // value-identical reuse across k
     bool fColourings = false;    // fill Result::vLevelBlues
+    const std::atomic<bool>* pfAbort = nullptr;  // set: the run ends with TIMEOUT "stopped"
 };
 
 enum Status { OK = 0, TIMEOUT, MEMORY, INVALID };

@@ -73,13 +73,15 @@ struct DK
     uint64_t kEvals = 0, colourings = 0, votes = 0;
 
     clk::time_point deadline;
-    size_t maxBytes, peakBytes = 0, umcBytes = 0;
+    size_t maxBytes, peakBytes = 0, umcBytes = 0, kidsBytes = 0, pvBytes = 0;
+    const std::atomic<bool>* pfAbort = nullptr;
     unsigned ticks = 0;
 
     DK(int cap_, int kmax_, const Limits& lim) : cap(cap_), kmax(kmax_)
     {
         W = (cap + 63) / 64;
         maxBytes = lim.nMaxBytes;
+        pfAbort = lim.pfAbort;
         deadline = clk::now() + std::chrono::milliseconds(lim.nTimeoutMs);
         if ((size_t)3 * cap * W * 8 > maxBytes) throw Abort{MEMORY, "graph bitsets"};
         pastB.assign((size_t)cap * W, 0);
@@ -95,8 +97,10 @@ struct DK
 
     size_t Bytes() const
     {
-        return (pastB.size() * 3 + arena.capacity()) * 8 + cols.size() * 64 +
-               (memo.size() + memoL.size() + ncaMemo.size()) * 40 + umcBytes;
+        // 32 bytes per heap block for allocator overhead
+        return (pastB.size() * 3 + arena.capacity()) * 8 + cols.capacity() * sizeof(Col) +
+               (memo.size() + memoL.size() + ncaMemo.size()) * 48 + umcBytes + kidsBytes + pvBytes +
+               prevVote.size() * 64;
     }
     void Check()
     {
@@ -104,6 +108,7 @@ struct DK
         size_t b = Bytes();
         peakBytes = std::max(peakBytes, b);
         if (b > maxBytes) throw Abort{MEMORY, "memory limit"};
+        if (pfAbort && pfAbort->load(std::memory_order_relaxed)) throw Abort{TIMEOUT, "stopped"};
         if (clk::now() > deadline) throw Abort{TIMEOUT, "time limit"};
     }
 
@@ -276,11 +281,17 @@ struct DK
         }
         bool fz = sat && candStable;
         for (int kd : kids) fz = fz && cols[kd].frozen;
+        kidsBytes += kids.capacity() * sizeof(int) + 32;
         cols.push_back({ob, oc, nb, bestB, sat, std::move(kids), fz});
         return (int)cols.size() - 1;
     }
 
     // Alg 6 resumed from the longest unchanged newest-first prefix of the previous vote of r
+    static size_t PvSize(const PrevVote& pv)
+    {
+        return (pv.U.capacity() + pv.C.capacity()) * 8 + pv.order.capacity() * sizeof(int) + pv.sign.capacity() + 128;
+    }
+
     bool umcIncr(int r, const u64* ctx, const std::vector<u64>& U, long e)
     {
         Check();
@@ -319,7 +330,9 @@ struct DK
         }
         long v = e;
         for (int w = 0; w < W; w++) v += pc(pos[w]) - pc(neg[w]) - pc(ctx[w] & ~U[w]);
+        pvBytes -= std::min(pvBytes, PvSize(pv));
         pv.e = e; pv.U = U; pv.C.assign(ctx, ctx + W); pv.order = std::move(us); pv.sign = std::move(sign);
+        pvBytes += PvSize(pv);
         return v >= 0;
     }
 
@@ -347,7 +360,7 @@ struct DK
     }
 
     int lastAcceptK = -1;
-    bool rep_accepts(int g, int k, int r, const u64* G)
+    bool rep_accepts(int g, int k, int r, const u64* G, const u64* M)
     {
         lastAcceptK = -1;
         kEvals++;
@@ -375,11 +388,11 @@ struct DK
         sb(U.data(), r);
         if (n4)
         {
-            // N4: blues not agreeing with r's side leave both U and the context
+            // N4: blues neither agreeing with r's side nor in the side's closure M leave U and the context
             int nn = nca(r, g);
             std::vector<int> us; bitsOf(U.data(), us);
             for (int x : us)
-                if (x != g && nca(x, g) != nn) { U[x >> 6] &= ~(1ULL << (x & 63)); ctx[x >> 6] &= ~(1ULL << (x & 63)); }
+                if (x != g && nca(x, g) != nn && !tb(M, x)) { U[x >> 6] &= ~(1ULL << (x & 63)); ctx[x >> 6] &= ~(1ULL << (x & 63)); }
         }
         long e = isqrtl_(k);
         if (satOpt && cols[ci].frozen)
@@ -404,7 +417,7 @@ struct DK
                 if (ent.r == r && ent.e == e && ent.U == U && ent.C == ctx) return ent.res;
             bool res = satOpt ? umcIncr(r, ctx.data(), U, e) : umc(ctx.data(), U.data(), e);
             vec.push_back({r, e, U, ctx, res});
-            umcBytes += (size_t)W * 16 + 64;
+            umcBytes += (size_t)W * 16 + 160;
             return res;
         }
         return umc(ctx.data(), U.data(), e);
@@ -487,7 +500,7 @@ struct DK
         std::sort(tips.begin(), tips.end());
         tips.erase(std::unique(tips.begin(), tips.end()), tips.end());
         if (tips.size() == 1) return tips[0];
-        memoL.clear(); umcMemo.clear(); prevVote.clear(); umcBytes = 0;
+        memoL.clear(); umcMemo.clear(); prevVote.clear(); umcBytes = 0; pvBytes = 0;
         std::vector<u64> G(W, 0);
         for (int t : tips) { const u64* p = past(t); for (int w = 0; w < W; w++) G[w] |= p[w]; sb(G.data(), t); }
         std::vector<int> P = tips;
@@ -495,6 +508,7 @@ struct DK
         {
             int g = lcca(P);
             prevVote.clear();
+            pvBytes = 0;
             std::vector<int> keys;
             std::vector<std::vector<int>> grp;
             for (int t : P)
@@ -511,6 +525,14 @@ struct DK
             const u64* fg = fut(g);
             for (int t : tips) if (tb(fg, t)) zt.push_back(t);
             std::vector<std::vector<int>> R(keys.size());
+            std::vector<std::vector<u64>> MS(keys.size(), std::vector<u64>(W, 0));
+            for (size_t i = 0; i < keys.size(); i++)
+                for (int t : grp[i])
+                {
+                    const u64* p = past(t);
+                    for (int w = 0; w < W; w++) MS[i][w] |= p[w];
+                    sb(MS[i].data(), t);
+                }
             for (size_t i = 0; i < keys.size(); i++) reps(g, zt, grp[i], keys[i], G.data(), R[i]);
             int k = 0;
             std::vector<int> win;
@@ -529,7 +551,7 @@ struct DK
                         if (ak >= 0) acc = k >= ak;
                         else
                         {
-                            acc = rep_accepts(g, k, R[i][j], G.data());
+                            acc = rep_accepts(g, k, R[i][j], G.data(), MS[i].data());
                             if (satOpt && lastAcceptK >= 0) ak = lastAcceptK;
                         }
                         if (ak < 0) allKnown = false;
@@ -579,9 +601,11 @@ public:
             return res;
         }
         int kmax = limits.nKMax > 0 ? std::min(limits.nKMax, MAX_GRAPH_BLOCKS) : nb;
+        std::unique_ptr<DK> pd;
         try
         {
-            DK d(nb, kmax, limits);
+            pd.reset(new DK(nb, kmax, limits));
+            DK& d = *pd;
             d.satOpt = d.incr = limits.fOpt;
             d.n4 = fN4;
             for (int i = 1; i < nb; i++)
@@ -620,12 +644,14 @@ public:
         }
         catch (const Abort& a)
         {
+            if (pd) res.nPeakBytes = std::max(pd->peakBytes, pd->Bytes());
             res.status = a.status;
             res.strError = a.strWhy;
             res.nSelected = -1;
         }
         catch (const std::bad_alloc&)
         {
+            if (pd) res.nPeakBytes = pd->peakBytes;
             res.status = MEMORY;
             res.strError = "allocation failed";
             res.nSelected = -1;
