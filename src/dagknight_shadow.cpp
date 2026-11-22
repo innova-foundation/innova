@@ -56,6 +56,7 @@ struct Item
     std::vector<uint256> vParents;
     uint256 hashCurrent;     // the node's selected parent, read on the validation thread
     bool fAnchor;
+    uint256 nScore;          // the node's selection score
 };
 
 struct Node
@@ -64,6 +65,7 @@ struct Node
     std::vector<uint256> vParents;
     uint256 hashDKParent;
     int64_t nPast = 0;
+    uint256 nScore;
     bool fSeed = true;
     int nChildren = 0;
 };
@@ -123,6 +125,7 @@ public:
         Node& n = store[it.hash];
         n.nHeight = it.nHeight;
         n.vParents = it.vParents;
+        n.nScore = it.nScore;
         nTop = std::max(nTop, it.nHeight);
         for (const uint256& p : it.vParents)
         {
@@ -187,8 +190,14 @@ public:
             for (const uint256& c : kids[h]) if (--indeg[c] == 0) ready.insert(c);
         }
         if (vOrder.size() != members.size()) return false;
+        // equal |past| ranks by the node's score, then lower hash higher, as the node selects
         std::vector<uint256> sorted(vOrder);
-        std::sort(sorted.begin(), sorted.end());
+        std::sort(sorted.begin(), sorted.end(), [&](const uint256& a, const uint256& b) {
+            const uint256& sa = store[a].nScore; const uint256& sb = store[b].nScore;
+            return sa != sb ? sa < sb : b < a;
+        });
+        std::map<uint256, uint64_t> mapKey;
+        for (size_t i = 0; i < sorted.size(); i++) mapKey[sorted[i]] = (uint64_t)i + 1;
         mapIdx.clear();
         for (size_t i = 0; i < vOrder.size(); i++) mapIdx[vOrder[i]] = (int)i + 1;
         vBlocks.assign(vOrder.size() + 1, dagknight::Block());
@@ -200,8 +209,7 @@ public:
         {
             const Node& n = store[vOrder[i]];
             dagknight::Block& b = vBlocks[i + 1];
-            // lower hash gets the higher key, matching the node's tie-break; the root sorts below every block
-            b.nKey = (uint64_t)(sorted.end() - std::lower_bound(sorted.begin(), sorted.end(), vOrder[i]));
+            b.nKey = mapKey[vOrder[i]];
             b.nPast = n.nPast - nMinPast + 1;
             if (n.fSeed) fExact = false;
             int nBestPar = -1;
@@ -597,6 +605,16 @@ void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<
     uint256 hashCurrent;
     const bool fAnchor = g_dagManager.GetAnchorSelectedParent(hash, hashCurrent);
     if (!fAnchor) hashCurrent = vParents[0];
+    uint256 nScore;
+    CDAGAnchorRecord rec;
+    CBlockDAGData data;
+    if (g_dagManager.GetAnchorRecord(hash, rec) && rec.nScore != 0) nScore = rec.nScore;
+    else if (g_dagManager.GetDAGData(hash, data) && data.nDAGScore != 0) nScore = data.nDAGScore;
+    else
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hash);
+        if (mi != mapBlockIndex.end() && mi->second) nScore = mi->second->nChainTrust;
+    }
     {
         std::lock_guard<std::mutex> lk(s->mtx);
         if (s->fStop) return;
@@ -605,7 +623,7 @@ void DAGKnightShadowOnBlock(const uint256& hash, int nHeight, const std::vector<
             s->queue.pop_front();
             s->stats.nDropped++;
         }
-        s->queue.push_back(Item{hash, nHeight, vParents, hashCurrent, fAnchor});
+        s->queue.push_back(Item{hash, nHeight, vParents, hashCurrent, fAnchor, nScore});
         s->fVirtualDirty = true;
         s->stats.nQueued++;
         const double us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
