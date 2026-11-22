@@ -347,6 +347,24 @@ void RunAsync(QObject* ctx, Work work, Done done)
     watcher->setFuture(QtConcurrent::run(Pool(), work));
 }
 
+struct CallReply
+{
+    bool fOk = false;
+    QString result;
+    QString error;
+};
+
+// Call() on the pool; done(reply) runs in ctx's thread.
+template <typename Done>
+void CallAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
+{
+    RunAsync(ctx, [method, params]() {
+        CallReply r;
+        r.fOk = Call(method, params, r.result, r.error);
+        return r;
+    }, done);
+}
+
 } // namespace Iv5Rpc
 
 #endif // IV5RPCBRIDGE_H

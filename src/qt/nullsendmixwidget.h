@@ -49,6 +49,9 @@ private:
     void dropUnlockHold();
     void showStatus(bool fOk, const Iv5Rpc::MixSnapshot& snap, const QString& error);
     void refreshSettings();
+    void joinChecked(const QString& key, qint64 nSlot);
+    void showRounds(bool fOk, const QList<Iv5Rpc::MixRoundRow>& rounds,
+                    const QStringList& failures, const QString& error);
     bool applySetting(const QString& name, const QString& value);
     // The listed round whose coordinator and slot are in the join fields, or -1.
     int listedRoundIndex() const;
@@ -67,6 +70,7 @@ private:
     QPushButton *checkProxyButton;
     QLabel *proxyLabel;
     bool fSettingsLoaded;
+    bool fSettingsPending;
     bool fStatusPending;
     bool fStatusAgain;
 

@@ -768,21 +768,22 @@ void ManageNamesPage::onBuildRendezvousValue()
 
     QStringList params;
     params << host << QString::number(port);
-    QString result, error;
-    if (!Iv5Rpc::Call("name_rendezvous_encode", params, result, error))
-    {
-        QMessageBox::critical(this, tr("Rendezvous"), error);
-        return;
-    }
-    QString value;
-    if (!Iv5Rpc::ReadField(result, "value", value) || value.isEmpty())
-    {
-        QMessageBox::critical(this, tr("Rendezvous"),
-                              tr("The node returned no descriptor value."));
-        return;
-    }
-    ui->registerValue->setEnabled(true);
-    ui->registerValue->setPlainText(value);
+    Iv5Rpc::CallAsync(this, "name_rendezvous_encode", params, [this](const Iv5Rpc::CallReply& r) {
+        if (!r.fOk)
+        {
+            QMessageBox::critical(this, tr("Rendezvous"), r.error);
+            return;
+        }
+        QString value;
+        if (!Iv5Rpc::ReadField(r.result, "value", value) || value.isEmpty())
+        {
+            QMessageBox::critical(this, tr("Rendezvous"),
+                                  tr("The node returned no descriptor value."));
+            return;
+        }
+        ui->registerValue->setEnabled(true);
+        ui->registerValue->setPlainText(value);
+    });
 }
 
 // Read a registered name back. The reply never carries an address: a rendezvous
@@ -802,24 +803,25 @@ void ManageNamesPage::onClassifySelectedName()
 
     QStringList params;
     params << name;
-    QString result, error;
-    if (!Iv5Rpc::Call("name_rendezvous", params, result, error))
-    {
-        QMessageBox::critical(this, tr("Rendezvous"), error);
-        return;
-    }
-    QString kind, host, port;
-    Iv5Rpc::ReadField(result, "kind", kind);
-    if (kind != "rendezvous")
-    {
+    Iv5Rpc::CallAsync(this, "name_rendezvous", params, [this, name](const Iv5Rpc::CallReply& r) {
+        if (!r.fOk)
+        {
+            QMessageBox::critical(this, tr("Rendezvous"), r.error);
+            return;
+        }
+        QString kind, host, port;
+        Iv5Rpc::ReadField(r.result, "kind", kind);
+        if (kind != "rendezvous")
+        {
+            QMessageBox::information(this, tr("Rendezvous"),
+                tr("%1 holds a conventional record, not a rendezvous descriptor.").arg(name));
+            return;
+        }
+        Iv5Rpc::ReadField(r.result, "host", host);
+        Iv5Rpc::ReadField(r.result, "port", port);
         QMessageBox::information(this, tr("Rendezvous"),
-            tr("%1 holds a conventional record, not a rendezvous descriptor.").arg(name));
-        return;
-    }
-    Iv5Rpc::ReadField(result, "host", host);
-    Iv5Rpc::ReadField(result, "port", port);
-    QMessageBox::information(this, tr("Rendezvous"),
-        tr("%1 resolves to a Tor rendezvous service.\n\nHost: %2\nPort: %3\n\n"
-           "No address is reported: the service is reached by hostname, so this "
-           "node never learns one.").arg(name, host, port));
+            tr("%1 resolves to a Tor rendezvous service.\n\nHost: %2\nPort: %3\n\n"
+               "No address is reported: the service is reached by hostname, so this "
+               "node never learns one.").arg(name, host, port));
+    });
 }

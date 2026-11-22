@@ -213,7 +213,10 @@ public:
     QString describe(KernelRecord *rec)
     {
         {
-            LOCK(wallet->cs_wallet);
+            TRY_LOCK(cs_main, lockMain);
+            if (!lockMain) return QString("");
+            TRY_LOCK(wallet->cs_wallet, lockWallet);
+            if (!lockWallet) return QString("");
             std::map<uint256, CWalletTx>::iterator mi = wallet->mapWallet.find(rec->hash);
             if(mi != wallet->mapWallet.end())
             {
