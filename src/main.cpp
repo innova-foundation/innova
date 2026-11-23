@@ -17649,6 +17649,20 @@ static bool ReselectBestValidChain(CTxDB& txdb)
     return true; // nothing switchable beats the current tip -> no-op
 }
 
+// A heavier valid tip that never connected leaves the node on a lighter one. Retried at most
+// once a minute.
+bool RetryHeavierTip()
+{
+    static int64_t nLastTry = 0;
+    if (GetTime() - nLastTry < 60)
+        return false;
+    nLastTry = GetTime();
+    CBlockIndex* pBefore = pindexBest;
+    CTxDB txdb;
+    ReselectBestValidChain(txdb);
+    return pindexBest != pBefore;
+}
+
 // pindex first, then every descendant whose flag state an invalidate (unflagged) or a
 // reconsider (flagged) would change. O(N * depth-from-target); fine for an admin RPC.
 static void CollectFailedSubtree(CBlockIndex* pindex, bool fInvalidate, std::vector<CBlockIndex*>& vOut)

@@ -256,6 +256,33 @@ static bool IsPostDAGProofOfStakeIndex(const CBlockIndex* pindex)
     return pindex && pindex->nHeight >= FORK_HEIGHT_DAG && pindex->IsProofOfStake();
 }
 
+static thread_local std::string strCreateNewBlockError;
+static void SetCreateNewBlockError(const std::string& strError) { strCreateNewBlockError = strError; }
+
+std::string GetCreateNewBlockError()
+{
+    return strCreateNewBlockError.empty() ? "block template could not be built, see debug.log"
+                                          : strCreateNewBlockError;
+}
+
+bool MergesetTemplateParentsValid(const CBlock* pblock, const CBlockIndex* pindexPrev)
+{
+    if (!pblock || !pindexPrev || pblock->vtx.empty())
+        return false;
+    const int nHeight = pindexPrev->nHeight + 1;
+    if (!IsMergesetActiveAtHeight(nHeight) || pblock->IsProofOfStake())
+        return true;
+    std::vector<CScript> vScripts;
+    for (const CTxOut& out : pblock->vtx[0].vout)
+        vScripts.push_back(out.scriptPubKey);
+    std::vector<uint256> vParents;
+    std::string strError;
+    if (!ReadDAGParentCommitmentAtHeight(vScripts, nHeight, vParents, strError))
+        return false;
+    LOCK2(cs_main, g_dagManager.cs_dag);
+    return g_dagManager.CheckMergesetParentSet(vParents, nHeight, strError);
+}
+
 // Identity of the finality state a verdict was reached against: the tip it was measured
 // from, plus the anchors that tip implies. The anchors belong in it because installing or
 // replacing epoch state changes every verdict without moving the tip.
@@ -503,6 +530,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int* pnCNPaymentOut,
                        const CScript* pPayoutScript)
 {
+    strCreateNewBlockError.clear();
     bool fRetry = false;
     CBlock* pblock = CreateNewBlockInner(pwallet, fProofOfStake, pFees, pnCNPaymentOut,
                                          pPayoutScript, false, fRetry);
@@ -529,11 +557,34 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
     // and re-checked on every read rather than trusted across the gap.
     CTemplateVerdicts templateVerdicts;
 
+    if (!fProofOfStake && pindexBest && IsMergesetActiveAtHeight(pindexBest->nHeight + 1))
+    {
+        LOCK(cs_main);
+        CBlockIndex* pHeavier = g_dagManager.SelectBestDAGTip();
+        if (pHeavier && pHeavier != pindexBest && !pHeavier->IsInvalid() && BeatsBestTip(pHeavier))
+        {
+            printf("CreateNewBlock: heavier tip %s height %d is not active; retrying the switch\n",
+                   pHeavier->GetBlockHash().ToString().substr(0,20).c_str(), pHeavier->nHeight);
+            RetryHeavierTip();
+        }
+    }
+
     CBlockIndex* pindexPrev;
     {
         LOCK2(cs_main, g_dagManager.cs_dag);
         pindexPrev = g_dagManager.SelectBestDAGTip();
-        if (!fProofOfStake && pindexBest && pindexBest->nHeight + 1 >= FORK_HEIGHT_DAG)
+        // A mergeset template is simulated on the connected state, so it builds on the best tip.
+        if (!fProofOfStake && pindexBest && IsMergesetActiveAtHeight(pindexBest->nHeight + 1) &&
+            !IsPostDAGProofOfStakeIndex(pindexBest))
+        {
+            if (pindexPrev != pindexBest)
+                printf("CreateNewBlock: mergeset template on the best tip height=%d hash=%s, DAG tip %s\n",
+                       pindexBest->nHeight,
+                       pindexBest->GetBlockHash().ToString().substr(0,20).c_str(),
+                       pindexPrev ? pindexPrev->GetBlockHash().ToString().substr(0,20).c_str() : "none");
+            pindexPrev = pindexBest;
+        }
+        else if (!fProofOfStake && pindexBest && pindexBest->nHeight + 1 >= FORK_HEIGHT_DAG)
         {
             CBlockIndex* pindexDAGTip = pindexPrev;
             pindexPrev = SelectBestPoWTemplateParent(pindexPrev, templateVerdicts);
@@ -554,6 +605,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
     if (!pindexPrev)
     {
         printf("CreateNewBlock: ERROR: pindexPrev is NULL\n");
+        SetCreateNewBlockError("no parent block for the template");
         return NULL;
     }
 
@@ -970,7 +1022,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         {
             if (pindexPrev != pindexBest)
             {
-                printf("CreateNewBlock: mergeset templates build on the best tip only\n");
+                SetCreateNewBlockError("the best tip moved while the mergeset template was built");
                 return NULL;
             }
             static const uint256 hashTemplate(0);

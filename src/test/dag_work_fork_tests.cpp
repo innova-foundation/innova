@@ -181,6 +181,32 @@ BOOST_AUTO_TEST_CASE(equal_work_lower_hash_wins)
     BOOST_CHECK(BetterTip(&x, &y) && !BetterTip(&y, &x));
 }
 
+// Below the work fork chain trust ignores merged blocks while the parent-set rule ranks by
+// blue score, so the best tip can rank below a sibling that merged more. A block on the best
+// tip must then drop that sibling, never declare it primary-ranked.
+BOOST_AUTO_TEST_CASE(mergeset_best_tip_below_a_merging_sibling)
+{
+    Dag dag;
+    CBlockIndex* c = dag.Chain(dag.Add(std::vector<uint256>()), 2);
+    CBlockIndex* s = dag.On(c->pprev);
+    nRegtestMergesetHeight = c->nHeight + 1;
+    CBlockIndex* a = dag.On(c);
+    CBlockIndex* b = dag.Merge(c, s);
+    // Pre-work chain trust is parent plus own entropy trust; merged blocks add nothing.
+    b->nChainTrust = c->nChainTrust + b->GetBlockTrust();
+    a->nChainTrust = b->nChainTrust + 1;
+    BOOST_REQUIRE(g_dagManager.ComputeDAGScore(b) > g_dagManager.ComputeDAGScore(a));
+    BOOST_CHECK(BetterTip(a, b));
+
+    std::string strError;
+    std::vector<uint256> vOnBest(1, a->GetBlockHash());
+    BOOST_CHECK(g_dagManager.CheckMergesetParentSet(vOnBest, a->nHeight + 1, strError));
+    BOOST_CHECK(!g_dagManager.CheckMergesetParentSet(Hashes(a, b), a->nHeight + 1, strError));
+    BOOST_CHECK_EQUAL(strError, "selected parent is not the primary parent");
+    BOOST_CHECK(g_dagManager.CheckMergesetParentSet(Hashes(b, a), a->nHeight + 1, strError));
+    BOOST_CHECK(g_dagManager.CheckMergesetParentSet(Hashes(a, s), a->nHeight + 1, strError));
+}
+
 BOOST_AUTO_TEST_CASE(red_merged_block_adds_no_work)
 {
     Dag dag;

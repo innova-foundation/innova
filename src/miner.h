@@ -13,6 +13,11 @@
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake=false, int64_t* pFees = 0,
                        int* pnCNPaymentOut = 0, const CScript* pPayoutScript = 0);
 
+/** Why the last CreateNewBlock on this thread returned NULL. */
+std::string GetCreateNewBlockError();
+/** A cached mergeset template's parent set still passes the parent-set rule. */
+bool MergesetTemplateParentsValid(const CBlock* pblock, const CBlockIndex* pindexPrev);
+
 /** Random sort key for tx selection; dUniform in (0,1). */
 double FeeWeightedSelectionKey(double dFeePerKb, double dUniform);
 

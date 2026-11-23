@@ -476,7 +476,7 @@ Value getworkex(const Array& params, bool fHelp)
             // Create new block
             pblock = CreateNewBlock(pwalletMain);
             if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
+                throw JSONRPCError(RPC_TEMPLATE_ERROR, GetCreateNewBlockError());
             vNewBlock.push_back(pblock);
         }
 
@@ -624,7 +624,7 @@ Value getwork(const Array& params, bool fHelp)
             // Create new block
             pblock = CreateNewBlock(pwalletMain);
             if (!pblock)
-                throw JSONRPCError(RPC_OUT_OF_MEMORY, "Out of memory");
+                throw JSONRPCError(RPC_TEMPLATE_ERROR, GetCreateNewBlockError());
             vNewBlock.push_back(pblock);
 
             // Need to update only after we know CreateNewBlock succeeded
@@ -892,7 +892,8 @@ Value getblocktemplate(const Array& params, bool fHelp)
     static int nCNPaymentIndex = -1;
     static CScript scriptPayoutLast;
     if (pindexPrev != pindexBest || scriptPayout != scriptPayoutLast ||
-        (mempool.GetTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - nStart > 5))
+        (mempool.GetTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - nStart > 5) ||
+        !MergesetTemplateParentsValid(pblock, pindexPrev))
     {
         // Clear pindexPrev so future calls make a new block, despite any failures from here on
         pindexPrev = NULL;
@@ -912,7 +913,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
         pblock = CreateNewBlock(pwalletMain, false, NULL, &nCNPaymentIndex,
                                 scriptPayout.empty() ? NULL : &scriptPayout);
         if (!pblock)
-            throw JSONRPCError(RPC_OUT_OF_MEMORY, "Out of memory");
+            throw JSONRPCError(RPC_TEMPLATE_ERROR, GetCreateNewBlockError());
 
         // Need to update only after we know CreateNewBlock succeeded
         pindexPrev = pindexPrevNew;
