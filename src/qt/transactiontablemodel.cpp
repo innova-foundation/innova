@@ -680,6 +680,8 @@ QVariant TransactionTableModel::data(const QModelIndex &index, int role) const
     case AddressRole:
         return QString::fromStdString(rec->address);
     case LabelRole:
+        return walletModel->getAddressTableModel()->labelForAddressCached(QString::fromStdString(rec->address));
+    case ExportLabelRole:
         return walletModel->getAddressTableModel()->labelForAddress(QString::fromStdString(rec->address));
     case AmountRole:
         return rec->credit + rec->debit;

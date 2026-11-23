@@ -61,6 +61,8 @@ private:
     QPointer<WalletModel> model;
     // A seat derives keys from the IV5 seed for the whole round, and a lock clears it.
     std::unique_ptr<WalletModel::UnlockContext> unlockHold;
+    // Held until the mixprepare reply lands.
+    std::unique_ptr<WalletModel::UnlockContext> prepareHold;
 
     QLabel *serviceLabel;
     QLineEdit *directoriesEdit;

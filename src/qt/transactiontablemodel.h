@@ -55,7 +55,9 @@ public:
         /** Formatted amount, without brackets when unconfirmed */
         FormattedAmountRole,
         /** Transaction status (TransactionRecord::Status) */
-        StatusRole
+        StatusRole,
+        /** Label via the blocking lookup, for export */
+        ExportLabelRole
     };
 
     int rowCount(const QModelIndex &parent) const;

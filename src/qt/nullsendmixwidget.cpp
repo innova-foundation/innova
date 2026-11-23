@@ -264,8 +264,11 @@ NullSendMixWidget::~NullSendMixWidget()
 {
     // The wallet model is gone before the window at exit; a relock through it then
     // would touch freed memory, and the process is ending anyway.
-    if (unlockHold && !model)
+    if (!model)
+    {
         (void)unlockHold.release();
+        (void)prepareHold.release();
+    }
 }
 
 void NullSendMixWidget::setModel(WalletModel *modelIn)
@@ -287,12 +290,16 @@ void NullSendMixWidget::report(const QString& heading, const QString& body)
 
 void NullSendMixWidget::dropUnlockHold()
 {
-    if (!unlockHold)
-        return;
     if (model)
+    {
         unlockHold.reset();
+        prepareHold.reset();
+    }
     else
+    {
         (void)unlockHold.release();
+        (void)prepareHold.release();
+    }
 }
 
 void NullSendMixWidget::onPrepare()
@@ -327,10 +334,13 @@ void NullSendMixWidget::onPrepare()
     }
 
     prepareButton->setEnabled(false);
-    // The unlock is held until the reply lands.
-    std::shared_ptr<WalletModel::UnlockContext> hold(new WalletModel::UnlockContext(ctx));
+    prepareHold.reset(new WalletModel::UnlockContext(ctx));
     Iv5Rpc::CallAsync(this, "mixprepare", QStringList() << denom,
-                      [this, denom, hold](const Iv5Rpc::CallReply& r) {
+                      [this, denom](const Iv5Rpc::CallReply& r) {
+        if (model)
+            prepareHold.reset();
+        else
+            (void)prepareHold.release();
         prepareButton->setEnabled(true);
         if (!r.fOk)
         {
