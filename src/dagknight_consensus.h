@@ -13,12 +13,12 @@
 class CBlockIndex;
 
 // DAGKnight in consensus from height G (GetDAGKnightConsensusHeight). The rule is named once
-// here; a rule change swaps DK_CONSENSUS_RULE and its vectors.
+// here; a rule change swaps DK_CONSENSUS_RULE and its vectors. "innova" = N4 + N10 (spec §19.1).
 #define DK_CONSENSUS_RULE "innova"
 
-static const uint64_t DK_W_MAX = 32768;                // spec §16.9
-static const int DK_CONSENSUS_WINDOW_DEPTH = 192;      // heights below the highest parent in a run
-static const int DK_CONSENSUS_VIRTUAL_TIPS_MAX = 512;
+static const uint64_t DK_W_MAX = 32768;                 // spec §16.9
+static const int DK_Z_MAX = 256;                        // spec §4.1 zone bound, blocks
+static const uint64_t DK_VIRTUAL_W_MAX = DK_W_MAX;      // per virtual run; over it the level is a deep contest
 
 struct CDKSelection
 {
@@ -30,21 +30,36 @@ struct CDKSelection
     double dMs = 0;
 };
 
-// Deterministic, single-threaded: a function of past(parents) only. False with strError when the
-// parent set is out of the window, too large, over the work budget, or not resolvable.
-// Caller holds cs_main.
-bool DAGKnightConsensusSelect(const std::vector<uint256>& vParents, uint64_t nWMax,
-                              CDKSelection& out, std::string& strError);
+enum DKVerdict
+{
+    DK_VALID = 0,
+    DK_INVALID,     // consensus verdict: zone rule, W or the selected parent
+    DK_NO_VERDICT,  // local: missing DAG record or memory; the block is deferred, not flagged or scored
+};
 
-// Validity at nHeight >= G: the primary parent is the DAGKnight selected parent and W <= DK_W_MAX.
-bool CheckDAGKnightConsensusParents(const std::vector<uint256>& vParents, int nHeight,
-                                    std::string& strError);
+// Deterministic, single-threaded: a function of past(parents) only. Caller holds cs_main.
+DKVerdict DAGKnightConsensusSelect(const std::vector<uint256>& vParents, uint64_t nWMax,
+                                   CDKSelection& out, std::string& strError);
+
+// Validity at nHeight >= G: zone rule, W <= DK_W_MAX and the primary parent is the selected parent.
+DKVerdict CheckDAGKnightConsensusParents(const std::vector<uint256>& vParents, int nHeight,
+                                         std::string& strError);
 
 // Fork choice: the DAGKnight virtual over the DAG leaves, from G on.
 bool DAGKnightForkChoiceActive(const CBlockIndex* pindex);
-// NULL when the virtual cannot be resolved (caller falls back to trust order). pExtra is
-// added as a candidate leaf when it has no DAG children.
+// NULL only with no usable leaf. pExtra is added as a candidate leaf when it has no DAG children.
 CBlockIndex* DAGKnightVirtualTip(const CBlockIndex* pExtra = NULL);
 void DAGKnightVirtualInvalidate();
+
+struct CDKVirtualStats
+{
+    int nLeaves = 0;        // candidates after the merge-depth filter
+    int nStaleDropped = 0;  // leaves below it
+    int nDeepContests = 0;
+    int nRuns = 0;
+    uint64_t nW = 0;
+    double dMs = 0;
+};
+CDKVirtualStats GetDAGKnightVirtualStats();
 
 #endif

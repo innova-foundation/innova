@@ -2641,6 +2641,16 @@ Value getdagknightinfo(const Array& params, bool fHelp)
         {
             const CBlockIndex* pv = DAGKnightVirtualTip();
             result.push_back(Pair("consensus_virtual", pv ? pv->GetBlockHash().GetHex() : std::string()));
+            const CDKVirtualStats vs = GetDAGKnightVirtualStats();
+            Object o;
+            o.push_back(Pair("leaves", vs.nLeaves));
+            o.push_back(Pair("stale_dropped", vs.nStaleDropped));
+            o.push_back(Pair("runs", vs.nRuns));
+            o.push_back(Pair("deep_contests", vs.nDeepContests));
+            o.push_back(Pair("w", (int64_t)vs.nW));
+            o.push_back(Pair("ms", vs.dMs));
+            result.push_back(Pair("consensus_virtual_last", o));
+            result.push_back(Pair("tip_is_virtual", pv == pindexBest));
         }
     }
     result.push_back(Pair("timeout_ms", (int64_t)st.nTimeoutMs));
@@ -2721,13 +2731,15 @@ Value getdagknightselection(const Array& params, bool fHelp)
         return o;
     CDKSelection sel;
     std::string strError;
-    const bool fOk = DAGKnightConsensusSelect(vParents, DK_W_MAX, sel, strError);
+    const DKVerdict verdict = DAGKnightConsensusSelect(vParents, DK_W_MAX, sel, strError);
+    const bool fOk = verdict == DK_VALID;
     o.push_back(Pair("ok", fOk));
     if (!fOk)
         o.push_back(Pair("error", strError));
     o.push_back(Pair("primary_parent", vParents[0].GetHex()));
     o.push_back(Pair("selected_parent", sel.hashSelected.GetHex()));
     o.push_back(Pair("agrees", fOk && sel.hashSelected == vParents[0]));
+    o.push_back(Pair("verdict", std::string(verdict == DK_VALID ? "valid" : verdict == DK_INVALID ? "invalid" : "no-verdict")));
     o.push_back(Pair("w", (int64_t)sel.nW));
     o.push_back(Pair("window", sel.nWindow));
     o.push_back(Pair("levels", sel.nLevels));

@@ -793,11 +793,12 @@ BOOST_AUTO_TEST_CASE(both_reorg_sites_still_route_through_the_shared_guard)
     // forwarding call between them.
     BOOST_CHECK_EQUAL(CountOccurrences(strMain, "ApplyReorgFinalityGuard("), 5u);
 
-    // Both sites fail closed on missing state and refuse every non-ALLOW verdict.
+    // Both sites fail closed on missing state and refuse every non-ALLOW verdict;
+    // DAGKnightFollowVirtual refuses every non-ALLOW verdict too.
     BOOST_CHECK_EQUAL(
         CountOccurrences(strMain, "if (verdict == REORG_FINALITY_STATE_MISSING)"), 2u);
     BOOST_CHECK_EQUAL(
-        CountOccurrences(strMain, "if (verdict != REORG_FINALITY_ALLOW)"), 2u);
+        CountOccurrences(strMain, "if (verdict != REORG_FINALITY_ALLOW)"), 3u);
 
     // The fork point's height is never compared against an anchor, anywhere.
     BOOST_CHECK_EQUAL(CountOccurrences(strMain, "nForkHeight >= nFinalCur"), 0u);
@@ -805,7 +806,7 @@ BOOST_AUTO_TEST_CASE(both_reorg_sites_still_route_through_the_shared_guard)
 
     // Selection sites read the verdict through BestChainSwitchVerdict, which must stay
     // persistence-free.
-    BOOST_CHECK_EQUAL(CountOccurrences(strMain, "BestChainSwitchVerdict("), 4u);
+    BOOST_CHECK_EQUAL(CountOccurrences(strMain, "BestChainSwitchVerdict("), 5u);
     const size_t nSwitch = strMain.find("ReorgFinalityVerdict BestChainSwitchVerdict(");
     BOOST_REQUIRE(nSwitch != std::string::npos);
     const size_t nSwitchEnd = strMain.find("\n}\n", nSwitch);

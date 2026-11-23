@@ -70,7 +70,7 @@ public:
                        const Limits& limits) const = 0;
 };
 
-// "innova": spec §15-16 (paper Alg 2-6 with N1-N4); "innova_r5": N1-N3. NULL for an unknown name.
+// "innova": spec §19.1 (N1-N4 + N10); "innova_n4b": N1-N4; "innova_r5": N1-N3. NULL for an unknown name.
 std::unique_ptr<IRule> MakeRule(const std::string& strName);
 
 } // namespace dagknight

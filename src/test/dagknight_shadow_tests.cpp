@@ -137,9 +137,15 @@ BOOST_AUTO_TEST_CASE(innova_matches_reference_vectors)
     Differential("innova", "dagknight_innova", true);
 }
 
-BOOST_AUTO_TEST_CASE(innova_wide_dags_match_reference_vectors)
+BOOST_AUTO_TEST_CASE(innova_n4b_matches_reference_vectors)
 {
-    Differential("innova", "dagknight_innova_wide", true);
+    Differential("innova_n4b", "dagknight_innova_n4b", false);
+    Differential("innova_n4b", "dagknight_innova_n4b", true);
+}
+
+BOOST_AUTO_TEST_CASE(innova_n4b_wide_dags_match_reference_vectors)
+{
+    Differential("innova_n4b", "dagknight_innova_n4b_wide", true);
 }
 
 BOOST_AUTO_TEST_CASE(innova_r5_matches_reference_vectors)
@@ -153,6 +159,8 @@ BOOST_AUTO_TEST_CASE(rule_names)
     BOOST_CHECK(MakeRule("innova"));
     BOOST_CHECK_EQUAL(std::string(MakeRule("innova")->Name()), "innova");
     BOOST_CHECK_EQUAL(std::string(MakeRule("innova_r5")->Name()), "innova_r5");
+    BOOST_CHECK_EQUAL(std::string(MakeRule("innova_n4b")->Name()), "innova_n4b");
+    BOOST_CHECK_EQUAL(std::string(MakeRule("innova_n10")->Name()), "innova");
     BOOST_CHECK(!MakeRule("paper"));
     BOOST_CHECK(!MakeRule(""));
 }

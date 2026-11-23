@@ -898,7 +898,7 @@ std::string HelpMessage()
         "  -regtestdagknightshadowheight=<n> " + _("Regtest only: first height the DAGKnight shadow runs at (default: DAG height)") + "\n" +
         "  -regtestdagknightconsensus=<n> " + _("Regtest only: DAGKnight parent selection and fork choice in consensus from this height (default: unset)") + "\n" +
         "  -dagknightshadow        " + _("Run DAGKnight parent selection in shadow mode on a background thread; no consensus effect (default: 1)") + "\n" +
-        "  -dagknightshadowrule=<r> " + _("Shadow rule: innova or innova_r5 (default: innova)") + "\n" +
+        "  -dagknightshadowrule=<r> " + _("Shadow rule: innova (N4 + N10), innova_n4b or innova_r5 (default: innova)") + "\n" +
         "  -dagknightshadowtimeout=<ms> " + _("Abort a shadow run after this long (default: 2000)") + "\n" +
         "  -dagknightshadowmaxmb=<n> " + _("Abort a shadow run above this much memory (default: 64)") + "\n" +
         "  -regtestkillatdagrecord=<n> " + _("Regtest only: exit inside the Nth DAG link/record batch (crash injection)") + "\n" +
@@ -3339,6 +3339,12 @@ bool AppInit2()
     // Links loaded during LoadBlockIndex() in txdb-leveldb.cpp
     if (!RestoreDAGStateAtStartup())
         return false;
+    {
+        LOCK(cs_main);
+        CTxDB txdbDK;
+        if (!DAGKnightFollowVirtual(txdbDK))
+            printf("DAGKnight virtual switch at startup deferred\n");
+    }
 
     // ------------------------------------------------------------------------------------------------
     // Epoch-state upgrade-safety guard (fail-closed). A binary that ACTIVATES the deterministic epoch

@@ -23,6 +23,8 @@ namespace {
 
 struct VecDag
 {
+    long nId = 0;
+    int nKMax = 0;
     std::vector<Block> vBlocks;
     std::vector<int> vTips;
 };
@@ -36,9 +38,8 @@ std::vector<VecDag> ReadDags(const std::string& strName, size_t nMax)
     while (out.size() < nMax && f >> tok)
     {
         VecDag d;
-        long nId;
-        int nMode, nKMax, nb;
-        f >> nId >> nMode >> nKMax >> nb;
+        int nMode, nb;
+        f >> d.nId >> nMode >> d.nKMax >> nb;
         d.vBlocks.resize(nb);
         for (int i = 1; i < nb; i++)
         {
@@ -86,7 +87,7 @@ BOOST_AUTO_TEST_CASE(work_budget_boundary)
     std::unique_ptr<IRule> rule = MakeRule(DK_CONSENSUS_RULE);
     BOOST_REQUIRE(rule);
     int nChecked = 0;
-    for (const VecDag& d : ReadDags("dagknight_innova_wide.dag", 40))
+    for (const VecDag& d : ReadDags("dagknight_innova_n4b_wide.dag", 40))
     {
         if (d.vTips.size() < 2) continue;
         const Result r0 = rule->Run(d.vBlocks, d.vTips, Consensus(0));
@@ -114,7 +115,7 @@ BOOST_AUTO_TEST_CASE(work_budget_independent_of_search)
     // W counts the accepting k of each level, so the k-skipping search and the plain linear
     // scan give the same W and the same winner.
     std::unique_ptr<IRule> rule = MakeRule(DK_CONSENSUS_RULE);
-    for (const VecDag& d : ReadDags("dagknight_innova_wide.dag", 12))
+    for (const VecDag& d : ReadDags("dagknight_innova_n4b_wide.dag", 12))
     {
         if (d.vTips.size() < 2) continue;
         const Result r0 = rule->Run(d.vBlocks, d.vTips, Consensus(0));
@@ -146,12 +147,96 @@ BOOST_AUTO_TEST_CASE(over_budget_never_times_out)
 {
     // A consensus run has no time limit: the verdict is W alone.
     std::unique_ptr<IRule> rule = MakeRule(DK_CONSENSUS_RULE);
-    for (const VecDag& d : ReadDags("dagknight_innova_wide.dag", 6))
+    for (const VecDag& d : ReadDags("dagknight_innova_n4b_wide.dag", 6))
     {
         const Result r = rule->Run(d.vBlocks, d.vTips, Consensus(1));
         BOOST_CHECK(r.status == OK || r.status == BUDGET);
     }
     BOOST_CHECK_EQUAL(std::string(StatusName(BUDGET)), "budget");
+}
+
+// dk-spec reference W vectors (proto/wvec.py): per block W of its own run with every earlier
+// selected parent forced, the boundary W - 1 over budget and W within it, and W of the tips.
+void CheckWVectors(const std::string& strRule, const std::string& strBase, int& nCompared, int& nPositive)
+{
+    std::unique_ptr<IRule> rule = MakeRule(strRule);
+    BOOST_REQUIRE(rule);
+    std::ifstream fw((std::string(BOOST_PP_STRINGIZE(TEST_DATA_DIR)) + "/" + strBase + ".w").c_str());
+    BOOST_REQUIRE(fw.good());
+    for (const VecDag& d : ReadDags(strBase + ".dag", 1000000))
+    {
+        Limits lim = Consensus(0);
+        lim.nKMax = d.nKMax;
+        const Result r0 = rule->Run(d.vBlocks, d.vTips, lim);
+        BOOST_REQUIRE_EQUAL(r0.status, OK);
+        const VecDag f = Forced(d, r0);
+        std::string tok;
+        long nId;
+        fw >> tok >> nId;
+        BOOST_REQUIRE_EQUAL(tok, "R");
+        BOOST_REQUIRE_EQUAL(nId, d.nId);
+        for (size_t b = 1; b < d.vBlocks.size(); b++)
+        {
+            int bb;
+            unsigned long long w;
+            fw >> tok >> bb >> w;
+            std::vector<Block> sub(f.vBlocks.begin(), f.vBlocks.begin() + b + 1);
+            sub[b].nSelectedParent = -1;
+            const Result r = rule->Run(sub, std::vector<int>(1, (int)b), lim);
+            BOOST_CHECK_EQUAL(r.status, OK);
+            BOOST_CHECK_EQUAL(r.nW, w);
+            nCompared++;
+            if (w > 1)
+            {
+                nPositive++;
+                Limits l2 = lim;
+                l2.nWMax = w - 1;
+                BOOST_CHECK_EQUAL(rule->Run(sub, std::vector<int>(1, (int)b), l2).status, BUDGET);
+                l2.nWMax = w;
+                const Result ra = rule->Run(sub, std::vector<int>(1, (int)b), l2);
+                BOOST_CHECK_EQUAL(ra.status, OK);
+                BOOST_CHECK_EQUAL(ra.vSelectedParent[b], r.vSelectedParent[b]);
+            }
+        }
+        unsigned long long wv;
+        fw >> tok >> wv;
+        BOOST_CHECK_EQUAL(rule->Run(f.vBlocks, f.vTips, lim).nW, wv);
+        nCompared++;
+    }
+}
+
+BOOST_AUTO_TEST_CASE(w_matches_reference_vectors)
+{
+    int nCompared = 0, nPositive = 0;
+    CheckWVectors(DK_CONSENSUS_RULE, "dagknight_w_innova_14000000", nCompared, nPositive);
+    BOOST_CHECK_EQUAL(nCompared, 3203);
+    nCompared = nPositive = 0;
+    CheckWVectors("innova_n4b", "dagknight_w_innova_n4b_14000000", nCompared, nPositive);
+    BOOST_CHECK_EQUAL(nCompared, 3203);
+    nCompared = nPositive = 0;
+    CheckWVectors(DK_CONSENSUS_RULE, "dagknight_w_innova_worst_val_256_bal2_21_m2", nCompared, nPositive);
+    CheckWVectors(DK_CONSENSUS_RULE, "dagknight_w_innova_worst_val_256_bal3_21_m2", nCompared, nPositive);
+    CheckWVectors(DK_CONSENSUS_RULE, "dagknight_w_innova_worst_virt_256_rand_21_m2", nCompared, nPositive);
+    BOOST_CHECK_EQUAL(nCompared, 3 * 256);
+}
+
+BOOST_AUTO_TEST_CASE(fast_path_matches_plain_on_worst_shapes)
+{
+    // the consensus run (fast path, single thread) gives the plain scan's selected parent and W
+    std::unique_ptr<IRule> rule = MakeRule(DK_CONSENSUS_RULE);
+    for (const char* name : {"dagknight_w_innova_worst_val_256_bal2_21_m2.dag", "dagknight_w_innova_worst_val_256_bal3_21_m2.dag",
+                             "dagknight_w_innova_worst_virt_256_rand_21_m2.dag"})
+    {
+        const VecDag d = ReadDags(name, 1)[0];
+        const Result r0 = rule->Run(d.vBlocks, d.vTips, Consensus(0));
+        BOOST_REQUIRE_EQUAL(r0.status, OK);
+        const VecDag f = Forced(d, r0);
+        const Result a = rule->Run(f.vBlocks, f.vTips, Consensus(DK_W_MAX, true));
+        const Result b = rule->Run(f.vBlocks, f.vTips, Consensus(DK_W_MAX, false));
+        BOOST_CHECK_EQUAL(a.status, b.status);
+        BOOST_CHECK_EQUAL(a.nSelected, b.nSelected);
+        BOOST_CHECK(a.status != OK || a.nW == b.nW);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(activation_height_placeholder)

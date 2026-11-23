@@ -1354,6 +1354,7 @@ bool BetterTip(const CBlockIndex* a, const CBlockIndex* b);
 bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
 static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;
 bool BeatsBestTip(const CBlockIndex* pindex);
+bool DAGKnightFollowVirtual(CTxDB& txdb);
 uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
 uint256 GetLoadedChainTrust(CBlockIndex* pindex);
 class CTransaction;
