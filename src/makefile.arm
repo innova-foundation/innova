@@ -355,6 +355,9 @@ OBJS= \
     obj/scrypt-arm.o \
     obj/smessage.o \
     obj/dagreach.o \
+    obj/dagknight.o \
+    obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/nyxembed.o \
     obj/nyxext.o \
     obj/nyxgroup.o \
@@ -456,6 +459,9 @@ OBJS= \
     obj/scrypt-arm.o \
     obj/smessage.o \
     obj/dagreach.o \
+    obj/dagknight.o \
+    obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/nyxembed.o \
     obj/nyxext.o \
     obj/nyxgroup.o \

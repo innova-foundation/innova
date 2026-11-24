@@ -469,6 +469,10 @@ HEADERS += src/qt/bitcoingui.h \
     src/finality_note.h \
     src/dag.h \
     src/dagreach.h \
+    src/dagknight.h \
+    src/dagknight_engine.h \
+    src/dagknight_shadow.h \
+    src/dagknight_consensus.h \
     src/dagheaders.h \
     src/mstimestamp.h \
     src/muhash.h \
@@ -733,6 +737,9 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/finality_note.cpp \
     src/dag.cpp \
     src/dagreach.cpp \
+    src/dagknight.cpp \
+    src/dagknight_shadow.cpp \
+    src/dagknight_consensus.cpp \
     src/dagheaders.cpp \
     src/mstimestamp.cpp \
     src/muhash.cpp \

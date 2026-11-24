@@ -160,6 +160,9 @@ OBJS= \
     obj/finality_schedule.o \
     obj/dag.o \
     obj/dagreach.o \
+    obj/dagknight.o \
+    obj/dagknight_shadow.o \
+    obj/dagknight_consensus.o \
     obj/dagheaders.o \
     obj/mstimestamp.o \
     obj/muhash.o \

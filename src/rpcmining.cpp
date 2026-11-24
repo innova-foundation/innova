@@ -13,6 +13,7 @@
 #include "finality.h"
 #include "subsidy.h"
 #include "dag.h"
+#include "dagknight_consensus.h"
 #include "base58.h"
 
 static CCriticalSection cs_getwork;
@@ -1116,6 +1117,126 @@ Value getblocktemplate(const Array& params, bool fHelp)
     result.push_back(Pair("enforce_masternode_payments", bCollateralnodePayments));
 
     return result;
+}
+
+extern thread_local std::vector<uint256> tl_vRegtestTemplateParents;
+
+Value regtestminedagblock(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 2)
+        throw runtime_error(
+            "regtestminedagblock <parent,parent,...> [mode]\n"
+            "Regtest only: mine one PoW block committing exactly these DAG parents (first = primary).\n"
+            "mode: local (default) processes it here; auto puts the DAGKnight selected parent first and drops\n"
+            "parents above it; autorelay does that and relays only; wrong puts another parent first and relays;\n"
+            "relay sends it to every peer without processing it here; both processes it and sends it.\n");
+    if (!fRegTest)
+        throw JSONRPCError(RPC_METHOD_NOT_FOUND, "regtest only");
+    std::vector<uint256> vParents;
+    {
+        std::string str = params[0].get_str();
+        size_t i = 0;
+        while (i < str.size())
+        {
+            size_t j = str.find(',', i);
+            if (j == std::string::npos) j = str.size();
+            uint256 h;
+            h.SetHex(str.substr(i, j - i));
+            vParents.push_back(h);
+            i = j + 1;
+        }
+    }
+    const std::string strMode = params.size() > 1 ? params[1].get_str() : "local";
+    if (vParents.empty())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "no parents");
+    Object o;
+    if ((strMode == "auto" || strMode == "autorelay" || strMode == "wrong") && vParents.size() > 1)
+    {
+        LOCK(cs_main);
+        CDKSelection sel;
+        std::string strError;
+        const DKVerdict v = DAGKnightConsensusSelect(vParents, DK_W_MAX, sel, strError);
+        o.push_back(Pair("select_ms", sel.dMs));
+        o.push_back(Pair("select_w", (int64_t)sel.nW));
+        if (v == DK_VALID)
+        {
+            std::vector<uint256>::iterator it = std::find(vParents.begin(), vParents.end(), sel.hashSelected);
+            if (it != vParents.end()) std::iter_swap(vParents.begin(), it);
+            if (strMode == "wrong")
+                std::iter_swap(vParents.begin(), vParents.begin() + 1);
+            else
+            {
+                // a merge parent must be below the block (existing DAG rule)
+                const int nSelHeight = mapBlockIndex[vParents[0]]->nHeight;
+                std::vector<uint256> vKeep(1, vParents[0]);
+                for (size_t i = 1; i < vParents.size(); i++)
+                    if (mapBlockIndex[vParents[i]]->nHeight <= nSelHeight) vKeep.push_back(vParents[i]);
+                o.push_back(Pair("dropped_higher", (int)(vParents.size() - vKeep.size())));
+                vParents.swap(vKeep);
+                CDKSelection sel2;
+                if (vParents.size() > 1 && DAGKnightConsensusSelect(vParents, DK_W_MAX, sel2, strError) == DK_VALID)
+                {
+                    it = std::find(vParents.begin(), vParents.end(), sel2.hashSelected);
+                    if (it != vParents.end()) std::iter_swap(vParents.begin(), it);
+                    o.push_back(Pair("select_w", (int64_t)sel2.nW));
+                }
+            }
+        }
+        else
+            o.push_back(Pair("select_error", strError));
+    }
+    tl_vRegtestTemplateParents = vParents;
+    CBlock* ptmp = CreateNewBlock(pwalletMain);
+    tl_vRegtestTemplateParents.clear();
+    if (!ptmp)
+        throw JSONRPCError(RPC_MISC_ERROR, "CreateNewBlock failed");
+    std::unique_ptr<CBlock> pblock(ptmp);
+    {
+        LOCK(cs_main);
+        std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(pblock->hashPrevBlock);
+        if (mi == mapBlockIndex.end())
+            throw JSONRPCError(RPC_MISC_ERROR, "primary parent missing");
+        unsigned int nExtraNonce = (unsigned int)GetRand(1 << 30);
+        IncrementExtraNonce(pblock.get(), mi->second, nExtraNonce);
+    }
+    CBigNum bnTarget;
+    bnTarget.SetCompact(pblock->nBits);
+    const uint256 hashTarget = bnTarget.getuint256();
+    while (pblock->GetPoWHash() > hashTarget)
+        ++pblock->nNonce;
+    const uint256 hash = pblock->GetHash();
+    o.push_back(Pair("hash", hash.GetHex()));
+    o.push_back(Pair("primary", vParents[0].GetHex()));
+    o.push_back(Pair("parents", (int)vParents.size()));
+    {
+        CDataStream ssBlock(SER_NETWORK, PROTOCOL_VERSION);
+        ssBlock << *pblock;
+        o.push_back(Pair("hex", HexStr(ssBlock.begin(), ssBlock.end())));
+    }
+    if (strMode == "relay" || strMode == "autorelay" || strMode == "wrong")
+    {
+        LOCK(cs_vNodes);
+        for (CNode* pnode : vNodes)
+            pnode->PushMessage("block", *pblock);
+        o.push_back(Pair("relayed", (int)vNodes.size()));
+        return o;
+    }
+    const int64_t t0 = GetTimeMicros();
+    const bool fAccepted = ProcessBlock(NULL, pblock.get());
+    o.push_back(Pair("accepted", fAccepted));
+    o.push_back(Pair("process_ms", (GetTimeMicros() - t0) / 1000.0));
+    {
+        LOCK(cs_main);
+        o.push_back(Pair("indexed", mapBlockIndex.count(hash) > 0));
+        o.push_back(Pair("best", hashBestChain == hash));
+    }
+    if (strMode == "both" || strMode == "auto")
+    {
+        LOCK(cs_vNodes);
+        for (CNode* pnode : vNodes)
+            pnode->PushMessage("block", *pblock);
+    }
+    return o;
 }
 
 Value submitblock(const Array& params, bool fHelp)

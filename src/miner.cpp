@@ -6,6 +6,8 @@
 
 #include "txdb.h"
 #include "miner.h"
+#include "dagknight_consensus.h"
+#include "dagknight_shadow.h"
 #include "kernel.h"
 #include "collateralnode.h"
 #include "dag.h"
@@ -457,6 +459,14 @@ static CBlockIndex* SelectBestPoWTemplateParent(CBlockIndex* pPreferred,
 {
     CBlockIndex* pBest = NULL;
 
+    // From G the template's primary parent is the DAGKnight virtual (spec §4.3).
+    if (DAGKnightForkChoiceActive(pindexBest))
+    {
+        CBlockIndex* pVirtual = DAGKnightVirtualTip();
+        if (pVirtual && !pVirtual->IsInvalid() && !IsPostDAGProofOfStakeIndex(pVirtual))
+            return pVirtual;
+    }
+
     if (IsBetterPoWTemplateParent(pPreferred, pBest, tv))
         pBest = pPreferred;
 
@@ -547,6 +557,9 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                                   int* pnCNPaymentOut, const CScript* pPayoutScript,
                                   bool fBurnIV5Fees, bool& fRetryBurningFees);
 
+// Regtest RPC only: the next template on this thread commits exactly these DAG parents.
+thread_local std::vector<uint256> tl_vRegtestTemplateParents;
+
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int* pnCNPaymentOut,
                        const CScript* pPayoutScript)
 {
@@ -622,6 +635,11 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             pindexPrev = pindexBest;
         if (!pindexPrev)
             pindexPrev = pindexBest;
+        if (fRegTest && !tl_vRegtestTemplateParents.empty())
+        {
+            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(tl_vRegtestTemplateParents[0]);
+            pindexPrev = mi == mapBlockIndex.end() ? NULL : mi->second;
+        }
     }
     if (!pindexPrev)
     {
@@ -692,9 +710,13 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             vDAGParentsForBlock.push_back(pindexPrev->GetBlockHash());
 
         // Collect merge parents from DAG tips (cs_main for mapBlockIndex access)
+        if (fRegTest && !tl_vRegtestTemplateParents.empty())
+            vDAGParentsForBlock = tl_vRegtestTemplateParents;
+        else
         {
             LOCK2(cs_main, g_dagManager.cs_dag);
             std::vector<uint256> vTips = g_dagManager.GetDAGTips();
+            const bool fDKTemplate = IsDAGKnightConsensusActiveAtHeight(nHeight);
 
             std::vector<std::pair<uint256, uint256>> vTipScores;
             for (const uint256& hashTip : vTips)
@@ -707,7 +729,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 CBlockIndex* pTip = miTip->second;
                 if (pTip->IsInvalid())
                     continue; // a flagged tip keeps its vertex but is never merged
-                if (pTip != pindexBest && BeatsBestTip(pTip))
+                if (!fDKTemplate && pTip != pindexBest && BeatsBestTip(pTip))
                     continue;
                 uint256 nScore = g_dagManager.ComputeDAGScore(pTip);
                 vTipScores.push_back(std::make_pair(nScore, hashTip));
@@ -735,7 +757,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 CBlockIndex* pTip = mi->second;
                 if (pTip->IsInvalid())
                     continue;
-                if (pTip != pindexBest && BeatsBestTip(pTip))
+                if (!fDKTemplate && pTip != pindexBest && BeatsBestTip(pTip))
                     continue;
                 if (pTip->nHeight < pindexPrev->nHeight - DAG_MERGE_DEPTH)
                     continue;
@@ -751,12 +773,24 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 if (DAGMergeBlockedByVerdict(TemplateSwitchVerdict(pTip, templateVerdicts)))
                     continue;
 
+                if (fDKTemplate)
+                {
+                    // keep a leaf only if the set stays valid with the virtual selected; skip it otherwise
+                    vDAGParentsForBlock.push_back(hashTip);
+                    std::string strErr;
+                    if ((IsMergesetActiveAtHeight(nHeight) &&
+                         !g_dagManager.CheckMergesetParentSet(vDAGParentsForBlock, nHeight, strErr)) ||
+                        CheckDAGKnightConsensusParents(vDAGParentsForBlock, nHeight, strErr) != DK_VALID)
+                        vDAGParentsForBlock.pop_back();
+                    continue;
+                }
                 vDAGParentsForBlock.push_back(hashTip);
             }
         }
 
         // Keep the primary parent selected and the mergeset bounded.
-        if (IsMergesetActiveAtHeight(nHeight))
+        if (tl_vRegtestTemplateParents.empty() && !IsDAGKnightConsensusActiveAtHeight(nHeight) &&
+            IsMergesetActiveAtHeight(nHeight))
         {
             std::string strMergesetError;
             while (vDAGParentsForBlock.size() > 1 &&

@@ -37,6 +37,8 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 #include <memory>
 #include <atomic>
 #include "dag.h"
+#include "dagknight_shadow.h"
+#include "dagknight_consensus.h"
 #include "dagheaders.h"
 #include "blockprofile.h"
 #include "privacy_vnext_ffi.h"
@@ -15468,6 +15470,7 @@ static void PublishDurablyCommittedBest(CBlockIndex* pindexCommitted)
     nBestHeight = pindexCommitted->nHeight;
     nBestChainTrust = pindexCommitted->nChainTrust;
     nTimeBestReceived = GetTime();
+    DAGKnightShadowOnBestTip(hashBestChain);
 
     // Every durable tip is reported to the vote producers here, the one place all tip
     // paths publish, so no epoch boundary goes unobserved.
@@ -17564,6 +17567,8 @@ static void MarkFailedSubtree(CBlockIndex* pindex, bool fInvalidate, std::vector
 // best-chain nodes. Used by both invalidateblock (after rollback) and reconsiderblock.
 static bool ReselectBestValidChain(CTxDB& txdb)
 {
+    if (pindexBest && DAGKnightForkChoiceActive(pindexBest))
+        return DAGKnightFollowVirtual(txdb);
     // Every index that beats the tip, heaviest first, with the same tie-break as the
     // DAG tip selection. The first one this node may switch to is taken; a heavier
     // index whose fork lies below the finality anchor is passed over, not attempted.
@@ -17661,6 +17666,67 @@ bool RetryHeavierTip()
     CTxDB txdb;
     ReselectBestValidChain(txdb);
     return pindexBest != pBefore;
+}
+
+// From G the tip is the DAGKnight virtual: after any change to the leaf set, and at startup, switch
+// to it unless the reorg policy or a finality verdict refuses the switch. A block that fails to
+// connect is flagged and the virtual recomputed.
+bool DAGKnightFollowVirtual(CTxDB& txdb)
+{
+    for (int nTry = 0; nTry < 8; nTry++)
+    {
+        if (!pindexBest || !DAGKnightForkChoiceActive(pindexBest))
+            return true;
+        CBlockIndex* pv = DAGKnightVirtualTip();
+        if (!pv || pv == pindexBest)
+            return true;
+        if (!AllowReorgByPolicy(pindexBest, pv))
+            return true;
+        int nForkHeight = 0, nFinalCur = 0, nFinalLatch = 0, nAsOfEpoch = 0;
+        const ReorgFinalityVerdict verdict = BestChainSwitchVerdict(pv, nForkHeight, nFinalCur, nFinalLatch, nAsOfEpoch);
+        if (verdict != REORG_FINALITY_ALLOW)
+        {
+            printf("DAGKnightFollowVirtual() : virtual %s at height %d does not carry the block finalized at "
+                   "height %d (fork %d); staying on %s\n",
+                   pv->GetBlockHash().ToString().substr(0,20).c_str(), pv->nHeight, nFinalCur, nForkHeight,
+                   pindexBest->GetBlockHash().ToString().substr(0,20).c_str());
+            return verdict != REORG_FINALITY_STATE_MISSING;
+        }
+        CBlock block;
+        if (!block.ReadFromDisk(pv))
+            return error("DAGKnightFollowVirtual() : ReadFromDisk failed for %s",
+                         pv->GetBlockHash().ToString().substr(0,20).c_str());
+        bool fPermanentInvalid = false, fPolicyRefused = false;
+        CBlockFailReason failReason;
+        if (block.SetBestChain(txdb, pv, &fPermanentInvalid, &failReason, &fPolicyRefused))
+            continue;
+        if (fPolicyRefused)
+            return true;
+        if (!fPermanentInvalid)
+            return error("DAGKnightFollowVirtual() : switching to %s failed transiently",
+                         pv->GetBlockHash().ToString().substr(0,20).c_str());
+        CBlockIndex* pFailed = pv;
+        if (failReason.hashFailedBlock != 0)
+        {
+            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(failReason.hashFailedBlock);
+            if (mi != mapBlockIndex.end() && mi->second)
+                pFailed = mi->second;
+        }
+        std::vector<CBlockIndex*> vFlagged;
+        MarkFailedSubtree(pFailed, true, vFlagged);
+        if (txdb.TxnBegin())
+        {
+            bool fWritesOK = txdb.WriteBlockFailReason(pFailed->GetBlockHash(), failReason);
+            for (size_t j = 0; j < vFlagged.size(); j++)
+                fWritesOK = txdb.WriteBlockIndex(CDiskBlockIndex(vFlagged[j])) && fWritesOK;
+            if (fWritesOK)
+                txdb.TxnCommit();
+            else
+                txdb.TxnAbort();
+        }
+        DAGKnightVirtualInvalidate();
+    }
+    return true;
 }
 
 // pindex first, then every descendant whose flag state an invalidate (unflagged) or a
@@ -18257,6 +18323,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
                 g_dagManager.ColorBlock(pindexNew);
             }
             nDAGColorMs = GetTimeMillis() - nDAGTimer;
+            DAGKnightShadowOnBlock(hash, pindexNew->nHeight, vDAGParents);
 
             // Use DAG score for best-chain comparison
             uint256 nDAGScore = g_dagManager.ComputeDAGScore(pindexNew);
@@ -18612,6 +18679,9 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
             }
         }
     }
+
+    if (DAGKnightForkChoiceActive(pindexNew) && !DAGKnightFollowVirtual(txdb))
+        printf("AddToBlockIndex() : DAGKnight virtual switch deferred\n");
 
     // Pruning keeps hostile DAG growth bounded under V3; it runs only after a successful
     // boundary crossing.
@@ -19132,6 +19202,18 @@ bool CBlock::AcceptBlock()
             if (!g_dagManager.CheckMergesetParentSet(vDAGParents, nHeight, strMergesetError))
                 return DoS(100, error("AcceptBlock() : %s", strMergesetError.c_str()));
         }
+        if (IsDAGKnightConsensusActiveAtHeight(nHeight))
+        {
+            std::string strDKError;
+            const DKVerdict dkv = CheckDAGKnightConsensusParents(vDAGParents, nHeight, strDKError);
+            if (dkv == DK_INVALID)
+            {
+                DAGKnightNoteRejected(hash);
+                return DoS(100, error("AcceptBlock() : %s", strDKError.c_str()));
+            }
+            if (dkv == DK_NO_VERDICT)
+                return error("AcceptBlock() : %s; deferred", strDKError.c_str());
+        }
     }
 
     // Write block to history file
@@ -19244,6 +19326,12 @@ uint256 GetLoadedChainTrust(CBlockIndex* pindex)
 // Strictly beats the current tip; equal post-fork trust breaks on the lower hash.
 bool BeatsBestTip(const CBlockIndex* pindex)
 {
+    if (DAGKnightForkChoiceActive(pindex))
+    {
+        const CBlockIndex* pVirtual = DAGKnightVirtualTip(pindex);
+        if (pVirtual)
+            return pindex == pVirtual && pindex != pindexBest;
+    }
     if (pindex->nChainTrust != nBestChainTrust || !pindexBest || pindex == pindexBest)
         return pindex->nChainTrust > nBestChainTrust;
     return IsDAGWorkActiveAtHeight(pindex->nHeight) &&
@@ -19802,6 +19890,12 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         return error("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str());
     if (mapOrphanBlocks.count(hash))
         return error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str());
+    if (DAGKnightIsRejected(hash))
+    {
+        if (pfrom)
+            pfrom->Misbehaving(100, "block refused by the DAGKnight check");
+        return error("ProcessBlock() : %s was refused by the DAGKnight check", hash.ToString().substr(0,20).c_str());
+    }
 
     // ppcoin: check proof-of-stake
     // Limited duplicity on stake: prevents block flood attack

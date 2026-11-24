@@ -209,6 +209,7 @@ extern json_spirit::Value startmining(const json_spirit::Array& params, bool fHe
 extern json_spirit::Value stopmining(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getblocktemplate(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value submitblock(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value regtestminedagblock(const json_spirit::Array& params, bool fHelp);
 
 extern json_spirit::Value getnewaddress(const json_spirit::Array& params, bool fHelp); // in rpcwallet.cpp
 extern json_spirit::Value getaccountaddress(const json_spirit::Array& params, bool fHelp);
@@ -305,6 +306,8 @@ extern json_spirit::Value submitfinalitytallyshare(const json_spirit::Array& par
 extern json_spirit::Value submitfinalitytallycert(const json_spirit::Array& params, bool fHelp); // in rpcblockchain.cpp
 extern json_spirit::Value isblockfinalized(const json_spirit::Array& params, bool fHelp); // in rpcblockchain.cpp
 extern json_spirit::Value getdaginfo(const json_spirit::Array& params, bool fHelp);      // in rpcblockchain.cpp
+extern json_spirit::Value getdagknightinfo(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value getdagknightselection(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getdagtips(const json_spirit::Array& params, bool fHelp);      // in rpcblockchain.cpp
 extern json_spirit::Value getdagorder(const json_spirit::Array& params, bool fHelp);     // in rpcblockchain.cpp
 extern json_spirit::Value getepochinfo(const json_spirit::Array& params, bool fHelp);    // in rpcblockchain.cpp

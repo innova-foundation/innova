@@ -704,6 +704,8 @@ extern int nRegtestCNPayeeHeight;
 static const int MAINNET_FORK_5205_HEIGHT = 9438100;
 static const int MAINNET_CN_PAYEE_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 static const int CN_PAYEE_MIN_DEPTH = 100;
+// DAGKnight parent selection and fork choice in consensus (height G). PLACEHOLDER: unset until the rule is GO.
+static const int MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT = PRIVACY_VNEXT_HEIGHT_UNSET;
 
 inline int GetForkHeightCNPayee()
 {
@@ -1354,6 +1356,7 @@ static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;
 bool BeatsBestTip(const CBlockIndex* pindex);
 /** Re-attempt the switch to a heavier valid tip; cs_main held. */
 bool RetryHeavierTip();
+bool DAGKnightFollowVirtual(CTxDB& txdb);
 uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
 uint256 GetLoadedChainTrust(CBlockIndex* pindex);
 class CTransaction;

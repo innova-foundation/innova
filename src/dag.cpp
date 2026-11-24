@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "dag.h"
+#include "dagknight_shadow.h"
 #include "main.h"
 #include "txdb.h"
 #include "finality.h"
@@ -4316,6 +4317,10 @@ uint256 CDAGManager::GetDAGKnightSelectedParent(
         return uint256();
     // Anchor height follows the primary parent.
     std::map<uint256, CBlockIndex*>::const_iterator pmi = mapBlockIndex.find(vParents[0]);
+    // From G the primary parent is the DAGKnight selected parent (checked at acceptance).
+    if (pmi != mapBlockIndex.end() && pmi->second &&
+        IsDAGKnightConsensusActiveAtHeight(pmi->second->nHeight + 1))
+        return vParents[0];
     if (pmi != mapBlockIndex.end() && pmi->second &&
         IsDAGWorkActiveAtHeight(pmi->second->nHeight + 1))
         return GetDAGWorkSelectedParent(vParents);
@@ -5254,6 +5259,24 @@ bool CDAGManager::MigrateAnchorRecords(CTxDB& txdb)
     mapDAGKnightAnchorCache.clear();
     printf("MigrateAnchorRecords: wrote %d anchor records\n", nWritten);
     return true;
+}
+
+bool CDAGManager::GetAnchorSelectedParent(const uint256& hash, uint256& hashOut) const
+{
+    LOCK(cs_dag);
+    std::map<uint256, CDAGAnchorRecord>::const_iterator it = mapAnchorRecords.find(hash);
+    if (it != mapAnchorRecords.end() && it->second.hashSelectedParent != 0)
+    {
+        hashOut = it->second.hashSelectedParent;
+        return true;
+    }
+    std::map<uint256, CDAGKnightAnchorState>::const_iterator sit = mapDAGKnightAnchorCache.find(hash);
+    if (sit != mapDAGKnightAnchorCache.end() && sit->second.hashSelectedParent != 0)
+    {
+        hashOut = sit->second.hashSelectedParent;
+        return true;
+    }
+    return false;
 }
 
 bool CDAGManager::GetAnchorRecord(const uint256& hash, CDAGAnchorRecord& recOut) const

@@ -208,7 +208,7 @@ static int HelpGroup(const string& m)
         {"downloadbootstrap", 2}, {"getspv", 2}, {"spvrescan", 2},
         {"getpeer", 3}, {"getconnection", 3}, {"getaddednode", 3}, {"ping", 3}, {"getnet", 3},
         {"disconnectnode", 3}, {"addnode", 3}, {"setban", 3}, {"listbanned", 3}, {"clearbanned", 3},
-        {"getwork", 4}, {"getblocktemplate", 4}, {"submitblock", 4}, {"setgenerate", 4}, {"startmining", 4},
+        {"getwork", 4}, {"getblocktemplate", 4}, {"submitblock", 4}, {"regtestminedagblock", 4}, {"setgenerate", 4}, {"startmining", 4},
         {"stopmining", 4}, {"getmining", 4}, {"gethashes", 4}, {"getpool", 4},
         {"reservebalance", 5}, {"delegatestake", 5}, {"listcold", 5}, {"getcoldstaking", 5},
         {"revokecoldstaking", 5}, {"getnewstaking", 5}, {"collateralnode", 5},
@@ -402,6 +402,7 @@ static const CRPCCommand vRPCCommands[] =
     { "stopmining",             &stopmining,             true,   true  },
     { "getblocktemplate",       &getblocktemplate,       true,   false },
     { "submitblock",            &submitblock,            false,  false },
+    { "regtestminedagblock",    &regtestminedagblock,    false,  false },
     { "listsinceblock",         &listsinceblock,         false,  false },
     { "dumpprivkey",            &dumpprivkey,            false,  false },
     { "dumpwallet",             &dumpwallet,             true,   false },
@@ -555,6 +556,8 @@ static const CRPCCommand vRPCCommands[] =
 
     /* DAG consensus commands */
     { "getdaginfo",             &getdaginfo,             true,   false },
+    { "getdagknightinfo",       &getdagknightinfo,       true,   false },
+    { "getdagknightselection",  &getdagknightselection,  true,   false },
     { "getdagtips",             &getdagtips,             true,   false },
     { "getdagorder",            &getdagorder,            true,   false },
     { "getepochinfo",           &getepochinfo,           true,   false },
