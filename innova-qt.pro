@@ -469,6 +469,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/dag.h \
     src/dagreach.h \
     src/dagknight.h \
+    src/dagknight_engine.h \
     src/dagknight_shadow.h \
     src/dagknight_consensus.h \
     src/dagheaders.h \
