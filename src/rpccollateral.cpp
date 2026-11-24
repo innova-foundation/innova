@@ -349,6 +349,7 @@ Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
         obj.push_back(Pair("capsules", capsules));
         obj.push_back(Pair("reward_notes", nRewardNotes));
         obj.push_back(Pair("unspent_rewards", ValueFromAmount(nRewards)));
+        obj.push_back(Pair("spendable_rewards", ValueFromAmount(pwalletMain->GetPrivacyVNextSpendableCNRewards())));
     }
     return obj;
 }

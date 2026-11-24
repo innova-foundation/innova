@@ -12098,6 +12098,32 @@ int64_t CWallet::GetPrivacyVNextBalance(uint64_t nAnchorTreeSize) const
     return nTotal;
 }
 
+int64_t CWallet::GetPrivacyVNextSpendableCNRewards() const
+{
+    const uint64_t nAnchorTreeSize = PrivacyVNextSpendAnchorTreeSize();
+    int nSpendHeight = 0;
+    {
+        LOCK(cs_main);
+        nSpendHeight = nBestHeight;
+    }
+    LOCK(cs_shielded);
+    CTxDB txdbLocks("r");
+    int64_t nTotal = 0;
+    for (const CPrivacyVNextWalletNote& note : vPrivacyVNextNotes)
+    {
+        if (note.nOutputIndex != 0 || !mapPrivacyVNextCNReceipts.count(note.txhash))
+            continue;
+        if (!PrivacyVNextNoteIsSpendable(note, nSpendHeight) || note.nLeafIndex >= nAnchorTreeSize)
+            continue;
+        if (IsPrivacyVNextNoteCollateralLocked(note, &txdbLocks) || IsPrivacyVNextNoteHeld(note))
+            continue;
+        if (note.nAmount > (uint64_t)std::numeric_limits<int64_t>::max() - nTotal)
+            return std::numeric_limits<int64_t>::max();
+        nTotal += (int64_t)note.nAmount;
+    }
+    return nTotal;
+}
+
 // Value held against a collateral registration: owned and unspent, but excluded from
 // both spendable and unconfirmed so no total counts it twice.
 int64_t CWallet::GetPrivacyVNextCollateralBalance() const
@@ -15967,6 +15993,21 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
                     continue;
                 vAssigned.push_back(
                     std::make_pair(n, nRunning + vMatches[m].nOutputIndex));
+            }
+        }
+        // A CN reward pays a capsule-derived owner no scan key opens; it is output 0.
+        if (tx.IsCoinBase() && nOutputCount > 0 && mapPrivacyVNextCNReceipts.count(hashTx))
+        {
+            for (size_t n = 0; n < vPrivacyVNextNotes.size(); ++n)
+            {
+                const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[n];
+                if (note.fLeafIndexKnown || note.txhash != hashTx || note.nOutputIndex != 0)
+                    continue;
+                bool fQueued = false;
+                for (size_t a = 0; !fQueued && a < vAssigned.size(); ++a)
+                    fQueued = vAssigned[a].first == n;
+                if (!fQueued)
+                    vAssigned.push_back(std::make_pair(n, nRunning));
             }
         }
         nRunning += nOutputCount;

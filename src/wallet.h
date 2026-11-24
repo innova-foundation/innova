@@ -609,6 +609,8 @@ public:
     // separately.
     int64_t GetPrivacyVNextBalance() const;
     int64_t GetPrivacyVNextBalance(uint64_t nAnchorTreeSize) const;
+    // Unspent CN reward value a spend made now could prove against the current anchor.
+    int64_t GetPrivacyVNextSpendableCNRewards() const;
     int64_t GetPrivacyVNextUnconfirmedBalance() const;
     int64_t GetPrivacyVNextUnconfirmedBalance(uint64_t nAnchorTreeSize) const;
     int64_t GetPrivacyVNextCollateralBalance() const;
