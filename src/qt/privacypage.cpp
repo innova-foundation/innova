@@ -437,7 +437,7 @@ void PrivacyPage::refreshBalances()
     {
         const int unit = model->getOptionsModel()->getDisplayUnit();
         labelTransparentBalance->setText(
-            BitcoinUnits::formatWithUnit(unit, model->getBalance()));
+            BitcoinUnits::formatWithUnit(unit, model->getCachedSpendableBalance()));
     }
 }
 

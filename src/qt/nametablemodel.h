@@ -49,6 +49,8 @@ private:
     QStringList columns;
     NameTablePriv *priv;
     int cachedNumBlocks;
+    bool fRefreshPending = false;
+    bool fRefreshAgain = false;
 
     /** Notify listeners that data changed. */
     void emitDataChanged(int index);

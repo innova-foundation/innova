@@ -228,6 +228,10 @@ void IDAGPage::refresh()
 
     setValue(epochValue, tr("%1 (%2-block interval)").arg(status.epoch).arg(status.epochInterval));
 
+    // A content-sized header re-measures every row on each cell change; size once after the fill.
+    QHeaderView *header = recentBlocksTable->horizontalHeader();
+    header->setSectionResizeMode(QHeaderView::Fixed);
+    recentBlocksTable->setUpdatesEnabled(false);
     recentBlocksTable->setRowCount(status.recentBlocks.size());
     for (int row = 0; row < status.recentBlocks.size(); row++)
     {
@@ -252,9 +256,13 @@ void IDAGPage::refresh()
                     item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
                 recentBlocksTable->setItem(row, column, item);
             }
-            item->setText(cells.at(column));
-            if (column == 1)
+            if (item->text() != cells.at(column))
+                item->setText(cells.at(column));
+            if (column == 1 && item->toolTip() != activity.hash)
                 item->setToolTip(activity.hash);
         }
     }
+    header->setSectionResizeMode(QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(1, QHeaderView::Stretch);
+    recentBlocksTable->setUpdatesEnabled(true);
 }

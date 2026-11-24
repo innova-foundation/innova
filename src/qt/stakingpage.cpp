@@ -585,6 +585,17 @@ void StakingPage::updateFinalityVoteStatus()
                                tr("Finality lane: %1 (%2).").arg(strLane, strStatus));
 }
 
+struct VoteNoteBuild
+{
+    bool fBuilt = false;
+    CWalletTx wtx;
+    int64_t nVoteNote = 0;
+    int64_t nInput = 0;
+    QString strSource;
+    QString strWarning;
+    QString strError;
+};
+
 void StakingPage::onPrepareVoteNoteClicked()
 {
     if (!pwalletMain)
@@ -595,39 +606,61 @@ void StakingPage::onPrepareVoteNoteClicked()
                              tr("Unlock the wallet fully (not for staking only) first."));
         return;
     }
-    CWalletTx wtx;
-    int64_t nVoteNote = 0;
-    std::string strWarning;
-    std::string strError;
-    bool fBuilt = false;
+    if (fVoteNotePending)
+        return;
+    fVoteNotePending = true;
+    btnPrepareVoteNote->setEnabled(false);
+    // The build proves a shield; run it on the pool.
+    Iv5Rpc::RunAsync(this, []() {
+        VoteNoteBuild r;
+        if (fShutdown || !pwalletMain)
+            return r;
+        std::string strWarning, strError;
+        {
+            LOCK2(cs_main, pwalletMain->cs_wallet);
+            const CVoteProvisionState state = pwalletMain->GetVoteProvisionState();
+            r.fBuilt = pwalletMain->BuildVoteProvisionShield(state.strFromAddress, state.nAmount, false,
+                                                             r.wtx, r.nVoteNote, strWarning, strError);
+            if (r.fBuilt)
+            {
+                for (size_t i = 0; i < r.wtx.vin.size(); ++i)
+                {
+                    std::map<uint256, CWalletTx>::const_iterator it =
+                        pwalletMain->mapWallet.find(r.wtx.vin[i].prevout.hash);
+                    if (it == pwalletMain->mapWallet.end() || r.wtx.vin[i].prevout.n >= it->second.vout.size())
+                        continue;
+                    const CTxOut& out = it->second.vout[r.wtx.vin[i].prevout.n];
+                    r.nInput += out.nValue;
+                    CTxDestination dest;
+                    if (i == 0 && ExtractDestination(out.scriptPubKey, dest))
+                        r.strSource = QString::fromStdString(CBitcoinAddress(dest).ToString());
+                }
+            }
+        }
+        r.strWarning = QString::fromStdString(strWarning);
+        r.strError = QString::fromStdString(strError);
+        return r;
+    }, [this](const VoteNoteBuild& r) {
+        fVoteNotePending = false;
+        btnPrepareVoteNote->setEnabled(true);
+        showVoteNote(r);
+    });
+}
+
+void StakingPage::showVoteNote(const VoteNoteBuild& r)
+{
+    if (!pwalletMain)
+        return;
+    if (!r.fBuilt)
     {
-        LOCK2(cs_main, pwalletMain->cs_wallet);
-        const CVoteProvisionState state = pwalletMain->GetVoteProvisionState();
-        fBuilt = pwalletMain->BuildVoteProvisionShield(state.strFromAddress, state.nAmount, false,
-                                                       wtx, nVoteNote, strWarning, strError);
-    }
-    if (!fBuilt)
-    {
-        QMessageBox::warning(this, tr("Prepare voting note"), QString::fromStdString(strError));
+        QMessageBox::warning(this, tr("Prepare voting note"), r.strError);
         return;
     }
-    QString strSource = tr("unknown");
-    int64_t nInput = 0;
-    {
-        LOCK(pwalletMain->cs_wallet);
-        for (size_t i = 0; i < wtx.vin.size(); ++i)
-        {
-            std::map<uint256, CWalletTx>::const_iterator it =
-                pwalletMain->mapWallet.find(wtx.vin[i].prevout.hash);
-            if (it == pwalletMain->mapWallet.end() || wtx.vin[i].prevout.n >= it->second.vout.size())
-                continue;
-            const CTxOut& out = it->second.vout[wtx.vin[i].prevout.n];
-            nInput += out.nValue;
-            CTxDestination dest;
-            if (i == 0 && ExtractDestination(out.scriptPubKey, dest))
-                strSource = QString::fromStdString(CBitcoinAddress(dest).ToString());
-        }
-    }
+    CWalletTx wtx = r.wtx;
+    const int64_t nVoteNote = r.nVoteNote;
+    const int64_t nInput = r.nInput;
+    const QString strSource = r.strSource.isEmpty() ? tr("unknown") : r.strSource;
+    std::string strError;
     int unit = BitcoinUnits::BTC;
     if (model && model->getOptionsModel())
         unit = model->getOptionsModel()->getDisplayUnit();
@@ -637,8 +670,8 @@ void StakingPage::onPrepareVoteNoteClicked()
                          "re-issued every epoch.")
         .arg(BitcoinUnits::formatWithUnit(unit, nInput), strSource,
              BitcoinUnits::formatWithUnit(unit, nVoteNote));
-    if (!strWarning.empty())
-        strText += "\n\n" + QString::fromStdString(strWarning);
+    if (!r.strWarning.isEmpty())
+        strText += "\n\n" + r.strWarning;
     if (QMessageBox::question(this, tr("Prepare voting note"), strText,
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)
         != QMessageBox::Yes)
@@ -652,21 +685,62 @@ void StakingPage::onPrepareVoteNoteClicked()
     updateFinalityVoteStatus();
 }
 
+namespace
+{
+struct StakingBalances
+{
+    qint64 nShielded = 0;
+    qint64 nCold = 0;
+};
+struct ColdReply
+{
+    bool fInfo = false;
+    Iv5Rpc::ColdStakingInfo info;
+    QString infoError;
+    bool fRows = false;
+    QList<Iv5Rpc::ColdUtxo> rows;
+    QString rowsError;
+};
+}
+
 void StakingPage::updateBalances()
 {
     if (!model || !pwalletMain)
         return;
-
-    // cs_main before cs_wallet, the order block connection takes them: the balance
-    // getters lock cs_main, and holding cs_wallet first deadlocks against a sync.
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
+    if (fBalancesPending)
+    {
+        fBalancesAgain = true;
         return;
-    TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
-    if (!lockWallet)
-        return;
+    }
+    fBalancesPending = true;
+    const int mode = stakingTabs->currentIndex();
+    // The shielded and cold getters walk the wallet; read them on the pool.
+    Iv5Rpc::RunAsync(this, [mode]() {
+        StakingBalances r;
+        if (!fShutdown && pwalletMain)
+        {
+            if (mode == 1)
+                r.nShielded = pwalletMain->GetShieldedBalance();
+            else if (mode == 2)
+                r.nCold = pwalletMain->GetColdStakingBalance();
+        }
+        return r;
+    }, [this, mode](const StakingBalances& r) {
+        fBalancesPending = false;
+        if (mode == stakingTabs->currentIndex())
+            applyBalances(mode, r.nShielded, r.nCold);
+        if (fBalancesAgain)
+        {
+            fBalancesAgain = false;
+            updateBalances();
+        }
+    });
+}
 
-    int mode = stakingTabs->currentIndex();
+void StakingPage::applyBalances(int mode, qint64 nShieldedIn, qint64 nColdIn)
+{
+    if (!model)
+        return;
     int unit = BitcoinUnits::BTC;
     if (model->getOptionsModel())
         unit = model->getOptionsModel()->getDisplayUnit();
@@ -682,7 +756,7 @@ void StakingPage::updateBalances()
     }
     case 1: // NullStake
     {
-        int64_t nShielded = pwalletMain->GetShieldedBalance();
+        int64_t nShielded = nShieldedIn;
         int64_t nTransparent = model->getCachedSpendableBalance();
         labelStakingBalance->setText(tr("Shielded Balance: %1")
             .arg(BitcoinUnits::formatWithUnit(unit, nShielded)));
@@ -718,7 +792,7 @@ void StakingPage::updateBalances()
     }
     case 2: // Cold
     {
-        int64_t nCold = pwalletMain->GetColdStakingBalance();
+        int64_t nCold = nColdIn;
         labelStakingBalance->setText(tr("Cold Staking Balance: %1")
             .arg(BitcoinUnits::formatWithUnit(unit, nCold)));
         labelColdBalance->setText(tr("Total Delegated: %1")
@@ -953,15 +1027,41 @@ void StakingPage::onRefreshDelegations()
     if (!model)
         return;
 
+    if (fColdPending)
+    {
+        fColdAgain = true;
+        return;
+    }
+    fColdPending = true;
+    Iv5Rpc::RunAsync(this, []() {
+        ColdReply r;
+        r.fInfo = Iv5Rpc::FetchColdStaking(r.info, r.infoError);
+        r.fRows = Iv5Rpc::FetchColdUtxos(r.rows, r.rowsError);
+        return r;
+    }, [this](const ColdReply& r) {
+        fColdPending = false;
+        showDelegations(r.fInfo, r.info, r.infoError, r.fRows, r.rows, r.rowsError);
+        if (fColdAgain)
+        {
+            fColdAgain = false;
+            onRefreshDelegations();
+        }
+    });
+}
+
+void StakingPage::showDelegations(bool fInfo, const Iv5Rpc::ColdStakingInfo& info,
+                                  const QString& infoError, bool fRows,
+                                  const QList<Iv5Rpc::ColdUtxo>& rows, const QString& error)
+{
+    if (!model)
+        return;
     tableDelegations->setRowCount(0);
 
     int unit = BitcoinUnits::BTC;
     if (model->getOptionsModel())
         unit = model->getOptionsModel()->getDisplayUnit();
 
-    QString error;
-    Iv5Rpc::ColdStakingInfo info;
-    if (Iv5Rpc::FetchColdStaking(info, error))
+    if (fInfo)
     {
         labelColdBalance->setText(tr("Total Delegated: %1")
             .arg(BitcoinUnits::formatWithUnit(unit, (qint64)(info.dBalance * COIN + 0.5))));
@@ -976,11 +1076,10 @@ void StakingPage::onRefreshDelegations()
     }
     else
     {
-        labelColdStatus->setText(tr("getcoldstakinginfo failed: %1").arg(error));
+        labelColdStatus->setText(tr("getcoldstakinginfo failed: %1").arg(infoError));
     }
 
-    QList<Iv5Rpc::ColdUtxo> rows;
-    if (!Iv5Rpc::FetchColdUtxos(rows, error))
+    if (!fRows)
     {
         labelColdStatus->setText(labelColdStatus->text() + "\n" +
                                  tr("listcoldutxos failed: %1").arg(error));

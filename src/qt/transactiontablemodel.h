@@ -3,6 +3,10 @@
 
 #include <QAbstractTableModel>
 #include <QStringList>
+#include <QList>
+#include <QPair>
+
+#include "uint256.h"
 
 class CWallet;
 class TransactionTablePriv;
@@ -51,7 +55,9 @@ public:
         /** Formatted amount, without brackets when unconfirmed */
         FormattedAmountRole,
         /** Transaction status (TransactionRecord::Status) */
-        StatusRole
+        StatusRole,
+        /** Label via the blocking lookup, for export */
+        ExportLabelRole
     };
 
     int rowCount(const QModelIndex &parent) const;
@@ -64,6 +70,11 @@ private:
     WalletModel *walletModel;
     QStringList columns;
     TransactionTablePriv *priv;
+    bool fRefreshPending;
+    bool fRetryScheduled;
+    QList<QPair<uint256, int> > vPending;
+
+    void scheduleRetry();
 
     QString lookupAddress(const std::string &address, bool tooltip) const;
     QVariant addressColor(const TransactionRecord *wtx) const;
@@ -83,6 +94,7 @@ public slots:
     void updateTransaction(const QString &hash, int status);
     void updateConfirmations();
     void updateDisplayUnit();
+    void retryPending();
 
     friend class TransactionTablePriv;
 };

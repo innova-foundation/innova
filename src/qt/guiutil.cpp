@@ -675,7 +675,8 @@ HelpMessageBox::HelpMessageBox(QWidget *parent) :
     uiOptions = tr("UI options") + ":\n" +
         "  -lang=<lang>           " + tr("Set language, for example \"de_DE\" (default: system locale)") + "\n" +
         "  -min                   " + tr("Start minimized") + "\n" +
-        "  -splash                " + tr("Show splash screen on startup (default: 1)") + "\n";
+        "  -splash                " + tr("Show splash screen on startup (default: 1)") + "\n" +
+        "  -guiwatchdog=<ms>      " + tr("Log GUI stalls longer than <ms> with a backtrace (debug)") + "\n";
 
     setWindowTitle(tr("Innova-Qt"));
     setTextFormat(Qt::PlainText);

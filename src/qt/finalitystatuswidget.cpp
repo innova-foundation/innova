@@ -97,6 +97,7 @@ FinalityStatusWidget::FinalityStatusWidget(QWidget *parent) :
     layout->addLayout(buttons);
     layout->addStretch();
 
+    fPending = false;
     pollTimer = new QTimer(this);
     pollTimer->setInterval(kPollIntervalMs);
 
@@ -117,11 +118,34 @@ void FinalityStatusWidget::hideEvent(QHideEvent *event)
     QWidget::hideEvent(event);
 }
 
-void FinalityStatusWidget::refresh()
+namespace
 {
+struct FinalityReply
+{
+    bool fOk = false;
     Iv5Rpc::FinalitySnapshot snap;
     QString error;
-    if (!Iv5Rpc::FetchFinality(snap, error))
+};
+}
+
+void FinalityStatusWidget::refresh()
+{
+    if (fPending)
+        return;
+    fPending = true;
+    Iv5Rpc::RunAsync(this, []() {
+        FinalityReply r;
+        r.fOk = Iv5Rpc::FetchFinality(r.snap, r.error);
+        return r;
+    }, [this](const FinalityReply& r) {
+        fPending = false;
+        showSnapshot(r.fOk, r.snap, r.error);
+    });
+}
+
+void FinalityStatusWidget::showSnapshot(bool fOk, const Iv5Rpc::FinalitySnapshot& snap, const QString& error)
+{
+    if (!fOk)
     {
         labelError->setText(tr("getfinalityinfo failed: %1").arg(error));
         labelError->setVisible(true);

@@ -5,6 +5,7 @@
  * The Bitcoin Developers 2011-2012
  */
 #include "bitcoingui.h"
+#include "iv5rpcbridge.h"
 #include "finality.h"
 #include "smessage.h"
 #include "transactiontablemodel.h"
@@ -1811,21 +1812,35 @@ void BitcoinGUI::backupWallet()
     }
 }
 
+namespace
+{
+struct ConsolidateResult
+{
+    bool fOk = false;
+    QString txid, amount, fee, error;
+};
+}
+
 void BitcoinGUI::consolidateCoins()
 {
     if(!walletModel || !walletModel->getWallet())
         return;
 
+    // AvailableCoins and the send wait on cs_main + cs_wallet; run them off the GUI thread.
     CWallet *wallet = walletModel->getWallet();
-    static const int MAX_CONSOLIDATE_INPUTS = 200;
-    int nCount = 0;
-    {
+    Iv5Rpc::RunAsync(this, [wallet]() {
+        static const int MAX_CONSOLIDATE_INPUTS = 200;
+        if (fShutdown)
+            return 0;
         LOCK2(cs_main, wallet->cs_wallet);
         std::vector<COutput> vCoins;
         wallet->AvailableCoins(vCoins, true);
-        nCount = std::min((int)vCoins.size(), MAX_CONSOLIDATE_INPUTS);
-    }
+        return std::min((int)vCoins.size(), MAX_CONSOLIDATE_INPUTS);
+    }, [this](int nCount) { consolidateConfirm(nCount); });
+}
 
+void BitcoinGUI::consolidateConfirm(int nCount)
+{
     if(nCount < 2)
     {
         QMessageBox::information(this, tr("Consolidate Coins"),
@@ -1839,36 +1854,45 @@ void BitcoinGUI::consolidateCoins()
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    json_spirit::Array params;
-    try
-    {
-        json_spirit::Value result = consolidate(params, false);
-        const json_spirit::Object& obj = result.get_obj();
-        QString txid, amount, fee;
-        for (json_spirit::Object::const_iterator it = obj.begin(); it != obj.end(); ++it)
+    Iv5Rpc::RunAsync(this, []() {
+        ConsolidateResult r;
+        if (fShutdown)
+            return r;
+        json_spirit::Array params;
+        try
         {
-            if (it->name_ == "txid")
-                txid = QString::fromStdString(it->value_.get_str());
-            else if (it->name_ == "amount")
-                amount = QString::fromStdString(json_spirit::write_string(it->value_, false));
-            else if (it->name_ == "fee")
-                fee = QString::fromStdString(json_spirit::write_string(it->value_, false));
+            json_spirit::Value result = consolidate(params, false);
+            const json_spirit::Object& obj = result.get_obj();
+            for (json_spirit::Object::const_iterator it = obj.begin(); it != obj.end(); ++it)
+            {
+                if (it->name_ == "txid")
+                    r.txid = QString::fromStdString(it->value_.get_str());
+                else if (it->name_ == "amount")
+                    r.amount = QString::fromStdString(json_spirit::write_string(it->value_, false));
+                else if (it->name_ == "fee")
+                    r.fee = QString::fromStdString(json_spirit::write_string(it->value_, false));
+            }
+            r.fOk = true;
         }
-        QMessageBox::information(this, tr("Consolidate Coins"),
-            tr("Consolidation transaction sent: %1\namount: %2, fee: %3").arg(txid, amount, fee));
-    }
-    catch (json_spirit::Object& objError)
-    {
-        QString msg = tr("the wallet refused the request without a reason");
-        for (json_spirit::Object::const_iterator it = objError.begin(); it != objError.end(); ++it)
-            if (it->name_ == "message" && it->value_.type() == json_spirit::str_type)
-                msg = QString::fromStdString(it->value_.get_str());
-        QMessageBox::warning(this, tr("Consolidate Coins"), msg);
-    }
-    catch (std::exception& e)
-    {
-        QMessageBox::warning(this, tr("Consolidate Coins"), QString::fromStdString(e.what()));
-    }
+        catch (json_spirit::Object& objError)
+        {
+            r.error = QObject::tr("the wallet refused the request without a reason");
+            for (json_spirit::Object::const_iterator it = objError.begin(); it != objError.end(); ++it)
+                if (it->name_ == "message" && it->value_.type() == json_spirit::str_type)
+                    r.error = QString::fromStdString(it->value_.get_str());
+        }
+        catch (std::exception& e)
+        {
+            r.error = QString::fromStdString(e.what());
+        }
+        return r;
+    }, [this](const ConsolidateResult& r) {
+        if (r.fOk)
+            QMessageBox::information(this, tr("Consolidate Coins"),
+                tr("Consolidation transaction sent: %1\namount: %2, fee: %3").arg(r.txid, r.amount, r.fee));
+        else if (!r.error.isEmpty())
+            QMessageBox::warning(this, tr("Consolidate Coins"), r.error);
+    });
 }
 
 void BitcoinGUI::changePassphrase()

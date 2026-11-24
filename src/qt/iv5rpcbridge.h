@@ -1,9 +1,14 @@
 #ifndef IV5RPCBRIDGE_H
 #define IV5RPCBRIDGE_H
 
+#include <QFutureWatcher>
 #include <QList>
+#include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QtConcurrent/QtConcurrentRun>
+
+class QThreadPool;
 
 // GUI-side access to the v5 RPCs used by the privacy, seed and staking pages.
 // Separate from WalletModel's legacy bridge; the whitelist is the set of reachable verbs.
@@ -319,6 +324,46 @@ QString MaskDetail(int nMask);
 bool MaskDisclosesSender(int nMask);
 bool MaskDisclosesReceiver(int nMask);
 bool MaskDisclosesAmount(int nMask);
+
+// Pool for RPC reads that would otherwise wait on cs_main or cs_wallet in the GUI thread.
+QThreadPool* Pool();
+// Waits for queued reads and refuses new ones; called before the core shuts down.
+void WaitIdle();
+bool Closed();
+
+// Runs work() on the pool and hands its result to done() in ctx's thread. Nothing runs
+// if ctx is gone by then.
+template <typename Work, typename Done>
+void RunAsync(QObject* ctx, Work work, Done done)
+{
+    typedef decltype(work()) Result;
+    if (Closed())
+        return;
+    QFutureWatcher<Result>* watcher = new QFutureWatcher<Result>(ctx);
+    QObject::connect(watcher, &QFutureWatcherBase::finished, ctx, [watcher, done]() {
+        done(watcher->result());
+        watcher->deleteLater();
+    });
+    watcher->setFuture(QtConcurrent::run(Pool(), work));
+}
+
+struct CallReply
+{
+    bool fOk = false;
+    QString result;
+    QString error;
+};
+
+// Call() on the pool; done(reply) runs in ctx's thread.
+template <typename Done>
+void CallAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
+{
+    RunAsync(ctx, [method, params]() {
+        CallReply r;
+        r.fOk = Call(method, params, r.result, r.error);
+        return r;
+    }, done);
+}
 
 } // namespace Iv5Rpc
 

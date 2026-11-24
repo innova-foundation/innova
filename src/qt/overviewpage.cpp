@@ -369,7 +369,7 @@ void OverviewPage::setBalance(qint64 balance, qint64 lockedbalance, qint64 stake
     // Value held in the v2008 privacy pool. Freshly migrated coins are owned but
     // not spendable until the finalized tree reaches the notes holding them, so
     // showing the spendable figure alone loses them with nothing to explain it.
-    const qint64 privatePending = model->getPrivatePendingBalance();
+    const qint64 privatePending = model->getCachedPrivatePendingBalance();
     if (ui->labelShielded)
     {
         QString shieldedText = BitcoinUnits::formatWithUnit(unit, privateBalance);
@@ -386,19 +386,19 @@ void OverviewPage::setBalance(qint64 balance, qint64 lockedbalance, qint64 stake
     }
 
     // Locked against a collateral registration: owned, in neither figure above.
-    const qint64 privateCollateral = model->getPrivateCollateralBalance();
+    const qint64 privateCollateral = model->getCachedPrivateCollateralBalance();
     ui->labelShieldedCollateral->setText(BitcoinUnits::formatWithUnit(unit, privateCollateral));
     ui->labelShieldedCollateral->setVisible(privateCollateral > 0);
     ui->labelShieldedCollateralText->setVisible(privateCollateral > 0);
 
     // Held by z_holdiv5note: owned, in no figure above.
-    const qint64 privateHeld = model->getPrivateHeldBalance();
+    const qint64 privateHeld = model->getCachedPrivateHeldBalance();
     ui->labelShieldedHeld->setText(BitcoinUnits::formatWithUnit(unit, privateHeld));
     ui->labelShieldedHeld->setVisible(privateHeld > 0);
     ui->labelShieldedHeldText->setVisible(privateHeld > 0);
 
     // Received through imported viewing keys: not owned, not in the total.
-    const qint64 privateWatch = model->getPrivateWatchOnlyBalance();
+    const qint64 privateWatch = model->getCachedPrivateWatchOnlyBalance();
     ui->labelShieldedWatch->setText(BitcoinUnits::formatWithUnit(unit, privateWatch));
     ui->labelShieldedWatch->setVisible(privateWatch > 0);
     ui->labelShieldedWatchText->setVisible(privateWatch > 0);
@@ -488,7 +488,8 @@ void OverviewPage::setModel(WalletModel *model)
         ui->listTransactions->setModelColumn(TransactionTableModel::ToAddress);
 
         // Keep up to date with wallet
-        setBalance(model->getUnlockedBalance(), model->getLockedBalance(), model->getStakeAmount(), model->getUnconfirmedBalance(), model->getImmatureBalance(), model->getWatchBalance(), model->getWatchUnconfirmedBalance(), model->getWatchImmatureBalance(), model->getPrivateBalance());
+        setBalance(model->getCachedBalance(), model->getCachedLockedBalance(), model->getCachedStake(), model->getCachedUnconfirmedBalance(), model->getCachedImmatureBalance(), model->getCachedWatchBalance(), model->getCachedWatchUnconfirmedBalance(), model->getCachedWatchImmatureBalance(), model->getCachedPrivateBalance());
+        model->checkBalanceChanged();
         connect(model, SIGNAL(balanceChanged(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)), this, SLOT(setBalance(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)));
 
         // Watch Only

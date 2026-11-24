@@ -20,6 +20,30 @@
 #include <QVBoxLayout>
 
 #include <cmath>
+#include <memory>
+
+namespace
+{
+struct ProxyReply
+{
+    bool fOk = false;
+    Iv5Rpc::MixProxyView proxy;
+    QString error;
+};
+struct SettingsReply
+{
+    bool fOk = false;
+    Iv5Rpc::MixSettingsView settings;
+    QString error;
+};
+struct RoundsReply
+{
+    bool fOk = false;
+    QList<Iv5Rpc::MixRoundRow> rounds;
+    QStringList failures;
+    QString error;
+};
+}
 
 NullSendMixWidget::NullSendMixWidget(QWidget *parent) :
     QWidget(parent)
@@ -80,6 +104,9 @@ NullSendMixWidget::NullSendMixWidget(QWidget *parent) :
     proxyLabel->setWordWrap(true);
     serviceLayout->addWidget(proxyLabel);
     fSettingsLoaded = false;
+    fSettingsPending = false;
+    fStatusPending = false;
+    fStatusAgain = false;
     QLabel *coordHint = new QLabel(tr(
         "Running a round as its coordinator is an operator task: it needs "
         "-mixcoordinatorport, an onion service of its own and a directory, and is started "
@@ -237,8 +264,11 @@ NullSendMixWidget::~NullSendMixWidget()
 {
     // The wallet model is gone before the window at exit; a relock through it then
     // would touch freed memory, and the process is ending anyway.
-    if (unlockHold && !model)
+    if (!model)
+    {
         (void)unlockHold.release();
+        (void)prepareHold.release();
+    }
 }
 
 void NullSendMixWidget::setModel(WalletModel *modelIn)
@@ -260,12 +290,16 @@ void NullSendMixWidget::report(const QString& heading, const QString& body)
 
 void NullSendMixWidget::dropUnlockHold()
 {
-    if (!unlockHold)
-        return;
     if (model)
+    {
         unlockHold.reset();
+        prepareHold.reset();
+    }
     else
+    {
         (void)unlockHold.release();
+        (void)prepareHold.release();
+    }
 }
 
 void NullSendMixWidget::onPrepare()
@@ -300,22 +334,24 @@ void NullSendMixWidget::onPrepare()
     }
 
     prepareButton->setEnabled(false);
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QApplication::processEvents();
-    QString result;
-    QString error;
-    const bool fOk = Iv5Rpc::Call("mixprepare", QStringList() << denom, result, error);
-    QApplication::restoreOverrideCursor();
-    prepareButton->setEnabled(true);
-    if (!fOk)
-    {
-        report(tr("mixprepare %1 failed").arg(denom), error);
-        return;
-    }
-    report(tr("mixprepare %1").arg(denom),
-           tr("transaction %1; the note can join a round once it is deep enough to be "
-              "inside the round's anchor").arg(result));
-    onRefreshNotes();
+    prepareHold.reset(new WalletModel::UnlockContext(ctx));
+    Iv5Rpc::CallAsync(this, "mixprepare", QStringList() << denom,
+                      [this, denom](const Iv5Rpc::CallReply& r) {
+        if (model)
+            prepareHold.reset();
+        else
+            (void)prepareHold.release();
+        prepareButton->setEnabled(true);
+        if (!r.fOk)
+        {
+            report(tr("mixprepare %1 failed").arg(denom), r.error);
+            return;
+        }
+        report(tr("mixprepare %1").arg(denom),
+               tr("transaction %1; the note can join a round once it is deep enough to be "
+                  "inside the round's anchor").arg(r.result));
+        onRefreshNotes();
+    });
 }
 
 void NullSendMixWidget::onRefreshNotes()
@@ -426,23 +462,30 @@ void NullSendMixWidget::onJoin()
 
     // Every exchange goes through the proxy, and a seat whose proxy is down fails only when
     // its first exchange times out.
-    Iv5Rpc::MixProxyView proxy;
-    QString proxyError;
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    const bool fProbed = Iv5Rpc::FetchMixProxy(proxy, proxyError);
-    QApplication::restoreOverrideCursor();
-    if (!fProbed || !proxy.fReady)
-    {
-        const QString why = fProbed ? proxy.strError : proxyError;
-        proxyLabel->setText(tr("Proxy %1 is not ready: %2").arg(proxy.strProxy).arg(why));
-        QMessageBox::warning(this, tr("Join a round"),
-                             tr("The mix proxy %1 (%2) is not ready: %3\n\nEvery exchange of "
-                                "a round goes through it and there is no direct fallback. "
-                                "Start Tor, or set the proxy under Proxy above, then join.")
-                                 .arg(proxy.strProxy).arg(proxy.strSource).arg(why));
-        return;
-    }
+    joinButton->setEnabled(false);
+    Iv5Rpc::RunAsync(this, []() {
+        ProxyReply r;
+        r.fOk = Iv5Rpc::FetchMixProxy(r.proxy, r.error);
+        return r;
+    }, [this, key, nSlot](const ProxyReply& r) {
+        joinButton->setEnabled(true);
+        if (!r.fOk || !r.proxy.fReady)
+        {
+            const QString why = r.fOk ? r.proxy.strError : r.error;
+            proxyLabel->setText(tr("Proxy %1 is not ready: %2").arg(r.proxy.strProxy).arg(why));
+            QMessageBox::warning(this, tr("Join a round"),
+                                 tr("The mix proxy %1 (%2) is not ready: %3\n\nEvery exchange of "
+                                    "a round goes through it and there is no direct fallback. "
+                                    "Start Tor, or set the proxy under Proxy above, then join.")
+                                     .arg(r.proxy.strProxy).arg(r.proxy.strSource).arg(why));
+            return;
+        }
+        joinChecked(key, nSlot);
+    });
+}
 
+void NullSendMixWidget::joinChecked(const QString& key, qint64 nSlot)
+{
     const int nListed = listedRoundIndex();
     const QString noNote = whyNoNote(nListed >= 0 ? vListedRounds.at(nListed).strRound
                                                   : QString());
@@ -475,28 +518,61 @@ void NullSendMixWidget::onJoin()
         }
     }
 
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("mixjoin", QStringList() << key << QString::number(nSlot), result, error))
-    {
-        report(tr("mixjoin failed"), error);
+    Iv5Rpc::CallAsync(this, "mixjoin", QStringList() << key << QString::number(nSlot),
+                      [this, nSlot](const Iv5Rpc::CallReply& r) {
+        if (!r.fOk)
+        {
+            report(tr("mixjoin failed"), r.error);
+            onRefreshStatus();
+            return;
+        }
+        QString runs;
+        Iv5Rpc::ReadField(r.result, "runs", runs);
+        const QDateTime when = QDateTime::fromSecsSinceEpoch(runs.toLongLong());
+        report(tr("mixjoin slot %1").arg(nSlot),
+               tr("seat taken; the round runs from about %1")
+                   .arg(when.toString("yyyy-MM-dd hh:mm:ss")));
         onRefreshStatus();
-        return;
-    }
-    QString runs;
-    Iv5Rpc::ReadField(result, "runs", runs);
-    const QDateTime when = QDateTime::fromSecsSinceEpoch(runs.toLongLong());
-    report(tr("mixjoin slot %1").arg(nSlot),
-           tr("seat taken; the round runs from about %1")
-               .arg(when.toString("yyyy-MM-dd hh:mm:ss")));
-    onRefreshStatus();
+    });
+}
+
+namespace
+{
+struct MixReply
+{
+    bool fOk = false;
+    Iv5Rpc::MixSnapshot snap;
+    QString error;
+};
 }
 
 void NullSendMixWidget::onRefreshStatus()
 {
-    Iv5Rpc::MixSnapshot snap;
-    QString error;
-    if (!Iv5Rpc::FetchMix(snap, error))
+    // mixstatus waits on the wallet; read it off the GUI thread and coalesce repeats.
+    if (fStatusPending)
+    {
+        fStatusAgain = true;
+        return;
+    }
+    fStatusPending = true;
+    Iv5Rpc::RunAsync(this, []() {
+        MixReply r;
+        r.fOk = Iv5Rpc::FetchMix(r.snap, r.error);
+        return r;
+    }, [this](const MixReply& r) {
+        fStatusPending = false;
+        showStatus(r.fOk, r.snap, r.error);
+        if (fStatusAgain)
+        {
+            fStatusAgain = false;
+            onRefreshStatus();
+        }
+    });
+}
+
+void NullSendMixWidget::showStatus(bool fOk, const Iv5Rpc::MixSnapshot& snap, const QString& error)
+{
+    if (!fOk)
     {
         serviceLabel->setText(tr("Could not read the mix service: %1").arg(error));
         return;
@@ -575,27 +651,36 @@ void NullSendMixWidget::onRefreshStatus()
 
 void NullSendMixWidget::refreshSettings()
 {
-    Iv5Rpc::MixSettingsView settings;
-    QString error;
-    if (!Iv5Rpc::FetchMixSettings(settings, error))
-    {
-        proxyLabel->setText(tr("Could not read the mix settings: %1").arg(error));
+    if (fSettingsPending)
         return;
-    }
-    // Filled once, so a poll does not overwrite what the user is typing.
-    if (!fSettingsLoaded)
-    {
-        directoriesEdit->setText(settings.vDirectories.join(", "));
-        proxyEdit->setText(settings.strProxy);
-        fSettingsLoaded = true;
-    }
-    QString text = tr("Proxy in use: %1 (%2).").arg(settings.strProxy)
-                       .arg(settings.strProxySource);
-    if (settings.fRestartRequired)
-        text += " " + tr("Some settings take effect at the next start.");
-    if (!settings.fRunning)
-        text += " " + tr("The mix service is not running.");
-    proxyLabel->setText(text);
+    fSettingsPending = true;
+    Iv5Rpc::RunAsync(this, []() {
+        SettingsReply r;
+        r.fOk = Iv5Rpc::FetchMixSettings(r.settings, r.error);
+        return r;
+    }, [this](const SettingsReply& r) {
+        fSettingsPending = false;
+        if (!r.fOk)
+        {
+            proxyLabel->setText(tr("Could not read the mix settings: %1").arg(r.error));
+            return;
+        }
+        const Iv5Rpc::MixSettingsView& settings = r.settings;
+        // Filled once, so a poll does not overwrite what the user is typing.
+        if (!fSettingsLoaded)
+        {
+            directoriesEdit->setText(settings.vDirectories.join(", "));
+            proxyEdit->setText(settings.strProxy);
+            fSettingsLoaded = true;
+        }
+        QString text = tr("Proxy in use: %1 (%2).").arg(settings.strProxy)
+                           .arg(settings.strProxySource);
+        if (settings.fRestartRequired)
+            text += " " + tr("Some settings take effect at the next start.");
+        if (!settings.fRunning)
+            text += " " + tr("The mix service is not running.");
+        proxyLabel->setText(text);
+    });
 }
 
 bool NullSendMixWidget::applySetting(const QString& name, const QString& value)
@@ -628,41 +713,47 @@ void NullSendMixWidget::onApplyProxy()
 
 void NullSendMixWidget::onCheckProxy()
 {
-    Iv5Rpc::MixProxyView proxy;
-    QString error;
     checkProxyButton->setEnabled(false);
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QApplication::processEvents();
-    const bool fOk = Iv5Rpc::FetchMixProxy(proxy, error);
-    QApplication::restoreOverrideCursor();
-    checkProxyButton->setEnabled(true);
-    if (!fOk)
-    {
-        proxyLabel->setText(tr("Could not check the proxy: %1").arg(error));
-        return;
-    }
-    if (proxy.fReady)
-        proxyLabel->setText(tr("Proxy %1 (%2) is ready: SOCKS5 with per-exchange "
-                               "credentials, answered in %3 ms.")
-                                .arg(proxy.strProxy).arg(proxy.strSource)
-                                .arg(proxy.nLatencyMs));
-    else
-        proxyLabel->setText(tr("Proxy %1 (%2) is not ready: %3")
-                                .arg(proxy.strProxy).arg(proxy.strSource)
-                                .arg(proxy.strError));
+    Iv5Rpc::RunAsync(this, []() {
+        ProxyReply r;
+        r.fOk = Iv5Rpc::FetchMixProxy(r.proxy, r.error);
+        return r;
+    }, [this](const ProxyReply& r) {
+        checkProxyButton->setEnabled(true);
+        const Iv5Rpc::MixProxyView& proxy = r.proxy;
+        if (!r.fOk)
+        {
+            proxyLabel->setText(tr("Could not check the proxy: %1").arg(r.error));
+            return;
+        }
+        if (proxy.fReady)
+            proxyLabel->setText(tr("Proxy %1 (%2) is ready: SOCKS5 with per-exchange "
+                                   "credentials, answered in %3 ms.")
+                                    .arg(proxy.strProxy).arg(proxy.strSource)
+                                    .arg(proxy.nLatencyMs));
+        else
+            proxyLabel->setText(tr("Proxy %1 (%2) is not ready: %3")
+                                    .arg(proxy.strProxy).arg(proxy.strSource)
+                                    .arg(proxy.strError));
+    });
 }
 
 void NullSendMixWidget::onFindRounds()
 {
     findRoundsButton->setEnabled(false);
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QApplication::processEvents();
-    QList<Iv5Rpc::MixRoundRow> rounds;
-    QStringList failures;
-    QString error;
-    const bool fOk = Iv5Rpc::FetchMixRounds(rounds, failures, error);
-    QApplication::restoreOverrideCursor();
-    findRoundsButton->setEnabled(true);
+    Iv5Rpc::RunAsync(this, []() {
+        RoundsReply r;
+        r.fOk = Iv5Rpc::FetchMixRounds(r.rounds, r.failures, r.error);
+        return r;
+    }, [this](const RoundsReply& r) {
+        findRoundsButton->setEnabled(true);
+        showRounds(r.fOk, r.rounds, r.failures, r.error);
+    });
+}
+
+void NullSendMixWidget::showRounds(bool fOk, const QList<Iv5Rpc::MixRoundRow>& rounds,
+                                   const QStringList& failures, const QString& error)
+{
     if (!fOk)
     {
         report(tr("mixlistrounds failed"), error);

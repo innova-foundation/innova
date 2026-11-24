@@ -37,6 +37,8 @@ private:
     void run(const QStringList& args, bool fNeedsUnlock);
     bool nodeArgs(bool fConfirm, QStringList& argsOut);
     void report(const QString& heading, const QString& body);
+    void showProgress(bool fStatus, const QString& status, bool fNotes, const QString& notes,
+                      const QString& error);
 
     WalletModel *model;
 
@@ -44,6 +46,7 @@ private:
     QPushButton *carveNoteButton;
     QTimer *progressTimer;
     int nLastAttestableNotes;
+    bool fProgressPending;
 
     QLineEdit *nodeEndpointEdit;
     QLineEdit *nodePayoutEdit;

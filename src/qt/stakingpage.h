@@ -1,6 +1,8 @@
 #ifndef STAKINGPAGE_H
 #define STAKINGPAGE_H
 
+#include "iv5rpcbridge.h"
+
 #include <QWidget>
 
 class QLabel;
@@ -12,6 +14,8 @@ class QVBoxLayout;
 class QTableWidget;
 class QTabWidget;
 class WalletModel;
+class CWalletTx;
+struct VoteNoteBuild;
 class OptionsModel;
 
 /** Staking page widget - provides staking mode control, cold staking delegation, and status */
@@ -39,6 +43,15 @@ private slots:
 
 private:
     void updateFinalityVoteStatus();
+    void applyBalances(int mode, qint64 nShielded, qint64 nCold);
+    void showDelegations(bool fInfo, const Iv5Rpc::ColdStakingInfo& info, const QString& infoError,
+                         bool fRows, const QList<Iv5Rpc::ColdUtxo>& rows, const QString& error);
+    void showVoteNote(const VoteNoteBuild& r);
+    bool fBalancesPending = false;
+    bool fBalancesAgain = false;
+    bool fColdPending = false;
+    bool fColdAgain = false;
+    bool fVoteNotePending = false;
     void setupTransparentPanel();
     void setupNullStakePanel();
     void setupColdStakingPanel();

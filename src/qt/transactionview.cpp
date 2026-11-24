@@ -314,7 +314,7 @@ void TransactionView::exportClicked()
     writer.addColumn(tr("Confirmed"), 0, TransactionTableModel::ConfirmedRole);
     writer.addColumn(tr("Date"), 0, TransactionTableModel::DateRole);
     writer.addColumn(tr("Type"), TransactionTableModel::Type, Qt::EditRole);
-    writer.addColumn(tr("Label"), 0, TransactionTableModel::LabelRole);
+    writer.addColumn(tr("Label"), 0, TransactionTableModel::ExportLabelRole);
     writer.addColumn(tr("Address"), 0, TransactionTableModel::AddressRole);
     writer.addColumn(tr("Amount"), 0, TransactionTableModel::FormattedAmountRole);
     writer.addColumn(tr("ID"), 0, TransactionTableModel::TxIDRole);
@@ -337,12 +337,19 @@ void TransactionView::contextualMenu(const QPoint &point)
             uint256 hash;
             hash.SetHex(index.data(TransactionTableModel::TxIDRole).toString().toStdString());
             CWallet *wallet = model->getWallet();
-            LOCK2(cs_main, wallet->cs_wallet);
-            std::map<uint256, CWalletTx>::const_iterator it = wallet->mapWallet.find(hash);
-            if(it != wallet->mapWallet.end())
-                fCanAbandon = !it->second.isAbandoned() &&
-                              it->second.GetDepthInMainChain() <= 0 &&
-                              !mempool.exists(hash);
+            // Busy wallet: leave it enabled; AbandonTransaction refuses what it cannot abandon.
+            TRY_LOCK(cs_main, lockMain);
+            TRY_LOCK(wallet->cs_wallet, lockWallet);
+            if (!lockMain || !lockWallet)
+                fCanAbandon = true;
+            else
+            {
+                std::map<uint256, CWalletTx>::const_iterator it = wallet->mapWallet.find(hash);
+                if(it != wallet->mapWallet.end())
+                    fCanAbandon = !it->second.isAbandoned() &&
+                                  it->second.GetDepthInMainChain() <= 0 &&
+                                  !mempool.exists(hash);
+            }
         }
         abandonAction->setEnabled(fCanAbandon);
         contextMenu->exec(QCursor::pos());
@@ -383,7 +390,14 @@ void TransactionView::abandonTransaction()
     CWallet *wallet = model->getWallet();
     bool fOk;
     {
-        LOCK2(cs_main, wallet->cs_wallet);
+        TRY_LOCK(cs_main, lockMain);
+        TRY_LOCK(wallet->cs_wallet, lockWallet);
+        if (!lockMain || !lockWallet)
+        {
+            QMessageBox::information(this, tr("Abandon transaction"),
+                tr("The wallet is busy. Try again in a moment."));
+            return;
+        }
         fOk = wallet->AbandonTransaction(hash);
     }
     if(!fOk)

@@ -3,6 +3,7 @@
 
 #include <QAbstractTableModel>
 #include <QStringList>
+#include <QHash>
 
 class AddressTablePriv;
 class CWallet;
@@ -69,6 +70,7 @@ public:
     /* Look up label for address in address book, if not found return empty string.
      */
     QString labelForAddress(const QString &address) const;
+    QString labelForAddressCached(const QString &address) const;
 
     /* Look up row index of an address in the model.
        Return -1 if not found.
@@ -86,9 +88,12 @@ private:
     AddressTablePriv *priv;
     QStringList columns;
     EditStatus editStatus;
+    // Last labels read from the wallet, served while cs_wallet is busy.
+    mutable QHash<QString, QString> labelCache;
 
     /** Notify listeners that data changed. */
     void emitDataChanged(int index);
+    QString labelForAddressLocked(const QString &address) const;
 
 signals:
     void defaultAddressChanged(const QString &address);

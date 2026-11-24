@@ -4,6 +4,8 @@
 #include "bitcoingui.h"
 #include "rpcconsole.h"
 #include "clientmodel.h"
+#include "guiwatchdog.h"
+#include "iv5rpcbridge.h"
 #include "walletmodel.h"
 #include "optionsmodel.h"
 #include "messagemodel.h"
@@ -362,6 +364,7 @@ int main(int argc, char *argv[])
                     window.show();
                 window.raise();
                 window.activateWindow();
+                GuiWatchdog::install(&window);
                 app.processEvents();
 
                 window.checkTOU();
@@ -376,6 +379,7 @@ int main(int argc, char *argv[])
                     app.exec();
 
                 window.hide();
+                Iv5Rpc::WaitIdle();
                 window.setClientModel(0);
                 window.setWalletModel(0);
                 window.setMessageModel(0);

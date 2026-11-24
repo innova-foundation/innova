@@ -1,5 +1,7 @@
 #include "iv5rpcbridge.h"
 
+#include <atomic>
+
 #include "innovarpc.h"
 #include "main.h"
 #include "nullsend_driver.h"
@@ -11,6 +13,7 @@
 #include "json/json_spirit_reader_template.h"
 
 #include <QObject>
+#include <QThreadPool>
 #include <string>
 #include <vector>
 
@@ -143,6 +146,11 @@ bool Execute(const QString& method, const QStringList& params,
              json_spirit::Value& valueOut, QString& errorOut)
 {
     errorOut.clear();
+    if (fShutdown)
+    {
+        errorOut = QObject::tr("The node is shutting down.");
+        return false;
+    }
 
     const std::string strMethod = method.toStdString();
     if (!IsAllowed(strMethod))
@@ -759,6 +767,30 @@ QString MixJob::StateName() const
         }
     }
     return QObject::tr("state %1").arg(strState);
+}
+
+QThreadPool* Pool()
+{
+    static QThreadPool* pool = NULL;
+    if (!pool)
+    {
+        pool = new QThreadPool();
+        pool->setMaxThreadCount(2);
+    }
+    return pool;
+}
+
+static std::atomic<bool> fPoolClosed(false);
+
+bool Closed()
+{
+    return fPoolClosed.load();
+}
+
+void WaitIdle()
+{
+    fPoolClosed = true;
+    Pool()->waitForDone();
 }
 
 bool Call(const QString& method, const QStringList& params,

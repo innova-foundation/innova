@@ -92,6 +92,7 @@ public:
 
     // Privacy/Shielded operations
     /** Legacy (pre-2008) shielded pool balance. Retained for wallets holding legacy notes. */
+    void checkBalanceChanged();
     // Last values from checkBalanceChanged; no wallet walk.
     qint64 getCachedBalance() const { return cachedBalance; }
     qint64 getCachedSpendableBalance() const { return cachedSpendableBalance; }
@@ -103,6 +104,10 @@ public:
     qint64 getCachedWatchUnconfirmedBalance() const { return cachedWatchUnconfBalance; }
     qint64 getCachedWatchImmatureBalance() const { return cachedWatchImmatureBalance; }
     qint64 getCachedPrivateBalance() const { return cachedPrivateBalance; }
+    qint64 getCachedPrivatePendingBalance() const { return cachedPrivatePendingBalance; }
+    qint64 getCachedPrivateCollateralBalance() const { return cachedPrivateCollateralBalance; }
+    qint64 getCachedPrivateHeldBalance() const { return cachedPrivateHeldBalance; }
+    qint64 getCachedPrivateWatchOnlyBalance() const { return cachedPrivateWatchOnlyBalance; }
 
     qint64 getShieldedBalance() const;
     /** Spendable balance held in the v2008 privacy pool. */
@@ -237,12 +242,16 @@ private:
     int cachedNumBlocks;
     bool fForceBalanceCheck;
     int64_t nLastBalanceCheckMs;
+    bool fBalancePending;
+    bool fBalanceAgain;
 
     QTimer *pollTimer;
 
     void subscribeToCoreSignals();
     void unsubscribeFromCoreSignals();
-    void checkBalanceChanged();
+    void applyBalances(const CWallet::Balances& bal, qint64 newPrivateBalance,
+                       qint64 newPrivatePendingBalance, qint64 newPrivateCollateralBalance,
+                       qint64 newPrivateHeldBalance, qint64 newPrivateWatchOnlyBalance);
 
 
 public slots:

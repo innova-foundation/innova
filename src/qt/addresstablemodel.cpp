@@ -412,6 +412,7 @@ QModelIndex AddressTableModel::index(int row, int column, const QModelIndex &par
 void AddressTableModel::updateEntry(const QString &address, const QString &label, bool isMine, int status)
 {
     // Update address book model from Bitcoin core
+    labelCache.remove(address);
     priv->updateEntry(address, label, isMine, status);
 }
 
@@ -542,8 +543,26 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex &parent
  */
 QString AddressTableModel::labelForAddress(const QString &address) const
 {
+    LOCK(wallet->cs_wallet);
+    QString label = labelForAddressLocked(address);
+    labelCache.insert(address, label);
+    return label;
+}
+
+// Paint paths only: never waits on the wallet, may return a cached label.
+QString AddressTableModel::labelForAddressCached(const QString &address) const
+{
+    TRY_LOCK(wallet->cs_wallet, lockWallet);
+    if (!lockWallet)
+        return labelCache.value(address);
+    QString label = labelForAddressLocked(address);
+    labelCache.insert(address, label);
+    return label;
+}
+
+QString AddressTableModel::labelForAddressLocked(const QString &address) const
+{
     {
-        LOCK(wallet->cs_wallet);
 
         std::string sAddr = address.toStdString();
 
@@ -593,6 +612,7 @@ void AddressTableModel::emitDataChanged(int idx)
 
 void AddressTableModel::refresh()
 {
+    labelCache.clear();
     beginResetModel();
     priv->refreshAddressTable();
     endResetModel();

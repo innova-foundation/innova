@@ -47,7 +47,11 @@ private slots:
 private:
     void report(const QString& heading, const QString& body);
     void dropUnlockHold();
+    void showStatus(bool fOk, const Iv5Rpc::MixSnapshot& snap, const QString& error);
     void refreshSettings();
+    void joinChecked(const QString& key, qint64 nSlot);
+    void showRounds(bool fOk, const QList<Iv5Rpc::MixRoundRow>& rounds,
+                    const QStringList& failures, const QString& error);
     bool applySetting(const QString& name, const QString& value);
     // The listed round whose coordinator and slot are in the join fields, or -1.
     int listedRoundIndex() const;
@@ -57,6 +61,8 @@ private:
     QPointer<WalletModel> model;
     // A seat derives keys from the IV5 seed for the whole round, and a lock clears it.
     std::unique_ptr<WalletModel::UnlockContext> unlockHold;
+    // Held until the mixprepare reply lands.
+    std::unique_ptr<WalletModel::UnlockContext> prepareHold;
 
     QLabel *serviceLabel;
     QLineEdit *directoriesEdit;
@@ -66,6 +72,9 @@ private:
     QPushButton *checkProxyButton;
     QLabel *proxyLabel;
     bool fSettingsLoaded;
+    bool fSettingsPending;
+    bool fStatusPending;
+    bool fStatusAgain;
 
     QComboBox *tierCombo;
     QPushButton *prepareButton;

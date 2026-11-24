@@ -101,7 +101,7 @@ void SendCoinsDialog::setModel(WalletModel *model)
     }
     if(model && model->getOptionsModel())
     {
-        setBalance(model->getUnlockedBalance(), model->getLockedBalance(), model->getStakeAmount(), model->getUnconfirmedBalance(), model->getImmatureBalance(), model->getWatchBalance(), model->getWatchUnconfirmedBalance(), model->getWatchImmatureBalance());
+        setBalance(model->getCachedBalance(), model->getCachedLockedBalance(), model->getCachedStake(), model->getCachedUnconfirmedBalance(), model->getCachedImmatureBalance(), model->getCachedWatchBalance(), model->getCachedWatchUnconfirmedBalance(), model->getCachedWatchImmatureBalance());
         connect(model, SIGNAL(balanceChanged(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)), this, SLOT(setBalance(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)));
         connect(model->getOptionsModel(), SIGNAL(displayUnitChanged(int)), this, SLOT(updateDisplayUnit()));
 
@@ -456,7 +456,7 @@ void SendCoinsDialog::updateDisplayUnit()
     //setBalance(model->getBalance(), 0, 0, 0, 0, 0, 0);
     if(model && model->getOptionsModel())
     {
-	uint64_t balance = model->getBalance();
+        uint64_t balance = model->getCachedSpendableBalance();
 
         // Update labelBalance with the current balance and the current unit
         ui->labelBalance->setText(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), balance));

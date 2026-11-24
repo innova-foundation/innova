@@ -148,7 +148,7 @@ public:
                 if (SecureMsgSplitStored(smsgStored.vchMessage, pHeader, pPayload, nPayload)
                     && SecureMsgDecrypt(false, smsgStored.sAddrTo, pHeader, pPayload, nPayload, msg) == 0)
                 {
-                    label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(msg.sFromAddress));
+                    label = parent->getWalletModel()->getAddressTableModel()->labelForAddressCached(QString::fromStdString(msg.sFromAddress));
 
                     sent_datetime    .setSecsSinceEpoch(msg.timestamp);
                     received_datetime.setSecsSinceEpoch(smsgStored.timeReceived);
@@ -171,7 +171,7 @@ public:
                 if (SecureMsgSplitStored(smsgStored.vchMessage, pHeader, pPayload, nPayload)
                     && SecureMsgDecrypt(false, smsgStored.sAddrOutbox, pHeader, pPayload, nPayload, msg) == 0)
                 {
-                    label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(smsgStored.sAddrTo));
+                    label = parent->getWalletModel()->getAddressTableModel()->labelForAddressCached(QString::fromStdString(smsgStored.sAddrTo));
 
                     sent_datetime    .setSecsSinceEpoch(msg.timestamp);
                     received_datetime.setSecsSinceEpoch(smsgStored.timeReceived);
@@ -201,7 +201,7 @@ public:
         if (SecureMsgSplitStored(smsgStored.vchMessage, pHeader, pPayload, nPayload)
             && SecureMsgDecrypt(false, smsgStored.sAddrTo, pHeader, pPayload, nPayload, msg) == 0)
         {
-            label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(msg.sFromAddress));
+            label = parent->getWalletModel()->getAddressTableModel()->labelForAddressCached(QString::fromStdString(msg.sFromAddress));
 
             sent_datetime    .setSecsSinceEpoch(msg.timestamp);
             received_datetime.setSecsSinceEpoch(smsgStored.timeReceived);
@@ -234,7 +234,7 @@ public:
         if (SecureMsgSplitStored(smsgStored.vchMessage, pHeader, pPayload, nPayload)
             && SecureMsgDecrypt(false, smsgStored.sAddrOutbox, pHeader, pPayload, nPayload, msg) == 0)
         {
-            label = parent->getWalletModel()->getAddressTableModel()->labelForAddress(QString::fromStdString(smsgStored.sAddrTo));
+            label = parent->getWalletModel()->getAddressTableModel()->labelForAddressCached(QString::fromStdString(smsgStored.sAddrTo));
 
             sent_datetime    .setSecsSinceEpoch(msg.timestamp);
             received_datetime.setSecsSinceEpoch(smsgStored.timeReceived);

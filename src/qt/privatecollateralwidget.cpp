@@ -48,6 +48,7 @@ PrivateCollateralWidget::PrivateCollateralWidget(QWidget *parent) :
     connect(carveNoteButton, SIGNAL(clicked()), this, SLOT(onCarveNote()));
 
     nLastAttestableNotes = -1;
+    fProgressPending = false;
     progressTimer = new QTimer(this);
     connect(progressTimer, SIGNAL(timeout()), this, SLOT(onRefreshProgress()));
     progressTimer->start(15000);
@@ -239,19 +240,45 @@ void PrivateCollateralWidget::onCarveNote()
     report(tr("Carve a note"), result);
 }
 
+namespace
+{
+struct ProgressReply
+{
+    bool fStatus = false;
+    QString status;
+    bool fNotes = false;
+    QString notes;
+    QString error;
+};
+}
+
 void PrivateCollateralWidget::onRefreshProgress()
 {
     // Reads the two things that decide where the operator is: whether a note of the
     // attestable size exists yet, and whether an attestation has aged enough to be
     // accepted. Both come off the chain rather than from anything held locally.
-    QString result;
-    QString error;
+    if (fProgressPending)
+        return;
+    fProgressPending = true;
+    Iv5Rpc::RunAsync(this, []() {
+        ProgressReply r;
+        r.fStatus = Iv5Rpc::Call("collateralnode", QStringList() << "statusprivate", r.status, r.error);
+        r.fNotes = Iv5Rpc::Call("collateralnode", QStringList() << "collateral-notes", r.notes, r.error);
+        return r;
+    }, [this](const ProgressReply& r) {
+        fProgressPending = false;
+        showProgress(r.fStatus, r.status, r.fNotes, r.notes, r.error);
+    });
+}
 
-    if (Iv5Rpc::Call("collateralnode", QStringList() << "statusprivate", result, error))
+void PrivateCollateralWidget::showProgress(bool fStatus, const QString& status, bool fNotes,
+                                           const QString& notes, const QString& error)
+{
+    if (fStatus)
     {
         QString confirms, registered;
-        const bool fHaveConfirms = Iv5Rpc::ReadField(result, "confirmations", confirms);
-        Iv5Rpc::ReadField(result, "registered", registered);
+        const bool fHaveConfirms = Iv5Rpc::ReadField(status, "confirmations", confirms);
+        Iv5Rpc::ReadField(status, "registered", registered);
         if (registered == "true" || fHaveConfirms)
         {
             const int nConf = confirms.toInt();
@@ -267,14 +294,14 @@ void PrivateCollateralWidget::onRefreshProgress()
         }
     }
 
-    if (!Iv5Rpc::Call("collateralnode", QStringList() << "collateral-notes", result, error))
+    if (!fNotes)
     {
         guidedStatusLabel->setText(tr("Could not read the node: %1").arg(error));
         return;
     }
 
     // The reply lists candidates; an empty list is the "carve one first" state.
-    const int nNotes = result.count("\"txhash\"");
+    const int nNotes = notes.count("\"txhash\"");
     nLastAttestableNotes = nNotes;
     if (nNotes > 0)
         guidedStatusLabel->setText(
