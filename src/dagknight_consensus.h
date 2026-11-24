@@ -13,12 +13,14 @@
 class CBlockIndex;
 
 // DAGKnight in consensus from height G (GetDAGKnightConsensusHeight). The rule is named once
-// here; a rule change swaps DK_CONSENSUS_RULE and its vectors. "innova" = N4 + N10 (spec §19.1).
+// here; a rule change swaps DK_CONSENSUS_RULE and its vectors. "innova" = N4 + N10 (spec §19.1);
+// "innova_n23" = innova with the certificate rule N23 (§22.4).
 #define DK_CONSENSUS_RULE "innova"
 
 static const uint64_t DK_W_MAX = 32768;                 // spec §16.9
 static const int DK_Z_MAX = 256;                        // spec §4.1 zone bound, blocks
 static const uint64_t DK_VIRTUAL_W_MAX = DK_W_MAX;      // per virtual run; over it the level is a deep contest
+static const int DK_VIRTUAL_MAX_RUNS = 8;               // engine runs per fork-choice call; later levels are deep contests
 
 struct CDKSelection
 {
@@ -44,6 +46,13 @@ DKVerdict DAGKnightConsensusSelect(const std::vector<uint256>& vParents, uint64_
 // Validity at nHeight >= G: zone rule, W <= DK_W_MAX and the primary parent is the selected parent.
 DKVerdict CheckDAGKnightConsensusParents(const std::vector<uint256>& vParents, int nHeight,
                                          std::string& strError);
+
+// Bounded memory of blocks refused by the DAGKnight check. The verdict depends only on hashPrevBlock and
+// the coinbase's parent commitment, both bound by the hash once the merkle root is checked. Caller holds cs_main.
+static const size_t DK_REJECTED_MAX = 10000;
+void DAGKnightNoteRejected(const uint256& hash);
+bool DAGKnightIsRejected(const uint256& hash);
+size_t DAGKnightRejectedCount();
 
 // Fork choice: the DAGKnight virtual over the DAG leaves, from G on.
 bool DAGKnightForkChoiceActive(const CBlockIndex* pindex);

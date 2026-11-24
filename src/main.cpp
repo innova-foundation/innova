@@ -19193,7 +19193,10 @@ bool CBlock::AcceptBlock()
             std::string strDKError;
             const DKVerdict dkv = CheckDAGKnightConsensusParents(vDAGParents, nHeight, strDKError);
             if (dkv == DK_INVALID)
+            {
+                DAGKnightNoteRejected(hash);
                 return DoS(100, error("AcceptBlock() : %s", strDKError.c_str()));
+            }
             if (dkv == DK_NO_VERDICT)
                 return error("AcceptBlock() : %s; deferred", strDKError.c_str());
         }
@@ -19873,6 +19876,12 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         return error("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str());
     if (mapOrphanBlocks.count(hash))
         return error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str());
+    if (DAGKnightIsRejected(hash))
+    {
+        if (pfrom)
+            pfrom->Misbehaving(100, "block refused by the DAGKnight check");
+        return error("ProcessBlock() : %s was refused by the DAGKnight check", hash.ToString().substr(0,20).c_str());
+    }
 
     // ppcoin: check proof-of-stake
     // Limited duplicity on stake: prevents block flood attack

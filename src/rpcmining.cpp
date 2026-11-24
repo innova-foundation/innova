@@ -1237,6 +1237,11 @@ Value regtestminedagblock(const Array& params, bool fHelp)
     o.push_back(Pair("hash", hash.GetHex()));
     o.push_back(Pair("primary", vParents[0].GetHex()));
     o.push_back(Pair("parents", (int)vParents.size()));
+    {
+        CDataStream ssBlock(SER_NETWORK, PROTOCOL_VERSION);
+        ssBlock << *pblock;
+        o.push_back(Pair("hex", HexStr(ssBlock.begin(), ssBlock.end())));
+    }
     if (strMode == "relay" || strMode == "autorelay" || strMode == "wrong")
     {
         LOCK(cs_vNodes);

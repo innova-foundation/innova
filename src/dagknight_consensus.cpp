@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -154,8 +155,8 @@ GraphStatus BuildGraph(const std::vector<const CBlockIndex*>& vStart, const CBlo
                 if (p == x->pprev)
                     b.nSelectedParent = mi->second;
             }
-        if (b.vParents.empty())
-            b.vParents.push_back(0);
+        if (b.nSelectedParent == 0 && std::find(b.vParents.begin(), b.vParents.end(), 0) == b.vParents.end())
+            b.vParents.insert(b.vParents.begin(), 0);
     }
     return GRAPH_OK;
 }
@@ -287,6 +288,33 @@ bool DAGKnightForkChoiceActive(const CBlockIndex* pindex)
     return IsDAGKnightConsensusActiveAtHeight(nHeight);
 }
 
+namespace {
+std::set<uint256> g_setRejected;
+std::deque<uint256> g_vRejectedOrder;
+} // namespace
+
+void DAGKnightNoteRejected(const uint256& hash)
+{
+    if (!g_setRejected.insert(hash).second)
+        return;
+    g_vRejectedOrder.push_back(hash);
+    while (g_vRejectedOrder.size() > DK_REJECTED_MAX)
+    {
+        g_setRejected.erase(g_vRejectedOrder.front());
+        g_vRejectedOrder.pop_front();
+    }
+}
+
+bool DAGKnightIsRejected(const uint256& hash)
+{
+    return g_setRejected.count(hash) != 0;
+}
+
+size_t DAGKnightRejectedCount()
+{
+    return g_setRejected.size();
+}
+
 void DAGKnightVirtualInvalidate()
 {
     g_virtual.fValid = false;
@@ -379,7 +407,7 @@ CBlockIndex* DAGKnightVirtualTip(const CBlockIndex* pExtra)
         if (S2.empty()) { pVirtual = g; break; }
         if (S2.size() != S.size()) { S.swap(S2); continue; }
         Graph gr;
-        if (BuildGraph(S, g, DK_Z_MAX, gr) == GRAPH_OK)
+        if (st.nRuns < DK_VIRTUAL_MAX_RUNS && BuildGraph(S, g, DK_Z_MAX, gr) == GRAPH_OK)
         {
             std::vector<char> vInPast(gr.vBlocks.size(), 0);
             std::set<const CBlockIndex*> setS(S.begin(), S.end());
