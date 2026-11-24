@@ -46,12 +46,18 @@ cleanup() {
     if [ "${KEEP_DIR:-0}" = 1 ]; then echo "Kept $TEST_DIR"; else rm -rf "$TEST_DIR"; fi
 }
 trap cleanup EXIT
+miner_field() { rpc "$1" getmininginfo | field "$2"; }
+# Starts the miner once; restarts only if it stopped short (a reorg can eat counted blocks).
 mine_to() {
-    local n="$1" target="$2" h
+    local n="$1" target="$2" h live k
     for ((k=0; k<14400; k++)); do
         h="$(height "$n")"
-        if [ "$h" -ge "$target" ]; then rpc "$n" setgenerate false 0 >/dev/null; return; fi
-        if (( k % 20 == 0 )); then rpc "$n" setgenerate true "$((target-h))" >/dev/null; fi
+        if [ "$h" -ge "$target" ]; then rpc "$n" setgenerate false >/dev/null; return; fi
+        if [ "$(miner_field "$n" cpumining)" != True ]; then
+            rpc "$n" setgenerate true "$((target-h))" >/dev/null
+        fi
+        live="$(miner_field "$n" cpuminerlive)"
+        if [ "$live" -gt 1 ]; then echo "node$n runs $live miner threads" >&2; return 1; fi
         sleep 1
     done
     echo "node$n failed to reach $target" >&2; return 1
@@ -277,9 +283,18 @@ assert any(c["descriptor"]==sys.argv[1] for c in json.load(sys.stdin)["capsules"
 ' "$D"
 echo "PASS: seed restore recovers the capsule and its rewards"
 
-# Rewards spend privately once the unfinalized anchor depth (600) covers them; collateral stays held.
-mine_to 0 "$(( $(height 0) + 600 ))"
-SPEND="$(rpc 0 z_iv5transfer "$ZADDR" 1 | field txid)"
+# Rewards spend privately once the spend anchor covers them; collateral stays held.
+spendable_rewards() { status "$1" | field spendable_rewards; }
+for ((w=0; w<40; w++)); do
+    python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 2 else 1)' "$(spendable_rewards 0)" && break
+    mine_to 0 "$(( $(height 0) + 60 ))"
+done
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 2 else 1)' "$(spendable_rewards 0)"
+OTHER="$(rpc 0 z_gettotalbalance | python3 -c '
+import json,sys
+b=json.load(sys.stdin)["shielded"]; print(b - float(sys.argv[1]))' "$(spendable_rewards 0)")"
+echo "spendable rewards $(spendable_rewards 0), other spendable $OTHER at height $(height 0)"
+SPEND="$(rpc 0 z_iv5transfer "$ZADDR" "$(python3 -c 'import sys; print(round(float(sys.argv[1]) + 1, 8))' "$OTHER")" | field txid)"
 test -n "$SPEND"
 mine_to 0 "$(( $(height 0) + 2 ))"
 sync_pair 1 0
