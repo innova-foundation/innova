@@ -467,4 +467,30 @@ BOOST_AUTO_TEST_CASE(fee_weighted_selection_key)
     BOOST_CHECK(nOverlap < 12);
 }
 
+BOOST_AUTO_TEST_CASE(cpuminer_restart_retires_old_generation)
+{
+    uint64_t g1 = CPUMinerBegin(1, 5);
+    BOOST_CHECK(CPUMinerGenerationActive(g1));
+    uint64_t g2 = CPUMinerBegin(2, 3);
+    BOOST_CHECK(!CPUMinerGenerationActive(g1));
+    BOOST_CHECK(CPUMinerGenerationActive(g2));
+    BOOST_CHECK_EQUAL(nCPUMinerThreads, 2);
+
+    CPUMinerConsumeAcceptedBlock(g1);
+    BOOST_CHECK_EQUAL(nCPUMineTarget, 3);
+    CPUMinerConsumeAcceptedBlock(g2);
+    BOOST_CHECK_EQUAL(nCPUMineTarget, 2);
+
+    CPUMinerStop();
+    BOOST_CHECK(!CPUMinerGenerationActive(g2));
+    BOOST_CHECK(!fCPUMining);
+    uint64_t g3 = CPUMinerBegin(1, 1);
+    BOOST_CHECK(!CPUMinerGenerationActive(g2));
+    CPUMinerConsumeAcceptedBlock(g3);
+    BOOST_CHECK(!fCPUMining);
+    BOOST_CHECK(!CPUMinerGenerationActive(g3));
+    BOOST_CHECK_EQUAL(CPUMinerLiveThreads(), 0);
+    BOOST_CHECK(CPUMinerWaitIdle(0));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -94,6 +94,7 @@ Value getmininginfo(const Array& params, bool fHelp)
     obj.push_back(Pair("testnet",       fTestNet));
     obj.push_back(Pair("cpumining",     fCPUMining));
     obj.push_back(Pair("cputhreads",    nCPUMinerThreads));
+    obj.push_back(Pair("cpuminerlive",  CPUMinerLiveThreads()));
     return obj;
 }
 
@@ -714,17 +715,10 @@ Value setgenerate(const Array& params, bool fHelp)
 
     if (!fGenerate)
     {
-        fCPUMining = false;
-        nCPUMineTarget = 0;
+        CPUMinerStop();
         Object result;
         result.push_back(Pair("mining", false));
         return result;
-    }
-
-    if (fCPUMining)
-    {
-        fCPUMining = false;
-        MilliSleep(600);
     }
 
     int nBlocks = 0;
@@ -732,23 +726,7 @@ Value setgenerate(const Array& params, bool fHelp)
         nBlocks = params[1].get_int();
     int nThreads = MiningThreadCountFromParam(params, 2);
 
-    nCPUMineTarget = nBlocks;
-    nCPUMinerThreads = nThreads;
-    fCPUMining = true;
-
-    bool fStarted = false;
-    for (int i = 0; i < nThreads; i++)
-    {
-        if (NewThread(ThreadCPUMiner, pwalletMain))
-        {
-            fStarted = true;
-        }
-        else
-        {
-            printf("Error: NewThread(ThreadCPUMiner) failed for thread %d\n", i);
-        }
-    }
-    if (!fStarted)
+    if (StartCPUMinerThreads(pwalletMain, nThreads, nBlocks) == 0)
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to start mining thread");
 
     Object result;
@@ -775,15 +753,8 @@ Value startmining(const Array& params, bool fHelp)
 
     int nThreads = MiningThreadCountFromParam(params, 0);
 
-    nCPUMinerThreads = nThreads;
-    nCPUMineTarget = 0;
-    fCPUMining = true;
-
-    for (int i = 0; i < nThreads; i++)
-    {
-        if (!NewThread(ThreadCPUMiner, pwalletMain))
-            printf("Error: NewThread(ThreadCPUMiner) failed for thread %d\n", i);
-    }
+    if (StartCPUMinerThreads(pwalletMain, nThreads, 0) == 0)
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to start mining thread");
 
     Object result;
     result.push_back(Pair("mining", true));
@@ -802,8 +773,7 @@ Value stopmining(const Array& params, bool fHelp)
     if (!fCPUMining)
         throw JSONRPCError(RPC_MISC_ERROR, "CPU mining is not running");
 
-    fCPUMining = false;
-    nCPUMineTarget = 0;
+    CPUMinerStop();
 
     Object result;
     result.push_back(Pair("mining", false));

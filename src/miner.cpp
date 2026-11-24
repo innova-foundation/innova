@@ -522,6 +522,26 @@ void StampMsTimestampCommitment(CBlock* pblock, int nHeight)
     pblock->vtx[0].vout.push_back(msOut);
 }
 
+// Logs per-phase wall time of a slow template.
+struct CTemplatePhaseTimer
+{
+    int64_t nStart = GetTimeMicros();
+    int64_t nLast = nStart;
+    std::string strPhases;
+    void Mark(const char* name)
+    {
+        int64_t now = GetTimeMicros();
+        strPhases += strprintf(" %s=%.1f", name, (now - nLast) * 0.001);
+        nLast = now;
+    }
+    void Report(int nHeight)
+    {
+        int64_t nTotal = GetTimeMicros() - nStart;
+        if (nTotal >= 250000 || GetBoolArg("-printtemplatetime"))
+            printf("CreateNewBlock: height %d %.1fms:%s\n", nHeight, nTotal * 0.001, strPhases.c_str());
+    }
+};
+
 // CreateNewBlock: create new block (without proof-of-work/proof-of-stake)
 static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t* pFees,
                                   int* pnCNPaymentOut, const CScript* pPayoutScript,
@@ -556,6 +576,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
     // loop. cs_main is released between them, so the cache is keyed on the finality anchor
     // and re-checked on every read rather than trusted across the gap.
     CTemplateVerdicts templateVerdicts;
+    CTemplatePhaseTimer tpl;
 
     if (!fProofOfStake && pindexBest && IsMergesetActiveAtHeight(pindexBest->nHeight + 1))
     {
@@ -608,6 +629,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         SetCreateNewBlockError("no parent block for the template");
         return NULL;
     }
+    tpl.Mark("parent");
 
     int payments = 1;
     // Create coinbase tx
@@ -755,6 +777,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         }
     }
 
+    tpl.Mark("dag_parents");
     // Placeholder millisecond commitment, re-stamped below once the header
     // time is final. It is carried from here so the coinbase reaching the
     // reward's block-size accounting is the one that ships.
@@ -850,6 +873,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         }
     }
 
+    tpl.Mark("votes");
     // Per-epoch finality-reward settlement at H_E + GetFinalityVoteSetCloseOffset(H_E).
     // Derived from the same committed vote set ConnectBlock uses (ancestor window blocks),
     // never tracker state. Carrying a vote pays nothing on any other block.
@@ -915,6 +939,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
     CCNPayeeSelection cnWinner;
     bool fCNCapsule = false;
 
+    tpl.Mark("settlement");
     // Collect memory pool transactions into the block
     int64_t nFees = 0;
     // Declared IV5 fees of the selected transactions. Post-fork they settle in the pool,
@@ -1001,6 +1026,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             }
         }
 
+        tpl.Mark("cnpayee_load");
         // Priority order to process transactions
         list<COrphan> vOrphan; // list memory doesn't move
         map<uint256, vector<COrphan*> > mapDependers;
@@ -1153,6 +1179,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             }
         }
 
+        tpl.Mark("mergeset_exclude");
         // The height this block would occupy. Both selection passes gate on it.
         const int nCandidateHeight = pindexPrev->nHeight + 1;
 
@@ -1377,6 +1404,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                                                  SelectionKey(dFeePerKb)));
         }
 
+        tpl.Mark("priority");
         // Collect transactions into block
         map<uint256, CTxIndex> mapTestPool;
         // Key images already consumed by a transaction in this block. ConnectBlock reads
@@ -1700,6 +1728,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         }
 
         int64_t nFinalityRewardTotal = 0;
+        tpl.Mark("select");
         if (!fProofOfStake && nHeight >= FORK_HEIGHT_DAG)
         {
             std::vector<CFinalityVote> vVotesEmbedded;
@@ -1850,6 +1879,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         }
 
         const int nRewardHeight = PoWRewardHeight(nHeight);
+        tpl.Mark("size_fees");
         // ONE subsidy, split at payment, from the same function every validator
         // calls. The settlement this block owes is netted off the issuance
         // headroom before the subsidy is computed, exactly as ConnectBlock does.
@@ -2042,6 +2072,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         }
     }
 
+    tpl.Mark("cnpay_feenote");
     // ConnectBlock's two checks, after everything that may write to the coinbase.
     // A rewrite between the note's build and here ships a block this node refuses
     // itself; dropping the note burns the fees and leaves the block valid.
@@ -2079,6 +2110,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         }
     }
 
+    tpl.Mark("final"); tpl.Report(nHeight);
     return pblock.release();
 }
 
@@ -2445,16 +2477,55 @@ bool fCPUMining = false;
 int nCPUMinerThreads = 1;
 int nCPUMineTarget = 0;
 static CCriticalSection cs_cpuminer;
+static uint64_t nCPUMinerGeneration = 0;
+static int nCPUMinerLive = 0;
 
-static bool CPUMinerShouldRun()
+uint64_t CPUMinerBegin(int nThreads, int nTarget)
 {
     LOCK(cs_cpuminer);
-    return fCPUMining && !fShutdown;
+    ++nCPUMinerGeneration;
+    nCPUMinerThreads = nThreads;
+    nCPUMineTarget = nTarget;
+    fCPUMining = true;
+    return nCPUMinerGeneration;
 }
 
-static void CPUMinerConsumeAcceptedBlock()
+void CPUMinerStop()
 {
     LOCK(cs_cpuminer);
+    ++nCPUMinerGeneration;
+    fCPUMining = false;
+    nCPUMineTarget = 0;
+}
+
+int CPUMinerLiveThreads()
+{
+    LOCK(cs_cpuminer);
+    return nCPUMinerLive;
+}
+
+bool CPUMinerWaitIdle(int64_t nTimeoutMs)
+{
+    for (int64_t t = 0; t < nTimeoutMs; t += 50)
+    {
+        if (CPUMinerLiveThreads() == 0)
+            return true;
+        MilliSleep(50);
+    }
+    return CPUMinerLiveThreads() == 0;
+}
+
+bool CPUMinerGenerationActive(uint64_t nGeneration)
+{
+    LOCK(cs_cpuminer);
+    return fCPUMining && nGeneration == nCPUMinerGeneration && !fShutdown;
+}
+
+void CPUMinerConsumeAcceptedBlock(uint64_t nGeneration)
+{
+    LOCK(cs_cpuminer);
+    if (nGeneration != nCPUMinerGeneration)
+        return;
     if (nCPUMineTarget > 0)
     {
         nCPUMineTarget--;
@@ -2463,7 +2534,7 @@ static void CPUMinerConsumeAcceptedBlock()
     }
 }
 
-void CPUMiner(CWallet* pwallet)
+void CPUMiner(CWallet* pwallet, uint64_t nGeneration)
 {
     printf("CPUMiner started with %d thread(s)\n", nCPUMinerThreads);
     SetThreadPriority(THREAD_PRIORITY_LOWEST);
@@ -2473,7 +2544,7 @@ void CPUMiner(CWallet* pwallet)
     CReserveKey reservekey(pwallet);
     CBlock* pblock = NULL;
 
-    while (CPUMinerShouldRun())
+    while (CPUMinerGenerationActive(nGeneration))
     {
         if (fShutdown)
             return;
@@ -2517,6 +2588,11 @@ void CPUMiner(CWallet* pwallet)
             printf("CPUMiner: CreateNewBlock failed, retrying...\n");
             MilliSleep(5000);
             continue;
+        }
+        if (!CPUMinerGenerationActive(nGeneration))
+        {
+            delete ptmp;
+            break;
         }
         if (pblock)
             delete pblock;
@@ -2564,7 +2640,7 @@ void CPUMiner(CWallet* pwallet)
 
         while (!fShutdown)
         {
-            if ((nHashesDone % 4096) == 0 && !CPUMinerShouldRun())
+            if ((nHashesDone % 4096) == 0 && !CPUMinerGenerationActive(nGeneration))
                 break;
 
             uint256 hash = pblock->GetPoWHash();
@@ -2642,11 +2718,11 @@ void CPUMiner(CWallet* pwallet)
 
             if (fAcceptedAsBest)
             {
-                CPUMinerConsumeAcceptedBlock();
+                CPUMinerConsumeAcceptedBlock(nGeneration);
             }
             else
             {
-                if (!CPUMinerShouldRun())
+                if (!CPUMinerGenerationActive(nGeneration))
                     break;
             }
 
@@ -2664,19 +2740,51 @@ void CPUMiner(CWallet* pwallet)
 void ThreadCPUMiner(void* parg)
 {
     printf("ThreadCPUMiner started\n");
-    CWallet* pwallet = (CWallet*)parg;
+    CPUMinerThreadArg* parg2 = (CPUMinerThreadArg*)parg;
+    CWallet* pwallet = parg2->pwallet;
+    uint64_t nGeneration = parg2->nGeneration;
+    delete parg2;
+    {
+        LOCK(cs_cpuminer);
+        nCPUMinerLive++;
+    }
+    vnThreadsRunning[THREAD_STAKE_MINER]++;  // Reuse stake miner slot for counting
     try
     {
-        vnThreadsRunning[THREAD_STAKE_MINER]++;  // Reuse stake miner slot for counting
-        CPUMiner(pwallet);
-        vnThreadsRunning[THREAD_STAKE_MINER]--;
+        CPUMiner(pwallet, nGeneration);
     }
     catch (std::exception& e) {
-        vnThreadsRunning[THREAD_STAKE_MINER]--;
         PrintException(&e, "ThreadCPUMiner()");
     } catch (...) {
-        vnThreadsRunning[THREAD_STAKE_MINER]--;
         PrintException(NULL, "ThreadCPUMiner()");
     }
+    vnThreadsRunning[THREAD_STAKE_MINER]--;
+    {
+        LOCK(cs_cpuminer);
+        nCPUMinerLive--;
+    }
     printf("ThreadCPUMiner exiting\n");
+}
+
+int StartCPUMinerThreads(CWallet* pwallet, int nThreads, int nTarget)
+{
+    CPUMinerStop();
+    if (!CPUMinerWaitIdle(120000))
+        printf("CPUMiner: %d stale thread(s) still stopping\n", CPUMinerLiveThreads());
+    uint64_t nGeneration = CPUMinerBegin(nThreads, nTarget);
+    int nStarted = 0;
+    for (int i = 0; i < nThreads; i++)
+    {
+        CPUMinerThreadArg* parg = new CPUMinerThreadArg{pwallet, nGeneration};
+        if (NewThread(ThreadCPUMiner, parg))
+            nStarted++;
+        else
+        {
+            delete parg;
+            printf("Error: NewThread(ThreadCPUMiner) failed for thread %d\n", i);
+        }
+    }
+    if (nStarted == 0)
+        CPUMinerStop();
+    return nStarted;
 }

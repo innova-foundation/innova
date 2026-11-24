@@ -37,8 +37,17 @@ bool CheckStake(CBlock* pblock, CWallet& wallet);
 void SHA256Transform(void* pstate, void* pinput, const void* pinit);
 
 /** Background CPU PoW miner (testnet/regtest) */
+struct CPUMinerThreadArg { CWallet* pwallet; uint64_t nGeneration; };
 void ThreadCPUMiner(void* parg);
-void CPUMiner(CWallet* pwallet);
+void CPUMiner(CWallet* pwallet, uint64_t nGeneration);
+uint64_t CPUMinerBegin(int nThreads, int nTarget);
+void CPUMinerStop();
+int CPUMinerLiveThreads();
+bool CPUMinerWaitIdle(int64_t nTimeoutMs);
+bool CPUMinerGenerationActive(uint64_t nGeneration);
+void CPUMinerConsumeAcceptedBlock(uint64_t nGeneration);
+/** Stops any running CPU miner, waits for its threads to exit, then starts nThreads. */
+int StartCPUMinerThreads(CWallet* pwallet, int nThreads, int nTarget);
 extern bool fCPUMining;
 extern int nCPUMinerThreads;
 extern int nCPUMineTarget;
