@@ -513,6 +513,8 @@ public:
 
     /** Prune DAG data below nHeight - DAG_PRUNE_DEPTH, preserving epoch boundaries. */
     bool PruneDAGData(CTxDB& txdb, int nHeight);
+    /** Drops side tips that can no longer be candidates of the fork choice. */
+    int PruneStaleDAGTips();
 
     /** A GHOSTDAG-era vertex has no DAGKNIGHT k to seed a retained frontier, so a boundary in
      *  (FORK_HEIGHT_DAG, FORK_HEIGHT_DAGKNIGHT] keeps every DAG-era vertex. */

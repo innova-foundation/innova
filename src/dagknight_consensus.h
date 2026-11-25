@@ -21,6 +21,8 @@ static const uint64_t DK_W_MAX = 32768;                 // spec §16.9
 static const int DK_Z_MAX = 256;                        // spec §4.1 zone bound, blocks
 static const uint64_t DK_VIRTUAL_W_MAX = DK_W_MAX;      // per virtual run; over it the level is a deep contest
 static const int DK_VIRTUAL_MAX_RUNS = 8;               // engine runs per fork-choice call; later levels are deep contests
+static const int DK_SIDE_WORK_K = DK_Z_MAX + 63;        // spec L24.7: Z_MAX + DAG_MERGE_DEPTH - 1
+static const int DK_CANDIDATE_DEPTH = 10000;            // spec §24.15: at least MAX_REORG_DEPTH
 
 struct CDKSelection
 {
@@ -58,13 +60,22 @@ size_t DAGKnightRejectedCount();
 bool DAGKnightForkChoiceActive(const CBlockIndex* pindex);
 // NULL only with no usable leaf. pExtra is added as a candidate leaf when it has no DAG children.
 CBlockIndex* DAGKnightVirtualTip(const CBlockIndex* pExtra = NULL);
+// The same choice level by level with full-walk side work and no cache (tests).
+CBlockIndex* DAGKnightVirtualTipPlain();
 void DAGKnightVirtualInvalidate();
+bool DAGKnightUsableLeaf(const CBlockIndex* p);
+// Side work D(g, t) (spec §24.3); reads no record at or below g. False on a missing record.
+bool DAGKnightSideWork(const CBlockIndex* g, const CBlockIndex* t, uint256& out);
+void DAGKnightSideWorkCacheClear();
+size_t DAGKnightSideWorkCacheSize();
 
 struct CDKVirtualStats
 {
-    int nLeaves = 0;        // candidates after the merge-depth filter
-    int nStaleDropped = 0;  // leaves below it
+    int nLeaves = 0;
+    int nOutside = 0;       // leaves that are not candidates (spec §24.15)
+    int nStaleDropped = 0;  // candidates more than DAG_MERGE_DEPTH below the tallest
     int nDeepContests = 0;
+    int nSideWork = 0;      // deep contests decided by side work
     int nRuns = 0;
     uint64_t nW = 0;
     double dMs = 0;

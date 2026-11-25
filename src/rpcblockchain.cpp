@@ -2645,8 +2645,10 @@ Value getdagknightinfo(const Array& params, bool fHelp)
             Object o;
             o.push_back(Pair("leaves", vs.nLeaves));
             o.push_back(Pair("stale_dropped", vs.nStaleDropped));
+            o.push_back(Pair("outside_window", vs.nOutside));
             o.push_back(Pair("runs", vs.nRuns));
             o.push_back(Pair("deep_contests", vs.nDeepContests));
+            o.push_back(Pair("side_work_contests", vs.nSideWork));
             o.push_back(Pair("w", (int64_t)vs.nW));
             o.push_back(Pair("ms", vs.dMs));
             result.push_back(Pair("consensus_virtual_last", o));
