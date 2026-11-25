@@ -8437,7 +8437,21 @@ bool ValidatePrivacyVNextIndexPersistence(
                 return false;
             }
         }
-        const CBlock activeBlock = GetDAGActiveBlock(block, setSkipped);
+        CBlock activeBlock = GetDAGActiveBlock(block, setSkipped);
+        // Merged transactions write the same indexes as the block's own.
+        if (IsMergesetActiveAtHeight(pindex->nHeight))
+        {
+            CMergesetAcceptRecord rec;
+            std::vector<CTransaction> vMerged;
+            if (!txdb.ReadMergesetAccept(pindex->GetBlockHash(), rec) ||
+                !ReadMergesetAcceptedTxs(rec, vMerged))
+            {
+                strError = strprintf("Boundary-B merged transactions at height %d are unavailable",
+                                     pindex->nHeight);
+                return false;
+            }
+            activeBlock.vtx.insert(activeBlock.vtx.end(), vMerged.begin(), vMerged.end());
+        }
         for (std::vector<CTransaction>::const_iterator txIt =
                  activeBlock.vtx.begin();
              txIt != activeBlock.vtx.end(); ++txIt)
