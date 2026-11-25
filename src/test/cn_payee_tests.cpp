@@ -1252,6 +1252,32 @@ BOOST_AUTO_TEST_CASE(rebase_is_bounded_by_reorg_depth)
     BOOST_CHECK(nBelow * 10 < nFull);
 }
 
+BOOST_AUTO_TEST_CASE(mempool_rebase_bounds_the_undo_leg)
+{
+    LOCK(cs_main);
+    ReplayTree tree(4);
+    unsigned int seed = 91;
+    auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 4; };
+    std::vector<CBlockIndex*> trunk;
+    CBlockIndex* tip = NULL;
+    for (int h = 0; h < 400; ++h) { tip = tree.Add(tip, next()); trunk.push_back(tip); }
+    tree.Persist(tip);
+
+    CTxDB readOnly("r");
+    CCNPayeeState state;
+    const int nTop = (int)trunk.size() - 1;
+    BOOST_REQUIRE(LoadCNPayeeState(readOnly, trunk[nTop - CN_PAYEE_MEMPOOL_MAX_REPLAY], state,
+                                   CN_PAYEE_MEMPOOL_MAX_REPLAY));
+    BOOST_CHECK(SameCNPayeeState(state, tree.Reference(trunk[nTop - CN_PAYEE_MEMPOOL_MAX_REPLAY])));
+    ResetCNPayeeStateCache();
+    BOOST_CHECK(!LoadCNPayeeState(readOnly, trunk[nTop - CN_PAYEE_MEMPOOL_MAX_REPLAY - 1], state,
+                                  CN_PAYEE_MEMPOOL_MAX_REPLAY));
+    ResetCNPayeeStateCache();
+    BOOST_REQUIRE(LoadCNPayeeState(readOnly, trunk[nTop - CN_PAYEE_MEMPOOL_MAX_REPLAY - 1], state,
+                                   MAX_REORG_DEPTH));
+    ResetCNPayeeStateCache();
+}
+
 // File fixture used by the two-node regtest conflict case.
 BOOST_AUTO_TEST_CASE(cn_conflict_block_fixture)
 {

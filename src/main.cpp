@@ -11965,7 +11965,7 @@ static bool RebaseCNPayeeState(CTxDB& txdb, const CCNPayeeState& from, const CBl
         fork = fork->pprev;
         side = side->pprev;
     }
-    if (!fork || tip->nHeight - fork->nHeight > nMaxDepth ||
+    if (!fork || tip->nHeight - fork->nHeight > std::min(nMaxDepth, nMaxForward) ||
         parent->nHeight - fork->nHeight > nMaxForward)
         return false;
     CCNPayeeState base = from;
