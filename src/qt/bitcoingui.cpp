@@ -1650,6 +1650,12 @@ void BitcoinGUI::dropEvent(QDropEvent *event)
 
 void BitcoinGUI::handleURI(QString strURI)
 {
+    // Another program handed this over; the user decides whether it becomes a recipient.
+    showNormalIfMinimized();
+    if (QMessageBox::question(this, tr("Payment request"),
+            tr("Another program asked to add this payment to the send page:\n\n%1\n\nAdd it?").arg(strURI.left(512)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
     // URI has to be valid
     if (sendCoinsPage->handleURI(strURI))
     {

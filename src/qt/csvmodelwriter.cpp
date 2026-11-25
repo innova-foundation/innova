@@ -1,4 +1,5 @@
 #include "csvmodelwriter.h"
+#include "guisafety.h"
 
 #include <QAbstractItemModel>
 #include <QApplication>
@@ -29,7 +30,7 @@ void CSVModelWriter::addColumn(const QString &title, int column, int role)
 
 static void writeValue(QTextStream &f, const QString &value)
 {
-    QString escaped = value;
+    QString escaped = QString::fromStdString(CsvNeutralizeCell(value.toStdString()));
     escaped.replace('"', "\"\"");
     f << "\"" << escaped << "\"";
 }

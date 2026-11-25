@@ -1,4 +1,5 @@
 #include "rpcconsole.h"
+#include "guisafety.h"
 #include "ui_rpcconsole.h"
 
 #include "clientmodel.h"
@@ -60,90 +61,6 @@ signals:
 void RPCExecutor::start()
 {
    // Nothing to do
-}
-
-/**
- * Split shell command line into a list of arguments. Aims to emulate \c bash and friends.
- *
- * - Arguments are delimited with whitespace
- * - Extra whitespace at the beginning and end and between arguments will be ignored
- * - Text can be "double" or 'single' quoted
- * - The backslash \c \ is used as escape character
- *   - Outside quotes, any character can be escaped
- *   - Within double quotes, only escape \c " and backslashes before a \c " or another backslash
- *   - Within single quotes, no escaping is possible and no special interpretation takes place
- *
- * @param[out]   args        Parsed arguments will be appended to this list
- * @param[in]    strCommand  Command line to split
- */
-bool parseCommandLine(std::vector<std::string> &args, const std::string &strCommand)
-{
-    enum CmdParseState
-    {
-        STATE_EATING_SPACES,
-        STATE_ARGUMENT,
-        STATE_SINGLEQUOTED,
-        STATE_DOUBLEQUOTED,
-        STATE_ESCAPE_OUTER,
-        STATE_ESCAPE_DOUBLEQUOTED
-    } state = STATE_EATING_SPACES;
-    std::string curarg;
-    foreach(char ch, strCommand)
-    {
-        switch(state)
-        {
-        case STATE_ARGUMENT: // In or after argument
-        case STATE_EATING_SPACES: // Handle runs of whitespace
-            switch(ch)
-            {
-            case '"': state = STATE_DOUBLEQUOTED; break;
-            case '\'': state = STATE_SINGLEQUOTED; break;
-            case '\\': state = STATE_ESCAPE_OUTER; break;
-            case ' ': case '\n': case '\t':
-                if(state == STATE_ARGUMENT) // Space ends argument
-                {
-                    args.push_back(curarg);
-                    curarg.clear();
-                }
-                state = STATE_EATING_SPACES;
-                break;
-            default: curarg += ch; state = STATE_ARGUMENT;
-            }
-            break;
-        case STATE_SINGLEQUOTED: // Single-quoted string
-            switch(ch)
-            {
-            case '\'': state = STATE_ARGUMENT; break;
-            default: curarg += ch;
-            }
-            break;
-        case STATE_DOUBLEQUOTED: // Double-quoted string
-            switch(ch)
-            {
-            case '"': state = STATE_ARGUMENT; break;
-            case '\\': state = STATE_ESCAPE_DOUBLEQUOTED; break;
-            default: curarg += ch;
-            }
-            break;
-        case STATE_ESCAPE_OUTER: // '\' outside quotes
-            curarg += ch; state = STATE_ARGUMENT;
-            break;
-        case STATE_ESCAPE_DOUBLEQUOTED: // '\' in double-quoted text
-            if(ch != '"' && ch != '\\') curarg += '\\'; // keep '\' for everything but the quote and '\' itself
-            curarg += ch; state = STATE_DOUBLEQUOTED;
-            break;
-        }
-    }
-    switch(state) // final state
-    {
-    case STATE_EATING_SPACES:
-        return true;
-    case STATE_ARGUMENT:
-        args.push_back(curarg);
-        return true;
-    default: // ERROR to end in one of the other states
-        return false;
-    }
 }
 
 void RPCExecutor::request(const QString &command)
@@ -520,40 +437,26 @@ void RPCConsole::updateDAGInfo()
 
 namespace {
 
-// Commands whose arguments are secrets. Matched on the command word only, so a name that
-// merely contains one of these is not caught by accident.
 bool CommandCarriesSecret(const QString& cmd)
 {
-    static const char* const kSensitive[] = {
-        "walletpassphrase", "walletpassphrasechange", "encryptwallet",
-        "importprivkey", "importwallet", "dumpwallet", "dumpprivkey",
-        "z_importphrase", "z_exportphrase", "z_importiv5seed", "z_exportiv5seed",
-        "signrawtransaction", "collateralnode",
-    };
-    const QString first = cmd.trimmed().section(' ', 0, 0).toLower();
-    for (size_t i = 0; i < sizeof(kSensitive) / sizeof(kSensitive[0]); ++i)
-        if (first == QString(kSensitive[i]))
-            return true;
-    return false;
+    return RpcCommandCarriesSecret(cmd.toStdString());
 }
 
-// Commands that reveal a key, seed or passphrase-unlocked wallet.
 bool CommandRevealsSecret(const QString& cmd)
 {
-    const QString first = cmd.trimmed().section(' ', 0, 0).toLower();
-    return first == "dumpprivkey" || first == "dumpwallet" || first == "dumpphrase" ||
-           first == "walletpassphrase" || first.contains("export");
+    return RpcCommandRevealsSecret(cmd.toStdString());
 }
 
 // The command word, with every argument replaced. Keeping the word is deliberate: the
 // user needs to see that their command ran.
 QString RedactCommand(const QString& cmd)
 {
-    const QString trimmed = cmd.trimmed();
-    const QString first = trimmed.section(' ', 0, 0);
-    if (first == trimmed)
-        return first;
-    return first + QString(" [arguments hidden]");
+    const QString word = QString::fromStdString(RpcCommandWord(cmd.toStdString()));
+    if (word.isEmpty())
+        return QString("[command hidden]");
+    if (cmd.trimmed().compare(word, Qt::CaseInsensitive) == 0)
+        return word;
+    return word + QString(" [arguments hidden]");
 }
 
 } // namespace

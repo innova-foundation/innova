@@ -441,6 +441,7 @@ TEST_OBJS= \
     obj/test/transaction_tests.o \
     obj/test/multisig_tests.o \
     obj/test/wallet_tests.o \
+    obj/test/gui_safety_tests.o \
     obj/test/accounting_tests.o \
     obj/test/shielded_pool_reorg_tests.o \
     obj/test/shielded_coinstake_input_tests.o \

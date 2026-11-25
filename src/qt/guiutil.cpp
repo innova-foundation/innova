@@ -10,6 +10,9 @@
 #endif
 
 #include "guiutil.h"
+#include <QTimer>
+#include <QCryptographicHash>
+#include <QMimeData>
 #include "bitcoinaddressvalidator.h"
 #include "walletmodel.h"
 #include "bitcoinunits.h"
@@ -701,6 +704,21 @@ void HelpMessageBox::showOrPrint()
         // On other operating systems, print help text to console
         printToConsole();
 #endif
+}
+
+void setClipboardSecret(const QString& str, int nClearMs)
+{
+    QMimeData* mime = new QMimeData();
+    mime->setText(str);
+    mime->setData("x-kde-passwordManagerHint", QByteArray("secret"));
+    mime->setData("org.nspasteboard.ConcealedType", QByteArray());
+    QApplication::clipboard()->setMimeData(mime, QClipboard::Clipboard);
+    const QByteArray digest = QCryptographicHash::hash(str.toUtf8(), QCryptographicHash::Sha256);
+    QTimer::singleShot(nClearMs, qApp, [digest]() {
+        QClipboard* cb = QApplication::clipboard();
+        if (QCryptographicHash::hash(cb->text().toUtf8(), QCryptographicHash::Sha256) == digest)
+            cb->clear(QClipboard::Clipboard);
+    });
 }
 
 } // namespace GUIUtil

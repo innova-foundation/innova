@@ -167,6 +167,10 @@ namespace GUIUtil
         QString uiOptions;
     };
 
+    // Puts a secret on the clipboard marked for clipboard managers not to keep, and
+    // clears it after nClearMs if it is still there.
+    void setClipboardSecret(const QString& str, int nClearMs = 60000);
+
 } // namespace GUIUtil
 
 #endif // GUIUTIL_H
