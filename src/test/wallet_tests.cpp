@@ -6,6 +6,7 @@
 #include "cn_payee.h"
 #include "privacy_vnext_ffi.h"
 #include "wallet.h"
+#include "coincontrol.h"
 #include "walletdb.h"
 #include "txdb.h"
 
@@ -1222,6 +1223,38 @@ BOOST_AUTO_TEST_CASE(getbalances_matches_individual_getters)
         LOCK(mempool.cs);
         for (const uint256& h : vMempool)
             mempool.remove(wallet.mapWallet[h]);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(split_block_count_is_bounded)
+{
+    BOOST_CHECK(!IsValidSplitBlockCount(0));
+    BOOST_CHECK(!IsValidSplitBlockCount(-3));
+    BOOST_CHECK(!IsValidSplitBlockCount(MAX_SPLIT_BLOCK_OUTPUTS + 1));
+    BOOST_CHECK(IsValidSplitBlockCount(1));
+    BOOST_CHECK(IsValidSplitBlockCount(MAX_SPLIT_BLOCK_OUTPUTS));
+
+    CWallet wallet;
+    CKey key;
+    key.MakeNewKey(true);
+    CScript script;
+    script.SetDestination(key.GetPubKey().GetID());
+    int counts[] = {0, -1, MAX_SPLIT_BLOCK_OUTPUTS + 1};
+    for (int n : counts)
+    {
+        CCoinControl cc;
+        cc.fSplitBlock = true;
+        cc.nSplitBlock = n;
+        std::vector<std::pair<CScript, int64_t> > vecSend;
+        vecSend.push_back(std::make_pair(script, (int64_t)COIN));
+        CWalletTx wtx;
+        CReserveKey reservekey(&wallet);
+        int64_t nFee = 0;
+        int32_t nChangePos = -1;
+        std::string strReason;
+        BOOST_CHECK(!wallet.CreateTransaction(vecSend, wtx, reservekey, nFee, nChangePos, &cc, NULL, &strReason));
+        BOOST_CHECK_EQUAL(strReason, "Invalid UTXO split count");
+
     }
 }
 

@@ -4327,6 +4327,11 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
         if (strFailReason) *strFailReason = _("Transaction amounts must be positive");
         return false;
     }
+    if (coinControl && coinControl->fSplitBlock && !IsValidSplitBlockCount(coinControl->nSplitBlock))
+    {
+        if (strFailReason) *strFailReason = _("Invalid UTXO split count");
+        return false;
+    }
 
     wtxNew.BindWallet(this);
 
@@ -4577,6 +4582,11 @@ bool CWallet::CreateTransactionInner(const vector<pair<CScript, CAmount> >& vecS
     if (vecSend.empty() || nValue < 0)
     {
         strFailReason = _("Transaction amounts must be positive");
+        return false;
+    }
+    if (coinControl && coinControl->fSplitBlock && !IsValidSplitBlockCount(coinControl->nSplitBlock))
+    {
+        strFailReason = _("Invalid UTXO split count");
         return false;
     }
 
