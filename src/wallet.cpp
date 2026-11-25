@@ -16644,11 +16644,11 @@ unsigned int CWallet::ReconcilePrivacyVNextNotes()
                 vCandidates.push_back(std::make_pair(vPrivacyVNextNotes[i].txhash,
                                                      vPrivacyVNextNotes[i].nOutputIndex));
     }
-    std::set<uint256> setGone;
+    std::map<uint256, uint256> mapGone;   // txhash -> the off-chain block holding it
     for (size_t c = 0; c < vCandidates.size(); ++c)
     {
         const uint256& txhash = vCandidates[c].first;
-        if (setGone.count(txhash))
+        if (mapGone.count(txhash))
             continue;
         // Drop only on positive evidence; a failed lookup can also mean the tx index lacks
         // the transaction.
@@ -16665,12 +16665,20 @@ unsigned int CWallet::ReconcilePrivacyVNextNotes()
         // positive evidence. Not indexed at all is not: the index may not
         // reach back this far.
         if (mi != mapBlockIndex.end() && mi->second != NULL && !mi->second->IsInMainChain())
-            setGone.insert(txhash);
+            mapGone[txhash] = hashBlock;
     }
-    if (setGone.empty())
+    if (mapGone.empty())
         return 0;
 
-    LOCK(cs_shielded);
+    // Re-checked under both locks: a reorg between the passes can put the block back.
+    LOCK2(cs_main, cs_shielded);
+    std::set<uint256> setGone;
+    for (std::map<uint256, uint256>::const_iterator it = mapGone.begin(); it != mapGone.end(); ++it)
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(it->second);
+        if (mi != mapBlockIndex.end() && mi->second != NULL && !mi->second->IsInMainChain())
+            setGone.insert(it->first);
+    }
     unsigned int nDropped = 0;
     for (size_t i = vPrivacyVNextNotes.size(); i > 0; --i)
     {
