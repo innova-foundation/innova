@@ -37,6 +37,7 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 #include <memory>
 #include <atomic>
 #include "dag.h"
+#include <deque>
 #include "dagknight_shadow.h"
 #include "dagknight_consensus.h"
 #include "dagheaders.h"
@@ -6918,6 +6919,33 @@ static void QueueBlockInventory(CNode* pfrom, const uint256& hash, std::set<uint
     CInv inv(MSG_BLOCK, hash);
     LOCK(pfrom->cs_inventory);
     pfrom->vInventoryToSend.push_back(inv);
+}
+
+static std::set<uint256> setCompetingRelayed;
+static std::deque<uint256> dqCompetingRelayed;
+
+bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest)
+{
+    if (!pindex || !pindex->phashBlock || pindex->IsInvalid())
+        return false;
+    if (!IsMergesetActiveAtHeight(pindex->nHeight))
+        return false;
+    if (pindex->nHeight + DAG_MERGE_DEPTH < nBest)
+        return false;
+    return !DAGKnightIsRejected(*pindex->phashBlock);
+}
+
+bool NoteCompetingBlockRelayed(const uint256& hash)
+{
+    if (!setCompetingRelayed.insert(hash).second)
+        return false;
+    dqCompetingRelayed.push_back(hash);
+    while (dqCompetingRelayed.size() > MAX_COMPETING_RELAYED)
+    {
+        setCompetingRelayed.erase(dqCompetingRelayed.front());
+        dqCompetingRelayed.pop_front();
+    }
+    return true;
 }
 
 void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce)
@@ -19310,7 +19338,10 @@ bool CBlock::AcceptBlock()
 
     // Relay inventory, but don't relay old inventory during initial block download
     int nBlockEstimate = Checkpoints::GetTotalBlocksEstimate();
-    if (hashBestChain == hash)
+    std::map<uint256, CBlockIndex*>::const_iterator miNew = mapBlockIndex.find(hash);
+    const bool fRelayCompeting = hashBestChain != hash && miNew != mapBlockIndex.end() &&
+        ShouldRelayCompetingBlock(miNew->second, nBestHeight) && NoteCompetingBlockRelayed(hash);
+    if (hashBestChain == hash || fRelayCompeting)
     {
         LOCK(cs_vNodes);
         for (CNode* pnode : vNodes)
