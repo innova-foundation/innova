@@ -21,6 +21,7 @@ static const uint64_t DK_W_MAX = 32768;                 // spec §16.9
 static const int DK_Z_MAX = 256;                        // spec §4.1 zone bound, blocks
 static const uint64_t DK_VIRTUAL_W_MAX = DK_W_MAX;      // per virtual run; over it the level is a deep contest
 static const int DK_VIRTUAL_MAX_RUNS = 8;               // engine runs per fork-choice call; later levels are deep contests
+static const int DK_SIDE_WORK_K = DK_Z_MAX + 63;        // spec L24.7: Z_MAX + DAG_MERGE_DEPTH - 1
 
 struct CDKSelection
 {
@@ -59,6 +60,10 @@ bool DAGKnightForkChoiceActive(const CBlockIndex* pindex);
 // NULL only with no usable leaf. pExtra is added as a candidate leaf when it has no DAG children.
 CBlockIndex* DAGKnightVirtualTip(const CBlockIndex* pExtra = NULL);
 void DAGKnightVirtualInvalidate();
+// Side work D(g, t) (spec §24.3); reads no record at or below g. False on a missing record.
+bool DAGKnightSideWork(const CBlockIndex* g, const CBlockIndex* t, uint256& out);
+void DAGKnightSideWorkCacheClear();
+size_t DAGKnightSideWorkCacheSize();
 
 struct CDKVirtualStats
 {

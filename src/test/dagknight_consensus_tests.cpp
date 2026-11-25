@@ -95,9 +95,12 @@ struct NodeDag
     CBlockIndex* pOldBest;
     bool fOldRegTest, fOldTestNet;
     CBigNum bnOldLimit;
+    int nOldG;
 
     NodeDag()
     {
+        nOldG = nRegtestDAGKnightConsensusHeight;
+        DAGKnightSideWorkCacheClear();
         fOldRegTest = fRegTest;
         fOldTestNet = fTestNet;
         bnOldLimit = bnProofOfWorkLimit;
@@ -118,6 +121,8 @@ struct NodeDag
             delete vBlocks[i];
         }
         DAGKnightVirtualInvalidate();
+        DAGKnightSideWorkCacheClear();
+        nRegtestDAGKnightConsensusHeight = nOldG;
         pindexBest = pOldBest;
         bnProofOfWorkLimit = bnOldLimit;
         fRegTest = fOldRegTest;
@@ -426,6 +431,208 @@ BOOST_AUTO_TEST_CASE(node_virtual_over_root_shape)
     const CDKVirtualStats st = GetDAGKnightVirtualStats();
     BOOST_CHECK(st.nRuns <= DK_VIRTUAL_MAX_RUNS);
     BOOST_CHECK_EQUAL(st.nDeepContests, 0);
+}
+
+namespace {
+// Side root g; an honest side of nLevels levels of nWidth blocks (each merges the previous level), closed by
+// one leaf merging its top level; a private chain of nPrivate blocks on g, block j merging the honest block
+// nMergeLag levels below it when nMergeLag > 0.
+struct ContestShape : NodeDag
+{
+    int g, honestLeaf, privLeaf, privRoot, honestRoot;
+    ContestShape(int nLevels, int nWidth, int nPrivate, int nMergeLag = 0)
+    {
+        nRegtestDAGKnightConsensusHeight = BaseHeight();
+        const int a = Add(-1, 9);
+        Record(a, {});
+        g = Add(a, 9);
+        Record(g, {});
+        std::vector<std::vector<int>> lev(1, std::vector<int>(1, g));
+        for (int i = 1; i <= nLevels; i++)
+        {
+            std::vector<int> cur;
+            for (int w = 0; w < nWidth; w++)
+            {
+                const int b = Add(lev.back()[0], 9);
+                Record(b, std::vector<int>(lev.back().begin() + 1, lev.back().end()));
+                cur.push_back(b);
+            }
+            lev.push_back(cur);
+        }
+        honestRoot = lev[1][0];
+        honestLeaf = Add(lev.back()[0], 9);
+        Record(honestLeaf, std::vector<int>(lev.back().begin() + 1, lev.back().end()));
+        int y = g;
+        for (int j = 1; j <= nPrivate; j++)
+        {
+            const int b = Add(y, 9);
+            std::vector<int> m;
+            if (nMergeLag > 0 && j >= 2 && j - nMergeLag >= 1 && j - nMergeLag <= nLevels)
+                m.push_back(lev[j - nMergeLag][0]);
+            Record(b, m);
+            if (j == 1) privRoot = b;
+            y = b;
+        }
+        privLeaf = y;
+    }
+    uint256 W(int n) const
+    {
+        uint256 r = 0;
+        for (int i = 0; i < n; i++) r += vBlocks[g]->GetDAGBlockWork();
+        return r;
+    }
+};
+} // namespace
+
+// Spec §24.3 recorded past: a block reached only through an entry cut at h - 64 is not counted.
+BOOST_AUTO_TEST_CASE(side_work_is_over_the_recorded_past)
+{
+    NodeDag d;
+    nRegtestDAGKnightConsensusHeight = NodeDag::BaseHeight();
+    std::vector<int> h(1, d.Add(-1, 11));
+    d.Record(h[0], {});
+    for (int i = 1; i <= 80; i++) { h.push_back(d.Add(h.back(), 11)); d.Record(h.back(), {}); }
+    const int o = d.Add(h[5], 12);
+    d.Record(o, {});
+    std::vector<int> a(1, h[0]);
+    for (int j = 1; j <= 20; j++)
+    {
+        a.push_back(d.Add(a.back(), 13));
+        d.Record(a.back(), j == 8 ? std::vector<int>(1, o) : std::vector<int>());
+    }
+    const int t = d.Add(h[80], 14);
+    d.Record(t, {a[20]});
+    uint256 dt;
+    BOOST_REQUIRE(DAGKnightSideWork(d.vBlocks[h[0]], d.vBlocks[t], dt));
+    uint256 w = 0;
+    for (int i = 0; i < 81; i++) w += d.vBlocks[t]->GetDAGBlockWork();
+    BOOST_CHECK(dt == w);  // reference: 81 over the recorded past, 82 over the full past
+}
+
+// Spec §24.3: only blocks at or above G count.
+BOOST_AUTO_TEST_CASE(side_work_counts_from_g)
+{
+    ContestShape e(100, 2, 166);
+    nRegtestDAGKnightConsensusHeight = e.vBlocks[e.g]->nHeight + 11;
+    uint256 dh, dp;
+    BOOST_REQUIRE(DAGKnightSideWork(e.vBlocks[e.g], e.vBlocks[e.honestLeaf], dh));
+    BOOST_REQUIRE(DAGKnightSideWork(e.vBlocks[e.g], e.vBlocks[e.privLeaf], dp));
+    BOOST_CHECK(dh == e.W(181));
+    BOOST_CHECK(dp == e.W(156));
+}
+
+namespace {
+// A pruned node after a restart: anchor records of blocks at or below nHeight gone, every cached state dropped.
+void PruneRecordsAtOrBelow(NodeDag& d, int nHeight)
+{
+    std::vector<std::pair<uint256, bool> > v;
+    std::string e;
+    for (size_t i = 0; i < d.vHashes.size(); i++) g_dagManager.GetDAGMergeSet(d.vHashes[i], v, e);
+    for (size_t i = 0; i < d.vHashes.size(); i++)
+        if (d.vBlocks[i]->nHeight <= nHeight) g_dagManager.TestEraseAnchorRecord(d.vHashes[i]);
+    g_dagManager.TestClearAnchorCaches();
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(side_work_matches_reference_vectors)
+{
+    std::ifstream f((std::string(BOOST_PP_STRINGIZE(TEST_DATA_DIR)) + "/dagknight_side_work.vec").c_str());
+    BOOST_REQUIRE(f.good());
+    std::string tok;
+    int nDags = 0, nQueries = 0;
+    while (f >> tok)
+    {
+        BOOST_REQUIRE_EQUAL(tok, "D");
+        long nId;
+        int n, nG;
+        f >> nId >> n >> nG;
+        NodeDag d;
+        nRegtestDAGKnightConsensusHeight = NodeDag::BaseHeight() + nG;
+        for (int i = 0; i < n; i++)
+        {
+            int nm, sp;
+            f >> nm >> sp;
+            std::vector<int> m(nm);
+            for (int& x : m) f >> x;
+            BOOST_REQUIRE_EQUAL(d.Add(sp, 20 + (unsigned int)(nId % 7)), i);
+            d.Record(i, m);
+        }
+        int q;
+        f >> tok >> q;
+        BOOST_REQUIRE_EQUAL(tok, "Q");
+        std::vector<std::pair<std::pair<int, int>, uint256> > vQ;
+        for (int i = 0; i < q; i++)
+        {
+            int g, t;
+            long nD;
+            f >> g >> t >> nD;
+            uint256 w = 0;
+            for (long k = 0; k < nD; k++) w += d.vBlocks[0]->GetDAGBlockWork();
+            vQ.push_back(std::make_pair(std::make_pair(g, t), w));
+        }
+        // cold, then warm, then with every record at or below g removed (ascending g), warm and cold
+        std::stable_sort(vQ.begin(), vQ.end(), [&](const std::pair<std::pair<int, int>, uint256>& a,
+                                                   const std::pair<std::pair<int, int>, uint256>& b) {
+            return d.vBlocks[a.first.first]->nHeight < d.vBlocks[b.first.first]->nHeight;
+        });
+        for (int pass = 0; pass < 4; pass++)
+            for (const auto& e : vQ)
+            {
+                const CBlockIndex* g = d.vBlocks[e.first.first];
+                if (pass >= 2)
+                    PruneRecordsAtOrBelow(d, g->nHeight);
+                if (pass != 1 && pass != 2)
+                    DAGKnightSideWorkCacheClear();
+                uint256 out;
+                BOOST_REQUIRE_MESSAGE(DAGKnightSideWork(g, d.vBlocks[e.first.second], out),
+                                      "dag " << nId << " pass " << pass);
+                BOOST_CHECK_MESSAGE(out == e.second, "dag " << nId << " pass " << pass << " g " << e.first.first
+                                                           << " t " << e.first.second);
+                if (pass == 0) nQueries++;
+            }
+        nDags++;
+    }
+    BOOST_CHECK_EQUAL(nDags, 46);
+    BOOST_CHECK_EQUAL(nQueries, 540);
+}
+
+namespace {
+long Units(const NodeDag& d, const uint256& w)
+{
+    const uint256 u = d.vBlocks[0]->GetDAGBlockWork();
+    long n = 0;
+    uint256 acc = 0;
+    while (acc < w && n < 1000000) { acc += u; n++; }
+    return acc == w ? n : -1;
+}
+} // namespace
+
+// The floor G: chain blocks and entries below G count nothing, also between c* and t.
+BOOST_AUTO_TEST_CASE(side_work_floor_above_the_cut)
+{
+    NodeDag d;
+    std::vector<int> c(1, d.Add(-1, 66));
+    d.Record(c[0], {});
+    for (int i = 1; i <= 900; i++) { c.push_back(d.Add(c.back(), 66)); d.Record(c.back(), {}); }
+    const int x = d.Add(c[640], 67);
+    d.Record(x, {});
+    const int y = d.Add(c[641], 66);
+    d.Record(y, {x});
+    nRegtestDAGKnightConsensusHeight = d.vBlocks[c[700]]->nHeight;
+    for (int g : {0, 10, 300})
+    {
+        DAGKnightSideWorkCacheClear();
+        uint256 w;
+        BOOST_REQUIRE(DAGKnightSideWork(d.vBlocks[c[g]], d.vBlocks[c[900]], w));
+        BOOST_CHECK_EQUAL(Units(d, w), 201);
+        BOOST_REQUIRE(DAGKnightSideWork(d.vBlocks[c[g]], d.vBlocks[y], w));
+        BOOST_CHECK(w == 0);
+    }
+    nRegtestDAGKnightConsensusHeight = d.vBlocks[c[600]]->nHeight;
+    DAGKnightSideWorkCacheClear();
+    uint256 w;
+    BOOST_REQUIRE(DAGKnightSideWork(d.vBlocks[c[0]], d.vBlocks[y], w));
+    BOOST_CHECK_EQUAL(Units(d, w), 44);
 }
 
 BOOST_AUTO_TEST_CASE(rejected_memory_is_bounded)

@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
 
 namespace {
 
@@ -323,6 +324,155 @@ void DAGKnightVirtualInvalidate()
 CDKVirtualStats GetDAGKnightVirtualStats()
 {
     return g_virtualStats;
+}
+
+static_assert(DK_SIDE_WORK_K == DK_Z_MAX + DAG_MERGE_DEPTH - 1, "L24.7 bound");
+
+namespace {
+const size_t DK_SIDE_CACHE_MAX = 1 << 18;
+
+struct HashKey
+{
+    size_t operator()(const uint256& h) const { return (size_t)h.Get64(0); }
+};
+struct PairKey
+{
+    size_t operator()(const std::pair<uint256, uint256>& p) const
+    {
+        return (size_t)(p.first.Get64(0) ^ (p.second.Get64(0) * 0x9e3779b97f4a7c15ULL));
+    }
+};
+
+// One block from G: own work, step = own + recorded mergeset work, and per entry the height where the
+// entry's chain leaves the block's (h(LCCA)). Entry x counts for level g iff that height > h(g).
+struct StepRec
+{
+    uint256 nOwn;
+    uint256 nStep;
+    std::vector<std::pair<int, uint256> > vEntry;
+};
+
+int g_nSideCacheG = -1;
+std::unordered_map<uint256, StepRec, HashKey> g_mapStep;
+std::unordered_map<std::pair<uint256, uint256>, uint256, PairKey> g_mapSideBase; // D(g, c*) by (s, c*)
+
+int SideWorkFloor()
+{
+    const int nG = GetDAGKnightConsensusHeight();
+    return nG == PRIVACY_VNEXT_HEIGHT_UNSET ? 0 : nG;
+}
+
+template <class M>
+void CacheTrim(M& m)
+{
+    if (m.size() >= DK_SIDE_CACHE_MAX)
+        m.clear();
+}
+
+// Pure functions of the records and G; emptied on a G change (tests), each one when full, only between calls.
+void SideCacheCheck(int nFloor)
+{
+    if (nFloor != g_nSideCacheG)
+    {
+        g_mapStep.clear();
+        g_mapSideBase.clear();
+        g_nSideCacheG = nFloor;
+    }
+    CacheTrim(g_mapStep);
+    CacheTrim(g_mapSideBase);
+}
+
+const StepRec* Step(const CBlockIndex* y, int nFloor)
+{
+    std::unordered_map<uint256, StepRec, HashKey>::const_iterator it = g_mapStep.find(y->GetBlockHash());
+    if (it != g_mapStep.end())
+        return &it->second;
+    std::vector<std::pair<uint256, bool> > v;
+    std::string strErr;
+    if (!g_dagManager.GetDAGMergeSet(y->GetBlockHash(), v, strErr))
+        return NULL;
+    StepRec r;
+    if (y->nHeight >= nFloor) r.nOwn = y->GetDAGBlockWork();
+    r.nStep = r.nOwn;
+    for (const auto& e : v)
+    {
+        const CBlockIndex* x = Index(e.first);
+        if (!x)
+            return NULL;
+        if (x->nHeight < nFloor)
+            continue;
+        const CBlockIndex* l = Lcca({x, y});
+        const uint256 w = x->GetDAGBlockWork();
+        r.nStep += w;
+        r.vEntry.push_back(std::make_pair(l ? l->nHeight : -1, w));
+    }
+    return &(g_mapStep[y->GetBlockHash()] = r);
+}
+
+// D(g, c) by the walk of chain(c) down to g; cached under (s, c).
+bool SideBase(const CBlockIndex* g, const CBlockIndex* c, int nFloor, uint256& out)
+{
+    const CBlockIndex* s = Anc(c, g->nHeight + 1);
+    if (!s)
+        return false;
+    const std::pair<uint256, uint256> key(s->GetBlockHash(), c->GetBlockHash());
+    std::unordered_map<std::pair<uint256, uint256>, uint256, PairKey>::const_iterator it = g_mapSideBase.find(key);
+    if (it != g_mapSideBase.end()) { out = it->second; return true; }
+    uint256 acc = 0;
+    for (const CBlockIndex* y = c; y != g; y = y->pprev)
+    {
+        if (!y || y->nHeight <= g->nHeight)
+            return false;
+        const StepRec* r = Step(y, nFloor);
+        if (!r)
+            return false;
+        acc += r->nOwn;
+        for (const auto& e : r->vEntry)
+            if (e.first > g->nHeight) acc += e.second;
+    }
+    g_mapSideBase[key] = acc;
+    out = acc;
+    return true;
+}
+
+const CBlockIndex* SideCut(const CBlockIndex* g, const CBlockIndex* t)
+{
+    return Anc(t, std::min(t->nHeight, g->nHeight + DK_SIDE_WORK_K));
+}
+
+} // namespace
+
+bool DAGKnightSideWork(const CBlockIndex* g, const CBlockIndex* t, uint256& out)
+{
+    out = 0;
+    if (!g || !t || t->nHeight <= g->nHeight || Anc(t, g->nHeight) != g)
+        return false;
+    const int nFloor = SideWorkFloor();
+    SideCacheCheck(nFloor);
+    const CBlockIndex* c = SideCut(g, t);
+    uint256 acc;
+    if (!SideBase(g, c, nFloor, acc))
+        return false;
+    for (const CBlockIndex* y = t; y != c; y = y->pprev)
+    {
+        const StepRec* r = Step(y, nFloor);
+        if (!r)
+            return false;
+        acc += r->nStep;
+    }
+    out = acc;
+    return true;
+}
+
+void DAGKnightSideWorkCacheClear()
+{
+    g_mapStep.clear();
+    g_mapSideBase.clear();
+}
+
+size_t DAGKnightSideWorkCacheSize()
+{
+    return g_mapStep.size() + g_mapSideBase.size();
 }
 
 static bool UsableLeaf(const CBlockIndex* p)
