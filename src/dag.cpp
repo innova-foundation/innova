@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "dag.h"
+#include "dagknight_consensus.h"
 #include "dagknight_shadow.h"
 #include "main.h"
 #include "txdb.h"
@@ -2080,6 +2081,46 @@ int CDAGManager::ClampPruneBoundary(int nPruneBelow)
     return nPruneBelow;
 }
 
+int CDAGManager::PruneStaleDAGTips()
+{
+    LOCK(cs_dag);
+    int nErased = 0;
+    // Stale side tips past the merge depth can never be merged. From G only a tip that can never again be a
+    // candidate goes: more than DK_CANDIDATE_DEPTH below the tallest usable tip and off the best chain (spec §24.15).
+    const bool fDKPrune = DAGKnightForkChoiceActive(pindexBest);
+    const CBlockIndex* pTallest = NULL;
+    if (fDKPrune)
+        for (const uint256& h : setDAGTips)
+        {
+            std::map<uint256, CBlockIndex*>::const_iterator ti = mapBlockIndex.find(h);
+            if (ti != mapBlockIndex.end() && DAGKnightUsableLeaf(ti->second) &&
+                (!pTallest || ti->second->nHeight > pTallest->nHeight))
+                pTallest = ti->second;
+        }
+    for (std::set<uint256>::iterator it = setDAGTips.begin(); it != setDAGTips.end(); )
+    {
+        std::map<uint256, CBlockIndex*>::const_iterator ti = mapBlockIndex.find(*it);
+        bool fErase = false;
+        if (ti != mapBlockIndex.end() && ti->second && ti->second != pindexBest)
+        {
+            if (fDKPrune)
+                fErase = pTallest && ti->second->nHeight + DK_CANDIDATE_DEPTH < pTallest->nHeight &&
+                         !(pindexBest && ti->second->GetAncestor(pindexBest->nHeight) == pindexBest);
+            else
+                fErase = ti->second->nHeight + DAG_MERGE_DEPTH < nBestHeight &&
+                         ti->second->nChainTrust <= nBestChainTrust;
+        }
+        if (fErase)
+        {
+            setDAGTips.erase(it++);
+            nErased++;
+        }
+        else
+            ++it;
+    }
+    return nErased;
+}
+
 bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
 {
     LOCK(cs_dag);
@@ -2176,17 +2217,7 @@ bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
         mapAnchorRecords.erase(hash);
     }
 
-    // Stale side tips past the merge depth can never be merged.
-    for (std::set<uint256>::iterator it = setDAGTips.begin(); it != setDAGTips.end(); )
-    {
-        std::map<uint256, CBlockIndex*>::const_iterator ti = mapBlockIndex.find(*it);
-        if (ti != mapBlockIndex.end() && ti->second && ti->second != pindexBest &&
-            ti->second->nHeight + DAG_MERGE_DEPTH < nBestHeight &&
-            ti->second->nChainTrust <= nBestChainTrust)
-            setDAGTips.erase(it++);
-        else
-            ++it;
-    }
+    PruneStaleDAGTips();
 
     if (nPruned > 0)
         printf("PruneDAGData: pruned %d entries below height %d (%d remaining)\n",
