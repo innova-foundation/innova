@@ -15983,7 +15983,8 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
     // Only transactions carrying a note still without a position need a trial scan.
     std::set<uint256> setWantedTx, setWantedPastZero;
     CHashWriter wantedHasher(SER_GETHASH, 0);
-    wantedHasher << state.hashBoundaryBlock << state.nVNextTreeSize << nBase;
+    wantedHasher << state.hashBoundaryBlock << state.nVNextTreeSize << nBase
+                 << GetPrivacyVNextScanIndexCount();
     for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
     {
         const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
