@@ -1516,11 +1516,14 @@ bool SendMessages(CNode* pto, bool fSendTrickle);
 // BIP130 tip announcement: headers to a sendheaders peer, inv otherwise. Distinct
 // from the vInventoryToSend queue, which answers requests and is always inv.
 void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce);
-// A valid non-tip block from the mergeset fork within DAG_MERGE_DEPTH of the tip, so peers can merge it.
+// A valid non-tip block from the mergeset fork within COMPETING_RELAY_DEPTH of the tip, so peers can merge it.
+// Below DAG_MERGE_DEPTH so a block still fits the merge window after crossing the network.
+static const int COMPETING_RELAY_DEPTH = 60;
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;
 bool NoteCompetingBlockRelayed(const uint256& hash);
+void ClearCompetingRelayed();   // tests only
 bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly = false);
 
 //void PushGetBlocks(CNode* pnode, CBlockIndex* pindexBegin, uint256 hashEnd);

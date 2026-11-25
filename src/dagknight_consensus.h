@@ -55,6 +55,7 @@ static const size_t DK_REJECTED_MAX = 10000;
 void DAGKnightNoteRejected(const uint256& hash);
 bool DAGKnightIsRejected(const uint256& hash);
 size_t DAGKnightRejectedCount();
+void DAGKnightClearRejected();   // tests only
 
 // Fork choice: the DAGKnight virtual over the DAG leaves, from G on.
 bool DAGKnightForkChoiceActive(const CBlockIndex* pindex);

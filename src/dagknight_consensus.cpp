@@ -317,6 +317,12 @@ size_t DAGKnightRejectedCount()
     return g_setRejected.size();
 }
 
+void DAGKnightClearRejected()
+{
+    g_setRejected.clear();
+    g_vRejectedOrder.clear();
+}
+
 void DAGKnightVirtualInvalidate()
 {
     g_virtual.fValid = false;

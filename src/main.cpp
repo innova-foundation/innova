@@ -36,8 +36,8 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 
 #include <memory>
 #include <atomic>
-#include "dag.h"
 #include <deque>
+#include "dag.h"
 #include "dagknight_shadow.h"
 #include "dagknight_consensus.h"
 #include "dagheaders.h"
@@ -6921,6 +6921,7 @@ static void QueueBlockInventory(CNode* pfrom, const uint256& hash, std::set<uint
     pfrom->vInventoryToSend.push_back(inv);
 }
 
+static_assert(COMPETING_RELAY_DEPTH < DAG_MERGE_DEPTH, "relay margin must sit inside the merge window");
 static std::set<uint256> setCompetingRelayed;
 static std::deque<uint256> dqCompetingRelayed;
 
@@ -6930,9 +6931,15 @@ bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest)
         return false;
     if (!IsMergesetActiveAtHeight(pindex->nHeight))
         return false;
-    if (pindex->nHeight + DAG_MERGE_DEPTH < nBest)
+    if (pindex->nHeight + COMPETING_RELAY_DEPTH < nBest)
         return false;
     return !DAGKnightIsRejected(*pindex->phashBlock);
+}
+
+void ClearCompetingRelayed()
+{
+    setCompetingRelayed.clear();
+    dqCompetingRelayed.clear();
 }
 
 bool NoteCompetingBlockRelayed(const uint256& hash)
