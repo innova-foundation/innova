@@ -1814,6 +1814,28 @@ BOOST_AUTO_TEST_CASE(stale_tip_pruning_ignores_unusable_tips)
     BOOST_CHECK(DAGKnightVirtualTipPlain() == pv);
 }
 
+// A usable leaf under an unusable tip that reaches more than DAG_MERGE_DEPTH below the best block is still
+// found: the walk floor is DK_Z_MAX below the best block.
+BOOST_AUTO_TEST_CASE(usable_leaf_behind_a_deep_unusable_tip)
+{
+    NodeDag d;
+    nRegtestDAGKnightConsensusHeight = NodeDag::BaseHeight();
+    std::vector<int> c(1, d.Add(-1, 70));
+    d.Record(c[0], {});
+    for (int i = 1; i < 400; i++) { c.push_back(d.Add(c.back(), 70)); d.Record(c.back(), {}); }
+    const int nDepth = DAG_MERGE_DEPTH + 60;
+    const int s = d.Add(c[c.size() - 1 - nDepth - 1], 71);
+    d.Record(s, {});
+    int z = s;
+    for (int i = 0; i < 100; i++) { z = d.Add(z, 72); d.Record(z, {}); d.vBlocks[z]->SetFailedValid(); }
+    BOOST_REQUIRE(d.vBlocks[c.back()]->nHeight - d.vBlocks[s]->nHeight == nDepth);
+    BOOST_REQUIRE(d.vBlocks[c.back()]->nHeight - d.vBlocks[z]->nHeight < DAG_MERGE_DEPTH);
+    pindexBest = d.vBlocks[c.back()];
+    const CBlockIndex* pv = DAGKnightVirtualTip();
+    BOOST_REQUIRE(pv == d.vBlocks[c.back()]);
+    BOOST_CHECK_EQUAL(GetDAGKnightVirtualStats().nLeaves, 2);
+}
+
 // A tip on the best block's chain is never pruned, however deep its fork below the tallest tip.
 BOOST_AUTO_TEST_CASE(stale_tip_pruning_keeps_the_best_chain)
 {
