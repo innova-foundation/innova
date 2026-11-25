@@ -2125,7 +2125,10 @@ bool CDAGManager::PruneDAGData(CTxDB& txdb, int nHeight)
 {
     LOCK(cs_dag);
 
-    const int nDepth = nRegtestDAGPruneDepth > 0 ? nRegtestDAGPruneDepth : DAG_PRUNE_DEPTH;
+    int nDepth = nRegtestDAGPruneDepth > 0 ? nRegtestDAGPruneDepth : DAG_PRUNE_DEPTH;
+    // The fork choice reads records of chains up to DK_CANDIDATE_DEPTH + DK_SIDE_WORK_K below its tallest leaf.
+    if (GetDAGKnightConsensusHeight() != PRIVACY_VNEXT_HEIGHT_UNSET)
+        nDepth = std::max(nDepth, DK_CANDIDATE_DEPTH + DK_SIDE_WORK_K + 1);
     int nPruneBelow = ClampPruneBoundary(nHeight - nDepth);
     if (nPruneBelow <= 0)
         return true; // nothing to prune

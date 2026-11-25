@@ -12,6 +12,7 @@
 #include "../dagknight_consensus.h"
 #include "../dagknight_shadow.h"
 #include "../main.h"
+#include "../txdb.h"
 
 #include <algorithm>
 #include <fstream>
@@ -1959,6 +1960,37 @@ BOOST_AUTO_TEST_CASE(cost_many_long_sides)
                            << " ms, cache " << DAGKnightSideWorkCacheSize());
         BOOST_CHECK(r.dBlock < 100 && r.dCold < 2000);
         BOOST_CHECK(DAGKnightSideWorkCacheSize() <= 2 * ((size_t)1 << 18));
+    }
+}
+
+// A real PruneDAGData run: from G the prune depth never goes below X + K, also with a smaller regtest override.
+BOOST_AUTO_TEST_CASE(prune_dag_data_keeps_candidate_records)
+{
+    const int X = DK_CANDIDATE_DEPTH;
+    for (int nDepth : {X, X - 3000})
+    {
+        WinShape e(X - 150, 2, X, 40);
+        const CBlockIndex* pv = DAGKnightVirtualTip();
+        const CDKVirtualStats st0 = GetDAGKnightVirtualStats();
+        BOOST_CHECK(pv == e.vBlocks[e.heavy]);
+        const int nWasDepth = nRegtestDAGPruneDepth;
+        const int nWasBelow = g_dagManager.GetPrunedBelowHeight();
+        nRegtestDAGPruneDepth = nDepth;
+        CBlockIndex* pWas = pindexBest;
+        pindexBest = const_cast<CBlockIndex*>(pv);
+        {
+            CTxDB txdb;
+            BOOST_REQUIRE(g_dagManager.PruneDAGData(txdb, e.vBlocks[e.thin]->nHeight));
+        }
+        pindexBest = pWas;
+        nRegtestDAGPruneDepth = nWasDepth;
+        g_dagManager.TestClearAnchorCaches();
+        const CBlockIndex* pc = ZCold();
+        const CDKVirtualStats st = GetDAGKnightVirtualStats();
+        BOOST_CHECK_MESSAGE(pc == pv, "depth " << nDepth);
+        BOOST_CHECK_EQUAL(st.nSideWork, st0.nSideWork);
+        BOOST_CHECK_EQUAL(st.nSideWork, st.nDeepContests);
+        g_dagManager.SetPrunedBelowHeight(nWasBelow);
     }
 }
 
