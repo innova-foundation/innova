@@ -560,6 +560,14 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
 // Regtest RPC only: the next template on this thread commits exactly these DAG parents.
 thread_local std::vector<uint256> tl_vRegtestTemplateParents;
 
+// Bounded by the reorg depth; unbounded only before any state is persisted (first block at activation).
+static bool LoadTemplateCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state)
+{
+    CCNPayeeState persisted;
+    const bool fPersisted = txdb.ReadCNPayeeState(persisted) == TXDB_READ_FOUND;
+    return LoadCNPayeeState(txdb, parent, state, fPersisted ? MAX_REORG_DEPTH : -1);
+}
+
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees, int* pnCNPaymentOut,
                        const CScript* pPayoutScript)
 {
@@ -992,7 +1000,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             CScript payee;
             if (IsCNPayeeActiveAtHeight(nHeight))
             {
-                if (!LoadCNPayeeState(txdb, pindexPrev, cnPayeeState))
+                if (!LoadTemplateCNPayeeState(txdb, pindexPrev, cnPayeeState))
                 {
                     printf("CreateNewBlock: CN payee state unavailable\n");
                     return NULL;
@@ -1638,7 +1646,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 {
                     if (!fCNPayeeStateLoaded)
                     {
-                        if (!LoadCNPayeeState(txdb, pindexPrev, cnPayeeState))
+                        if (!LoadTemplateCNPayeeState(txdb, pindexPrev, cnPayeeState))
                         {
                             printf("CreateNewBlock: CN payee state unavailable, skipping "
                                    "IV5 attestation %s\n",
