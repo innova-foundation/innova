@@ -8,6 +8,8 @@
 #include "wallet.h"
 #include "coincontrol.h"
 #include "walletdb.h"
+#include "db.h"
+#include <boost/filesystem.hpp>
 #include "txdb.h"
 
 // how many times to run all the tests to have a chance to catch errors that only show up with particular random shuffles
@@ -1256,6 +1258,23 @@ BOOST_AUTO_TEST_CASE(split_block_count_is_bounded)
         BOOST_CHECK_EQUAL(strReason, "Invalid UTXO split count");
 
     }
+}
+
+BOOST_AUTO_TEST_CASE(backup_refuses_live_wallet_file)
+{
+    boost::filesystem::path dir = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("bk-%%%%-%%%%");
+    boost::filesystem::create_directories(dir / "sub");
+    boost::filesystem::path src = dir / "wallet.dat";
+    { FILE* f = fopen(src.string().c_str(), "wb"); fputs("x", f); fclose(f); }
+    boost::filesystem::create_symlink(src, dir / "link.dat");
+
+    BOOST_CHECK(BackupDestIsSource(src.string(), src.string()));
+    BOOST_CHECK(BackupDestIsSource(src.string(), dir.string()));
+    BOOST_CHECK(BackupDestIsSource(src.string(), (dir / "sub" / ".." / "wallet.dat").string()));
+    BOOST_CHECK(BackupDestIsSource(src.string(), (dir / "link.dat").string()));
+    BOOST_CHECK(!BackupDestIsSource(src.string(), (dir / "sub").string()));
+    BOOST_CHECK(!BackupDestIsSource(src.string(), (dir / "copy.dat").string()));
+    boost::filesystem::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

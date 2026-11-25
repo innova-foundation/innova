@@ -30,7 +30,10 @@ extern unsigned int nWalletDBUpdated;
 void ThreadFlushWalletDB(void* parg);
 bool StartWalletDBFlushThread(const std::string& strFile);
 void StopWalletDBFlushThread();
-bool BackupWallet(const CWallet& wallet, const std::string& strDest);
+// nTimeoutMs 0 waits until the wallet file is free; otherwise gives up after that long.
+bool BackupWallet(const CWallet& wallet, const std::string& strDest, int64_t nTimeoutMs = 0);
+// True when dest names the live wallet file itself.
+bool BackupDestIsSource(const std::string& strSrc, const std::string& strDest);
 
 
 // Fsyncs any unsynced txleveldb commit, so no BDB store gets ahead of the chain index.

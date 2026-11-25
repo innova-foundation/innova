@@ -2192,12 +2192,31 @@ void ThreadFlushWalletDB(void* parg)
     }
 }
 
-bool BackupWallet(const CWallet& wallet, const string& strDest)
+bool BackupDestIsSource(const string& strSrc, const string& strDest)
+{
+    boost::system::error_code ec;
+    fs::path pathSrc(strSrc), pathDest(strDest);
+    if (fs::is_directory(pathDest, ec))
+        pathDest /= pathSrc.filename();
+    if (!fs::exists(pathDest, ec) || !fs::exists(pathSrc, ec))
+        return false;
+    return fs::equivalent(pathSrc, pathDest, ec) && !ec;
+}
+
+bool BackupWallet(const CWallet& wallet, const string& strDest, int64_t nTimeoutMs)
 {
     if (!wallet.fFileBacked)
         return false;
+    if (BackupDestIsSource((GetDataDir() / wallet.strWalletFile).string(), strDest))
+    {
+        printf("BackupWallet: refusing to overwrite the live wallet file\n");
+        return false;
+    }
+    const int64_t nStart = GetTimeMillis();
     while (!fShutdown)
     {
+        if (nTimeoutMs > 0 && GetTimeMillis() - nStart > nTimeoutMs)
+            return false;
         {
             LOCK(bitdb.cs_db);
             if (!bitdb.mapFileUseCount.count(wallet.strWalletFile) || bitdb.mapFileUseCount[wallet.strWalletFile] == 0)
