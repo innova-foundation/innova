@@ -13,6 +13,8 @@ void StartShutdown();
  *  stop RPC, or a UI quit. One flag for all of them, so a UI event loop can ask
  *  the same question the core loops already ask. */
 bool ShutdownRequested();
+// Exit status Shutdown() settled on.
+int ShutdownExitCode();
 void Shutdown(void* parg);
 bool AppInit2();
 std::string HelpMessage();

@@ -127,6 +127,11 @@ void StartShutdown()
 #endif
 }
 
+int ShutdownExitCode()
+{
+    return nShutdownExitCode;
+}
+
 bool ShutdownRequested()
 {
     return fRequestShutdown || fShutdown;

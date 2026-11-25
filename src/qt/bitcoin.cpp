@@ -28,6 +28,8 @@
 #include <QLocale>
 #include <QTranslator>
 #include <QSplashScreen>
+#include <QtConcurrent/QtConcurrent>
+#include <QFuture>
 #include <QLibraryInfo>
 #include <QEventLoop>
 #include <QThread>
@@ -252,13 +254,35 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    // show a persistent splash screen unless it is disabled from flags
+    QSplashScreen splash(QPixmap(":/images/splash"), Qt::WindowFlags());
+    if (GetBoolArg("-splash", true) && !GetBoolArg("-min"))
+    {
+        splash.setEnabled(false);
+        splash.show();
+        splashref = &splash;
+    }
+
+    app.processEvents();
+
     if (!GetBoolArg("-testnet", false) && !GetBoolArg("-regtest", false) &&
         !mapArgs.count("-getbootstrap") && !GetBoolArg("-nobootstrap", false) &&
         !boost::filesystem::exists(GetDataDir() / Bootstrap::REQUEST_FILENAME) &&
         !GetBoolArg("-waitforlock", false) && DataDirUnlocked())
     {
+        // The check opens the block index and fetches the release list; keep the splash live.
         int nLocal = 0, nPublished = -1;
-        Bootstrap::Offer offer = Bootstrap::Evaluate(GetDataDir(), GetTime(), &nLocal, &nPublished, "", 5);
+        QFuture<Bootstrap::Offer> evaluating = QtConcurrent::run([&nLocal, &nPublished]() {
+            return Bootstrap::Evaluate(GetDataDir(), GetTime(), &nLocal, &nPublished, "", 5);
+        });
+        while (!evaluating.isFinished())
+        {
+            app.processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(10);
+        }
+        Bootstrap::Offer offer = evaluating.result();
+        if (splashref && offer != Bootstrap::OFFER_NONE)
+            splashref->hide();
         QSettings settings;
         if (offer == Bootstrap::OFFER_BEHIND && nPublished <= settings.value("nBootstrapDeclinedHeight", -1).toInt())
             offer = Bootstrap::OFFER_NONE;
@@ -291,15 +315,8 @@ int main(int argc, char *argv[])
             else
                 settings.setValue("nBootstrapDeclinedHeight", nPublished);
         }
-    }
-
-    // show a persistent splash screen unless it is disabled from flags
-    QSplashScreen splash(QPixmap(":/images/splash"), Qt::WindowFlags());
-    if (GetBoolArg("-splash", true) && !GetBoolArg("-min"))
-    {
-        splash.setEnabled(false);
-        splash.show();
-        splashref = &splash;
+        if (splashref && offer != Bootstrap::OFFER_NONE)
+            splashref->show();
     }
 
     app.processEvents();
@@ -404,6 +421,10 @@ int main(int argc, char *argv[])
                     args << "-waitforlock";
                 QProcess::startDetached(QCoreApplication::applicationFilePath(), args);
             }
+            // Databases are closed; static teardown can abort on locks a stray thread holds.
+            fflush(stdout);
+            fflush(stderr);
+            _exit(ShutdownExitCode());
         }
         else
         {
