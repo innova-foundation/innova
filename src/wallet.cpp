@@ -16042,11 +16042,11 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
         {
             PrivacyVNextStateEffects effects;
             const PrivacyVNextPayloadValidation validation =
-                ExtractPrivacyVNextPayloadEffects((uint32_t)tx.nVersion,
-                                                  tx.privacyVNext.vchPayload, effects);
+                ExtractPrivacyVNextConnectedPayloadEffects((uint32_t)tx.nVersion,
+                                                           tx.privacyVNext.vchPayload, effects);
             if (!validation.IsValid())
             {
-                strErrorOut = "IV5 epoch payload does not revalidate: " + validation.strError;
+                strErrorOut = "IV5 epoch payload does not decode: " + validation.strError;
                 return false;
             }
             if (setWantedTx.count(hashTx) && !effects.outputLeaves.empty())
