@@ -335,7 +335,7 @@ void NullSendMixWidget::onPrepare()
 
     prepareButton->setEnabled(false);
     prepareHold.reset(new WalletModel::UnlockContext(ctx));
-    Iv5Rpc::CallAsync(this, "mixprepare", QStringList() << denom,
+    Iv5Rpc::CallLongAsync(this, "mixprepare", QStringList() << denom,
                       [this, denom](const Iv5Rpc::CallReply& r) {
         if (model)
             prepareHold.reset();
@@ -518,7 +518,7 @@ void NullSendMixWidget::joinChecked(const QString& key, qint64 nSlot)
         }
     }
 
-    Iv5Rpc::CallAsync(this, "mixjoin", QStringList() << key << QString::number(nSlot),
+    Iv5Rpc::CallLongAsync(this, "mixjoin", QStringList() << key << QString::number(nSlot),
                       [this, nSlot](const Iv5Rpc::CallReply& r) {
         if (!r.fOk)
         {

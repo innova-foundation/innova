@@ -780,6 +780,17 @@ QThreadPool* Pool()
     return pool;
 }
 
+QThreadPool* LongPool()
+{
+    static QThreadPool* pool = NULL;
+    if (!pool)
+    {
+        pool = new QThreadPool();
+        pool->setMaxThreadCount(2);
+    }
+    return pool;
+}
+
 static std::atomic<bool> fPoolClosed(false);
 
 bool Closed()
@@ -790,6 +801,7 @@ bool Closed()
 void WaitIdle()
 {
     fPoolClosed = true;
+    LongPool()->waitForDone();
     Pool()->waitForDone();
 }
 

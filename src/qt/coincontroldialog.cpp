@@ -7,6 +7,8 @@
 #include "addresstablemodel.h"
 #include "optionsmodel.h"
 #include "coincontrol.h"
+#include "iv5rpcbridge.h"
+#include <QPointer>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -133,8 +135,6 @@ void CoinControlDialog::setModel(WalletModel *model)
     if(model && model->getOptionsModel() && model->getAddressTableModel())
     {
         updateView();
-        //updateLabelLocked();
-        CoinControlDialog::updateLabels(model, this);
     }
 }
 
@@ -446,33 +446,25 @@ void CoinControlDialog::updateLabels(WalletModel *model, QDialog* dialog)
     unsigned int nQuantity      = 0;
 
     vector<COutPoint> vCoinControl;
-    vector<COutput>   vOutputs;
     coinControl->ListSelected(vCoinControl);
-    model->getOutputs(vCoinControl, vOutputs);
 
-    BOOST_FOREACH(const COutput& out, vOutputs)
+    BOOST_FOREACH(const COutPoint& outpt, vCoinControl)
     {
+        WalletModel::CoinRow row;
+        if (!model->cachedCoin(outpt, row))
+            continue;
+
         // Quantity
         nQuantity++;
 
         // Amount
-        nAmount += out.tx->vout[out.i].nValue;
+        nAmount += row.nValue;
 
         // Priority
-        dPriorityInputs += (double)out.tx->vout[out.i].nValue * (out.nDepth+1);
+        dPriorityInputs += (double)row.nValue * (row.nDepth+1);
 
         // Bytes
-        CTxDestination address;
-        if(ExtractDestination(out.tx->vout[out.i].scriptPubKey, address))
-        {
-            CPubKey pubkey;
-            CKeyID *keyid = boost::get< CKeyID >(&address);
-            if (keyid && model->getPubKey(*keyid, pubkey))
-                nBytesInputs += (pubkey.IsCompressed() ? 148 : 180);
-            else
-                nBytesInputs += 148; // in all error cases, simply assume 148 here
-        }
-        else nBytesInputs += 148;
+        nBytesInputs += row.fUncompressed ? 180 : 148;
     }
 
     // calculation
@@ -576,6 +568,23 @@ void CoinControlDialog::updateLabels(WalletModel *model, QDialog* dialog)
 
 void CoinControlDialog::updateView()
 {
+    if (!model)
+        return;
+    ui->treeWidget->setEnabled(false);
+    WalletModel* m = model;
+    QPointer<CoinControlDialog> self(this);
+    Iv5Rpc::RunAsync(this, [m]() { return m->snapshotCoins(); },
+                     [self](const std::vector<WalletModel::CoinRow>& rows) {
+        if (!self || !self->model)
+            return;
+        self->model->setCoinCache(rows);
+        self->populateView(rows);
+        CoinControlDialog::updateLabels(self->model, self);
+    });
+}
+
+void CoinControlDialog::populateView(const std::vector<WalletModel::CoinRow>& rows)
+{
     bool treeMode = ui->radioTreeMode->isChecked();
 
     ui->treeWidget->clear();
@@ -588,10 +597,11 @@ void CoinControlDialog::updateView()
     if (model && model->getOptionsModel())
         nDisplayUnit = model->getOptionsModel()->getDisplayUnit();
 
-    map<QString, vector<COutput> > mapCoins;
-    model->listCoins(mapCoins);
+    map<QString, vector<WalletModel::CoinRow> > mapCoins;
+    for (const WalletModel::CoinRow& row : rows)
+        mapCoins[row.group].push_back(row);
 
-    BOOST_FOREACH(PAIRTYPE(QString, vector<COutput>) coins, mapCoins)
+    BOOST_FOREACH(PAIRTYPE(QString, vector<WalletModel::CoinRow>) coins, mapCoins)
     {
         QTreeWidgetItem *itemWalletAddress = new QTreeWidgetItem();
         QString sWalletAddress = coins.first;
@@ -623,10 +633,10 @@ void CoinControlDialog::updateView()
         double dPrioritySum = 0;
         int nChildren = 0;
         int nInputSum = 0;
-        BOOST_FOREACH(const COutput& out, coins.second)
+        BOOST_FOREACH(const WalletModel::CoinRow& out, coins.second)
         {
             int nInputSize = 148; // 180 if uncompressed public key
-            nSum += out.tx->vout[out.i].nValue;
+            nSum += out.nValue;
             nChildren++;
 
             QTreeWidgetItem *itemOutput;
@@ -636,19 +646,13 @@ void CoinControlDialog::updateView()
             itemOutput->setCheckState(COLUMN_CHECKBOX,Qt::Unchecked);
 
             // address
-            CTxDestination outputAddress;
-            QString sAddress = "";
-            if(ExtractDestination(out.tx->vout[out.i].scriptPubKey, outputAddress))
+            QString sAddress = out.address;
+            if (!sAddress.isEmpty())
             {
-                sAddress = CBitcoinAddress(outputAddress).ToString().c_str();
-
                 // if listMode or change => show bitcoin address. In tree mode, address is not shown again for direct wallet address outputs
                 if (!treeMode || (!(sAddress == sWalletAddress)))
                     itemOutput->setText(COLUMN_ADDRESS, sAddress);
-
-                CPubKey pubkey;
-                CKeyID *keyid = boost::get< CKeyID >(&outputAddress);
-                if (keyid && model->getPubKey(*keyid, pubkey) && !pubkey.IsCompressed())
+                if (out.fUncompressed)
                     nInputSize = 180;
             }
 
@@ -670,16 +674,16 @@ void CoinControlDialog::updateView()
             }
 
             // amount
-            itemOutput->setText(COLUMN_AMOUNT, BitcoinUnits::format(nDisplayUnit, out.tx->vout[out.i].nValue));
-            itemOutput->setText(COLUMN_AMOUNT_INT64, strPad(QString::number(out.tx->vout[out.i].nValue), 15, " ")); // padding so that sorting works correctly
+            itemOutput->setText(COLUMN_AMOUNT, BitcoinUnits::format(nDisplayUnit, out.nValue));
+            itemOutput->setText(COLUMN_AMOUNT_INT64, strPad(QString::number(out.nValue), 15, " ")); // padding so that sorting works correctly
 
             // date
             itemOutput->setText(COLUMN_DATE,
-                QDateTime::fromSecsSinceEpoch(out.tx->GetTxTime())
+                QDateTime::fromSecsSinceEpoch(out.nTime)
                     .toUTC().toString("yy-MM-dd hh:mm"));
 
             // immature PoS reward
-            if (out.tx->IsCoinStake() && out.tx->GetBlocksToMaturity() > 0 && out.tx->GetDepthInMainChain() > 0) {
+            if (out.fImmature) {
               itemOutput->setBackground(COLUMN_CONFIRMATIONS, Qt::red);
               itemOutput->setDisabled(true);
             }
@@ -688,30 +692,30 @@ void CoinControlDialog::updateView()
             itemOutput->setText(COLUMN_CONFIRMATIONS, strPad(QString::number(out.nDepth), 8, " "));
 
             // priority
-            double dPriority = ((double)out.tx->vout[out.i].nValue  / (nInputSize + 78)) * (out.nDepth+1); // 78 = 2 * 34 + 10
+            double dPriority = ((double)out.nValue  / (nInputSize + 78)) * (out.nDepth+1); // 78 = 2 * 34 + 10
             itemOutput->setText(COLUMN_PRIORITY, CoinControlDialog::getPriorityLabel(dPriority));
             itemOutput->setText(COLUMN_PRIORITY_INT64, strPad(QString::number((int64_t)dPriority), 20, " "));
-            dPrioritySum += (double)out.tx->vout[out.i].nValue  * (out.nDepth+1);
+            dPrioritySum += (double)out.nValue  * (out.nDepth+1);
             nInputSum    += nInputSize;
 
             // transaction hash
-            uint256 txhash = out.tx->GetHash();
+            uint256 txhash = out.hash;
             itemOutput->setText(COLUMN_TXHASH, txhash.GetHex().c_str());
 
             // vout index
-            itemOutput->setText(COLUMN_VOUT_INDEX, QString::number(out.i));
+            itemOutput->setText(COLUMN_VOUT_INDEX, QString::number(out.n));
 
             // disable locked coins
-            /*if (model->isLockedCoin(txhash, out.i))
+            /*if (model->isLockedCoin(txhash, out.n))
             {
-                COutPoint outpt(txhash, out.i);
+                COutPoint outpt(txhash, out.n);
                 coinControl->UnSelect(outpt); // just to be sure
                 itemOutput->setDisabled(true);
                 itemOutput->setIcon(COLUMN_CHECKBOX, QIcon(":/icons/lock_closed"));
             }*/
 
             // set checkbox
-            if (coinControl->IsSelected(txhash, out.i))
+            if (coinControl->IsSelected(txhash, out.n))
                 itemOutput->setCheckState(COLUMN_CHECKBOX,Qt::Checked);
         }
 

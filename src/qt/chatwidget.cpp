@@ -2300,23 +2300,32 @@ int ChatWidget::contactState(const QString& address) const
 
 void ChatWidget::refreshSafetyCache()
 {
-    std::set<std::string> sent, book;
+    std::set<std::string> sent;
     SecureMsgCollectSentTo(sent);
-    SecureMsgCollectAddressBook(book);
     setSentTo.clear();
-    setAddressBook.clear();
     for (const std::string& a : sent)
         setSentTo.insert(QString::fromStdString(a));
-    for (const std::string& a : book)
-        setAddressBook.insert(QString::fromStdString(a));
-    mapBookLabels.clear();
+    // A busy wallet keeps the previous book and labels; retry shortly.
     if (pwalletMain)
     {
-        LOCK(pwalletMain->cs_wallet);
-        for (const auto& pair : pwalletMain->mapAddressBook)
-            if (!pair.second.empty())
-                mapBookLabels.insert(QString::fromStdString(CBitcoinAddress(pair.first).ToString()),
-                                     QString::fromStdString(pair.second));
+        TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
+        if (lockWallet)
+        {
+            setAddressBook.clear();
+            mapBookLabels.clear();
+            cachedOwnAddress.clear();
+            for (const auto& pair : pwalletMain->mapAddressBook)
+            {
+                const QString strAddr = QString::fromStdString(CBitcoinAddress(pair.first).ToString());
+                setAddressBook.insert(strAddr);
+                if (!pair.second.empty())
+                    mapBookLabels.insert(strAddr, QString::fromStdString(pair.second));
+                if (cachedOwnAddress.isEmpty() && IsMine(*pwalletMain, pair.first))
+                    cachedOwnAddress = strAddr;
+            }
+        }
+        else
+            QTimer::singleShot(1000, this, &ChatWidget::refreshSafetyCache);
     }
     if (msgModel)
         for (int i = 0; i < msgModel->rowCount(QModelIndex()); i++)
@@ -2444,7 +2453,9 @@ QString ChatWidget::pickSendFromAddress() const
 
     if (!pwalletMain)
         return QString();
-    LOCK(pwalletMain->cs_wallet);
+    TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
+    if (!lockWallet)
+        return cachedOwnAddress;
     for (const auto& pair : pwalletMain->mapAddressBook)
     {
         if (IsMine(*pwalletMain, pair.first))
@@ -2691,7 +2702,7 @@ void ChatWidget::startDirectDialog()
         }
         if (pwalletMain)
         {
-            LOCK(pwalletMain->cs_wallet);
+            // The keystore takes its own lock.
             if (IsMine(*pwalletMain, ba.Get()))
             {
                 err->setText(tr("That address belongs to this wallet."));

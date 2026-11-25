@@ -4,6 +4,8 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QDialog>
+#include <vector>
+#include "walletmodel.h"
 #include <QList>
 #include <QMenu>
 #include <QPoint>
@@ -13,7 +15,6 @@
 namespace Ui {
     class CoinControlDialog;
 }
-class WalletModel;
 class CCoinControl;
 
 class CoinControlDialog : public QDialog
@@ -49,6 +50,7 @@ private:
     QString strPad(QString, int, QString);
     void sortView(int, Qt::SortOrder);
     void updateView();
+    void populateView(const std::vector<WalletModel::CoinRow>& rows);
 
     enum
     {

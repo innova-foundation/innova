@@ -327,14 +327,14 @@ bool MaskDisclosesAmount(int nMask);
 
 // Pool for RPC reads that would otherwise wait on cs_main or cs_wallet in the GUI thread.
 QThreadPool* Pool();
-// Waits for queued reads and refuses new ones; called before the core shuts down.
+// Separate pool for proving, signing and other slow writes, so reads keep flowing.
+QThreadPool* LongPool();
+// Waits for queued work and refuses new work; called before the core shuts down.
 void WaitIdle();
 bool Closed();
 
-// Runs work() on the pool and hands its result to done() in ctx's thread. Nothing runs
-// if ctx is gone by then.
 template <typename Work, typename Done>
-void RunAsync(QObject* ctx, Work work, Done done)
+void RunAsyncOn(QThreadPool* pool, QObject* ctx, Work work, Done done)
 {
     typedef decltype(work()) Result;
     if (Closed())
@@ -344,7 +344,22 @@ void RunAsync(QObject* ctx, Work work, Done done)
         done(watcher->result());
         watcher->deleteLater();
     });
-    watcher->setFuture(QtConcurrent::run(Pool(), work));
+    watcher->setFuture(QtConcurrent::run(pool, work));
+}
+
+// Runs work() on the read pool and hands its result to done() in ctx's thread. Nothing
+// runs if ctx is gone by then.
+template <typename Work, typename Done>
+void RunAsync(QObject* ctx, Work work, Done done)
+{
+    RunAsyncOn(Pool(), ctx, work, done);
+}
+
+// As RunAsync, on the slow-work pool.
+template <typename Work, typename Done>
+void RunLongAsync(QObject* ctx, Work work, Done done)
+{
+    RunAsyncOn(LongPool(), ctx, work, done);
 }
 
 struct CallReply
@@ -359,6 +374,17 @@ template <typename Done>
 void CallAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
 {
     RunAsync(ctx, [method, params]() {
+        CallReply r;
+        r.fOk = Call(method, params, r.result, r.error);
+        return r;
+    }, done);
+}
+
+// CallAsync on the slow-work pool.
+template <typename Done>
+void CallLongAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
+{
+    RunLongAsync(ctx, [method, params]() {
         CallReply r;
         r.fOk = Call(method, params, r.result, r.error);
         return r;

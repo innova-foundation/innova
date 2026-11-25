@@ -611,7 +611,7 @@ void StakingPage::onPrepareVoteNoteClicked()
     fVoteNotePending = true;
     btnPrepareVoteNote->setEnabled(false);
     // The build proves a shield; run it on the pool.
-    Iv5Rpc::RunAsync(this, []() {
+    Iv5Rpc::RunLongAsync(this, []() {
         VoteNoteBuild r;
         if (fShutdown || !pwalletMain)
             return r;

@@ -1854,7 +1854,7 @@ void BitcoinGUI::consolidateConfirm(int nCount)
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    Iv5Rpc::RunAsync(this, []() {
+    Iv5Rpc::RunLongAsync(this, []() {
         ConsolidateResult r;
         if (fShutdown)
             return r;

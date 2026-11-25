@@ -20,6 +20,8 @@
 #include <sstream>
 
 #include <QSet>
+#include <QPointer>
+#include "coincontrol.h"
 #include <QTimer>
 #include <QDebug>
 
@@ -108,21 +110,6 @@ bool WalletModel::haveWatchOnly() const
     return fHaveWatchOnly;
 }
 
-qint64 WalletModel::getWatchBalance() const
-{
-    return wallet->GetWatchOnlyBalance();
-}
-
-qint64 WalletModel::getWatchUnconfirmedBalance() const
-{
-    return wallet->GetUnconfirmedWatchOnlyBalance();
-}
-
-qint64 WalletModel::getWatchImmatureBalance() const
-{
-    return wallet->GetImmatureWatchOnlyBalance();
-}
-
 int WalletModel::getNumTransactions() const
 {
     int numTransactions = 0;
@@ -145,16 +132,6 @@ void WalletModel::updateStatus()
 
 void WalletModel::pollBalanceChanged()
 {
-    // Get required locks upfront. This avoids the GUI from getting stuck on
-    // periodical polls if the core is holding the locks for a longer time -
-    // for example, during a wallet rescan.
-    TRY_LOCK(cs_main, lockMain);
-    if(!lockMain)
-        return;
-    TRY_LOCK(wallet->cs_wallet, lockWallet);
-    if(!lockWallet)
-        return;
-
     // A wallet change without a new block still needs a recompute.
     if (!fForceBalanceCheck && nBestHeight == cachedNumBlocks)
         return;
@@ -166,6 +143,7 @@ void WalletModel::pollBalanceChanged()
     cachedNumBlocks = nBestHeight;
     fForceBalanceCheck = false;
 
+    // The walk itself runs off the GUI thread and takes its own locks.
     checkBalanceChanged();
 
     // Only refresh name table every 10 blocks to reduce DB scan pressure
@@ -267,57 +245,12 @@ void WalletModel::applyBalances(const CWallet::Balances& bal, qint64 newPrivateB
     }
 }
 
-qint64 WalletModel::getShieldedBalance() const
-{
-    return wallet->GetShieldedBalance();
-}
-
-qint64 WalletModel::getPrivateBalance() const
-{
-    // GetPrivacyVNextBalance takes cs_shielded then cs_main; a block connect
-    // holds them the other way. Take cs_main first, cached value on contention.
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
-        return cachedPrivateBalance;
-    return wallet->GetPrivacyVNextBalance();
-}
-
-qint64 WalletModel::getPrivatePendingBalance() const
-{
-    // Same lock order as getPrivateBalance. Value owned but not spendable yet:
-    // too shallow, or still waiting for the epoch that gives it a tree position.
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
-        return cachedPrivatePendingBalance;
-    return wallet->GetPrivacyVNextUnconfirmedBalance();
-}
-
-qint64 WalletModel::getPrivateCollateralBalance() const
-{
-    // Owned, locked against a collateral registration; in neither figure above.
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
-        return cachedPrivateCollateralBalance;
-    return wallet->GetPrivacyVNextCollateralBalance();
-}
-
-qint64 WalletModel::getPrivateHeldBalance() const
-{
-    // Held by z_holdiv5note; owned, in none of the figures above.
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
-        return cachedPrivateHeldBalance;
-    return wallet->GetPrivacyVNextHeldBalance();
-}
-
-qint64 WalletModel::getPrivateWatchOnlyBalance() const
-{
-    // Received through imported IV5 viewing keys; not owned.
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
-        return cachedPrivateWatchOnlyBalance;
-    return wallet->GetPrivacyVNextWatchOnlyBalance();
-}
+// Values from the last off-thread balance walk.
+qint64 WalletModel::getPrivateBalance() const { return cachedPrivateBalance; }
+qint64 WalletModel::getPrivatePendingBalance() const { return cachedPrivatePendingBalance; }
+qint64 WalletModel::getPrivateCollateralBalance() const { return cachedPrivateCollateralBalance; }
+qint64 WalletModel::getPrivateHeldBalance() const { return cachedPrivateHeldBalance; }
+qint64 WalletModel::getPrivateWatchOnlyBalance() const { return cachedPrivateWatchOnlyBalance; }
 
 // Helper: serialize shielded address to base58 string (same as rpcshielded.cpp)
 static std::string ShieldedAddrToString(const CShieldedPaymentAddress& addr)
@@ -337,19 +270,6 @@ QString WalletModel::getNewShieldedAddress()
     return QString::fromStdString(ShieldedAddrToString(addr));
 }
 
-QStringList WalletModel::getShieldedAddresses() const
-{
-    QStringList list;
-    if (!wallet)
-        return list;
-
-    LOCK(wallet->cs_wallet);
-    for (const auto& pair : wallet->mapShieldedSpendingKeys)
-        list.append(QString::fromStdString(ShieldedAddrToString(pair.first)));
-
-    return list;
-}
-
 QString WalletModel::getNewSilentPaymentAddress()
 {
     if (!wallet)
@@ -360,22 +280,6 @@ QString WalletModel::getNewSilentPaymentAddress()
         return QString();
 
     return QString::fromStdString(addr.ToString());
-}
-
-QStringList WalletModel::getSilentPaymentAddresses() const
-{
-    QStringList list;
-    if (!wallet)
-        return list;
-
-    LOCK(wallet->cs_shielded);
-    for (const CSilentPaymentKey& key : wallet->vSilentPaymentKeys)
-    {
-        CSilentPaymentAddress addr;
-        if (key.GetAddress(addr))
-            list.append(QString::fromStdString(addr.ToString()));
-    }
-    return list;
 }
 
 // RPC method whitelist for GUI
@@ -529,11 +433,10 @@ bool WalletModel::validateAddress(const QString &address)
     return addressParsed.IsValid();
 }
 
-WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl)
+WalletModel::SendCoinsReturn WalletModel::prepareSend(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl, PendingSend& pending)
 {
     qint64 total = 0;
     QSet<QString> setAddress;
-    QString hex;
 
     if(recipients.empty())
     {
@@ -583,7 +486,7 @@ WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipie
     {
         LOCK2(cs_main, wallet->cs_wallet);
 
-        CWalletTx wtx;
+        CWalletTx& wtx = pending.wtx;
 
         // Sendmany
         std::vector<std::pair<CScript, int64_t> > vecSend;
@@ -716,7 +619,7 @@ WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipie
         }
 
 
-        CReserveKey keyChange(wallet);
+        CReserveKey& keyChange = pending.keyChange;
         int64_t nFeeRequired = 0;
         int nChangePos = -1;
         std::string strFailReason;
@@ -748,17 +651,22 @@ WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipie
             }
             return SendCoinsReturn(TransactionCreationFailed, 0, QString(), QString::fromStdString(strFailReason));
         }
-        if(!uiInterface.ThreadSafeAskFee(nFeeRequired, tr("Sending...").toStdString()))
-        {
-            return Aborted;
-        }
+        pending.nFee = nFeeRequired;
+    }
+    return OK;
+}
 
-        if(!wallet->CommitTransaction(wtx, keyChange))
+WalletModel::SendCoinsReturn WalletModel::commitSend(const QList<SendCoinsRecipient> &recipients, PendingSend& pending)
+{
+    QString hex;
+    {
+        LOCK2(cs_main, wallet->cs_wallet);
+        if(!wallet->CommitTransaction(pending.wtx, pending.keyChange))
         {
             return TransactionCommitFailed;
         }
 
-        hex = QString::fromStdString(wtx.GetHash().GetHex());
+        hex = QString::fromStdString(pending.wtx.GetHash().GetHex());
     }
 
     // Add addresses / update labels that we've sent to to the address book
@@ -788,6 +696,46 @@ WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipie
 
     return SendCoinsReturn(OK, 0, hex);
 }
+
+void WalletModel::sendCoinsAsync(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl,
+                                 std::function<void(SendCoinsReturn)> done)
+{
+    if (recipients.empty())
+    {
+        done(OK);
+        return;
+    }
+    std::shared_ptr<PendingSend> pending = std::make_shared<PendingSend>(wallet);
+    std::shared_ptr<CCoinControl> cc;
+    if (coinControl)
+        cc = std::make_shared<CCoinControl>(*coinControl);
+    QPointer<WalletModel> self(this);
+    Iv5Rpc::RunLongAsync(this, [self, recipients, cc, pending]() -> SendCoinsReturn {
+        if (!self)
+            return Aborted;
+        return self->prepareSend(recipients, cc.get(), *pending);
+    }, [self, recipients, pending, done](SendCoinsReturn r) {
+        if (!self)
+            return;
+        if (r.status != OK)
+        {
+            done(r);
+            return;
+        }
+        if (!uiInterface.ThreadSafeAskFee(pending->nFee, tr("Sending...").toStdString()))
+        {
+            Iv5Rpc::RunLongAsync(self.data(), [pending]() { pending->keyChange.ReturnKey(); return 0; }, [](int) {});
+            done(Aborted);
+            return;
+        }
+        Iv5Rpc::RunLongAsync(self.data(), [self, recipients, pending]() -> SendCoinsReturn {
+            if (!self)
+                return TransactionCommitFailed;
+            return self->commitSend(recipients, *pending);
+        }, done);
+    });
+}
+
 
 NameTxReturn WalletModel::nameNew(const QString &name, const vector<unsigned char> &vchValue, int nRentalDays, QString address)
 {
@@ -1008,56 +956,19 @@ bool WalletModel::getPubKey(const CKeyID &address, CPubKey& vchPubKeyOut) const
 }
 
 // returns a list of COutputs from COutPoints
-void WalletModel::getOutputs(const std::vector<COutPoint>& vOutpoints, std::vector<COutput>& vOutputs)
-{
-    LOCK2(cs_main, wallet->cs_wallet);
-    BOOST_FOREACH(const COutPoint& outpoint, vOutpoints)
-    {
-        if (!wallet->mapWallet.count(outpoint.hash)) continue;
-        int nDepth = wallet->mapWallet[outpoint.hash].GetDepthInMainChain();
-        if (nDepth < 0) continue;
-        //COutput out(&wallet->mapWallet[outpoint.hash], outpoint.n, nDepth);
-		COutput out(&wallet->mapWallet[outpoint.hash], outpoint.n, nDepth, true);
-        vOutputs.push_back(out);
-    }
-}
-/*
 // AvailableCoins + LockedCoins grouped by wallet address (put change in one group with wallet address)
-void WalletModel::listCoins(std::map<QString, std::vector<COutput> >& mapCoins) const
+std::vector<WalletModel::CoinRow> WalletModel::snapshotCoins() const
 {
-    std::vector<COutput> vCoins;
-    wallet->AvailableCoins(vCoins);
-
-    BOOST_FOREACH(const COutput& out, vCoins)
-    {
-        COutput cout = out;
-        while (wallet->IsChange(cout.tx->vout[cout.i]) && cout.tx->vin.size() > 0 && wallet->IsMine(cout.tx->vin[0], ISMINE_SPENDABLE))
-        {
-            if (!wallet->mapWallet.count(cout.tx->vin[0].prevout.hash)) break;
-            //cout = COutput(&wallet->mapWallet[cout.tx->vin[0].prevout.hash], cout.tx->vin[0].prevout.n, 0);
-			cout = COutput(&wallet->mapWallet[cout.tx->vin[0].prevout.hash], cout.tx->vin[0].prevout.n, 0, true);
-        }
-
-        CTxDestination address;
-        if(!ExtractDestination(cout.tx->vout[cout.i].scriptPubKey, address)) continue;
-        mapCoins[CBitcoinAddress(address).ToString().c_str()].push_back(out);
-    }
-}
-*/
-
-// AvailableCoins + LockedCoins grouped by wallet address (put change in one group with wallet address)
-void WalletModel::listCoins(std::map<QString, std::vector<COutput> >& mapCoins) const
-{
+    std::vector<CoinRow> rows;
     std::vector<COutput> vCoins;
     wallet->AvailableCoins(vCoins);
     LOCK2(cs_main, wallet->cs_wallet);
 
-    if (GetBoolArg("-controllockedcoins"), false)
+    if (GetBoolArg("-controllockedcoins", false))
     {
         std::vector<COutPoint> vLockedCoins;
         wallet->ListLockedCoins(vLockedCoins);
 
-        // add locked coins
         BOOST_FOREACH (const COutPoint& outpoint, vLockedCoins) {
             if (!wallet->mapWallet.count(outpoint.hash)) continue;
             int nDepth = wallet->mapWallet[outpoint.hash].GetDepthInMainChain();
@@ -1079,8 +990,44 @@ void WalletModel::listCoins(std::map<QString, std::vector<COutput> >& mapCoins) 
         CTxDestination address;
         if (!out.fSpendable || !ExtractDestination(cout.tx->vout[cout.i].scriptPubKey, address))
             continue;
-        mapCoins[QString::fromStdString(CBitcoinAddress(address).ToString())].push_back(out);
+
+        CoinRow row;
+        row.group = QString::fromStdString(CBitcoinAddress(address).ToString());
+        row.nValue = out.tx->vout[out.i].nValue;
+        row.nTime = out.tx->GetTxTime();
+        row.nDepth = out.nDepth;
+        row.fImmature = out.tx->IsCoinStake() && out.tx->GetBlocksToMaturity() > 0 && out.tx->GetDepthInMainChain() > 0;
+        row.fUncompressed = false;
+        CTxDestination outputAddress;
+        if (ExtractDestination(out.tx->vout[out.i].scriptPubKey, outputAddress))
+        {
+            row.address = QString::fromStdString(CBitcoinAddress(outputAddress).ToString());
+            CPubKey pubkey;
+            CKeyID *keyid = boost::get< CKeyID >(&outputAddress);
+            if (keyid && wallet->GetPubKey(*keyid, pubkey) && !pubkey.IsCompressed())
+                row.fUncompressed = true;
+        }
+        row.hash = out.tx->GetHash();
+        row.n = out.i;
+        rows.push_back(row);
     }
+    return rows;
+}
+
+void WalletModel::setCoinCache(const std::vector<CoinRow>& rows)
+{
+    cachedCoins.clear();
+    for (const CoinRow& row : rows)
+        cachedCoins[COutPoint(row.hash, row.n)] = row;
+}
+
+bool WalletModel::cachedCoin(const COutPoint& outpoint, CoinRow& rowOut) const
+{
+    std::map<COutPoint, CoinRow>::const_iterator it = cachedCoins.find(outpoint);
+    if (it == cachedCoins.end())
+        return false;
+    rowOut = it->second;
+    return true;
 }
 
 
