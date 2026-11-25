@@ -481,6 +481,10 @@ public:
     bool AssignPrivacyVNextLeafIndices(int nThroughEpoch, std::string& strErrorOut);
     bool AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
                                                std::string& strErrorOut);
+    // Digest of what an epoch's leaf walk depends on; also returns the waiting notes' txs.
+    uint256 PrivacyVNextLeafWalkDigest(const CEpochState& state, uint64_t nBase,
+                                       std::set<uint256>& setWantedTx,
+                                       std::set<uint256>& setWantedPastZero) const;
     // `setDAGSkippedTxs` is the sibling skip set; `pfSeedLockedOut` flags a locked seed.
     // If a block was disconnected since `pnDisconnectCount`, nothing is written and it fails.
     bool ApplyPrivacyVNextBlock(const CBlock& block,

@@ -15951,6 +15951,31 @@ bool CWallet::AssignPrivacyVNextLeafIndices(int nThroughEpoch,
 // A note reaches the IV5 tree when its epoch finalizes, in the order the epoch
 // state fixes: active transactions in sequence, each contributing its outputs.
 // Walking that order gives every note of ours its exact position.
+uint256 CWallet::PrivacyVNextLeafWalkDigest(const CEpochState& state, uint64_t nBase,
+                                            std::set<uint256>& setWantedTx,
+                                            std::set<uint256>& setWantedPastZero) const
+{
+    LOCK(cs_shielded);
+    // Only transactions carrying a note still without a position need a trial scan.
+    setWantedTx.clear();
+    setWantedPastZero.clear();
+    CHashWriter hasher(SER_GETHASH, 0);
+    hasher << state.hashBoundaryBlock << state.nVNextTreeSize << nBase
+           << GetPrivacyVNextScanIndexCount();
+    for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
+    {
+        const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
+        if (note.fLeafIndexKnown || note.nHeight > state.nHeightEnd)
+            continue;
+        setWantedTx.insert(note.txhash);
+        if (note.nOutputIndex != 0)
+            setWantedPastZero.insert(note.txhash);
+        hasher << note.txhash << note.nOutputIndex
+               << (bool)mapPrivacyVNextCNReceipts.count(note.txhash);
+    }
+    return hasher.GetHash();
+}
+
 bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
                                                     std::string& strErrorOut)
 {
@@ -15980,26 +16005,12 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
     const bool fSeedUnlocked = ReadPrivacyVNextScanSeed(seed, fHasSeedRecord);
 
     LOCK(cs_shielded);
-    // Only transactions carrying a note still without a position need a trial scan.
     std::set<uint256> setWantedTx, setWantedPastZero;
-    CHashWriter wantedHasher(SER_GETHASH, 0);
-    wantedHasher << state.hashBoundaryBlock << state.nVNextTreeSize << nBase
-                 << GetPrivacyVNextScanIndexCount();
-    for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
-    {
-        const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
-        if (note.fLeafIndexKnown || note.nHeight > state.nHeightEnd)
-            continue;
-        setWantedTx.insert(note.txhash);
-        if (note.nOutputIndex != 0)
-            setWantedPastZero.insert(note.txhash);
-        wantedHasher << note.txhash << note.nOutputIndex
-                     << (bool)mapPrivacyVNextCNReceipts.count(note.txhash);
-    }
+    const uint256 hashWalk =
+        PrivacyVNextLeafWalkDigest(state, nBase, setWantedTx, setWantedPastZero);
     if (setWantedTx.empty() || state.vVNextActiveTxIds.empty())
         return true;
     // A walk that assigned nothing is not repeated until the epoch state or the notes change.
-    const uint256 hashWalk = wantedHasher.GetHash();
     std::map<int, uint256>::const_iterator itWalked = mapPrivacyVNextLeafWalkIdle.find(nEpoch);
     if (itWalked != mapPrivacyVNextLeafWalkIdle.end() && itWalked->second == hashWalk)
         return true;

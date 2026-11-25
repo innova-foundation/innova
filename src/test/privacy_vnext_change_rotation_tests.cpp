@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../privacy_vnext/rust/include/innova_privacy_vnext.h"
+#include "../dag.h"
 #include "../main.h"
 #include "../privacy_vnext_builder.h"
 #include "../privacy_vnext_ffi.h"
@@ -1562,6 +1563,114 @@ BOOST_AUTO_TEST_CASE(holding_a_note_moves_value_from_owned_figures_to_held)
     BOOST_CHECK_EQUAL(wallet.GetPrivacyVNextBalance(nAll) +
                           wallet.GetPrivacyVNextUnconfirmedBalance(nAll),
                       5000);
+}
+
+// A payload that opens nothing is memoised per key list; one that opens a note is not.
+BOOST_AUTO_TEST_CASE(the_scan_cache_keeps_only_payloads_that_open_nothing)
+{
+    CTxDB txdb("r+");
+    std::string error;
+    FundedNotes funded;
+    FundNotes(txdb, 1, funded, 0x71);
+    const PrivacyVNextDigest senderSeed = RotationDigest(0x71);
+    PrivacyVNextDerivedKeys payee;
+    BOOST_REQUIRE_MESSAGE(DerivePrivacyVNextKeys(RotationDigest(0x72), funded.genesis, 0,
+                                                 LocalNetwork(), 0, payee, error), error);
+    PrivacyVNextDerivedKeys change;
+    std::vector<unsigned char> payload;
+    BOOST_REQUIRE_MESSAGE(
+        BuildTransferWithChangeAt(funded, 0, senderSeed, PRIVACY_VNEXT_INTERNAL_CHANGE_INDEX, 7,
+                                  payee, 1500, 100, change, payload, error),
+        error);
+    const CTransaction tx = CarrierOf(payload);
+
+    CWallet stranger;
+    std::vector<PrivacyVNextScanKey> vStranger;
+    BOOST_REQUIRE_MESSAGE(stranger.BuildPrivacyVNextScanKeys(RotationDigest(0x2e), funded.genesis,
+                                                             LocalNetwork(), vStranger, error), error);
+    std::vector<PrivacyVNextScanMatch> vMatches;
+    std::vector<PrivacyVNextDigest> vImages, vImagesCached;
+    uint8_t nOutputs = 0, nOutputsCached = 0;
+    BOOST_REQUIRE_MESSAGE(stranger.ScanPrivacyVNextPayloadCached(LocalNetwork(), tx, vStranger, vMatches,
+                                                                 vImages, nOutputs, error), error);
+    BOOST_CHECK(vMatches.empty());
+    BOOST_CHECK(nOutputs > 0);
+    BOOST_CHECK_EQUAL(stranger.mapPrivacyVNextScanCache.size(), 1U);
+    BOOST_REQUIRE_MESSAGE(stranger.ScanPrivacyVNextPayloadCached(LocalNetwork(), tx, vStranger, vMatches,
+                                                                 vImagesCached, nOutputsCached, error), error);
+    BOOST_CHECK(vMatches.empty());
+    BOOST_CHECK_EQUAL(nOutputsCached, nOutputs);
+    BOOST_CHECK(vImagesCached == vImages);
+    BOOST_CHECK_EQUAL(stranger.mapPrivacyVNextScanCache.size(), 1U);
+    // A different key list is a different entry.
+    vStranger.pop_back();
+    BOOST_REQUIRE_MESSAGE(stranger.ScanPrivacyVNextPayloadCached(LocalNetwork(), tx, vStranger, vMatches,
+                                                                 vImages, nOutputs, error), error);
+    BOOST_CHECK_EQUAL(stranger.mapPrivacyVNextScanCache.size(), 2U);
+    stranger.ClearPrivacyVNextScanCache();
+    BOOST_CHECK(stranger.mapPrivacyVNextScanCache.empty());
+
+    CWallet sender;
+    std::vector<PrivacyVNextScanKey> vSender;
+    BOOST_REQUIRE_MESSAGE(sender.BuildPrivacyVNextScanKeys(senderSeed, funded.genesis, LocalNetwork(),
+                                                           vSender, error), error);
+    BOOST_REQUIRE_MESSAGE(sender.ExtendPrivacyVNextScanKeysForPayload(senderSeed, funded.genesis,
+                                                                      LocalNetwork(), tx, vSender.size(),
+                                                                      vSender, error), error);
+    BOOST_REQUIRE_MESSAGE(sender.ScanPrivacyVNextPayloadCached(LocalNetwork(), tx, vSender, vMatches,
+                                                               vImages, nOutputs, error), error);
+    BOOST_CHECK(!vMatches.empty());
+    BOOST_CHECK(sender.mapPrivacyVNextScanCache.empty());
+}
+
+// The idle leaf walk is skipped only while nothing it depends on has changed.
+BOOST_AUTO_TEST_CASE(the_leaf_walk_digest_tracks_what_the_walk_reads)
+{
+    CWallet wallet;
+    CEpochState state;
+    state.hashBoundaryBlock = uint256(11);
+    state.nVNextTreeSize = 40;
+    state.nHeightEnd = 500;
+    std::set<uint256> setWanted, setPastZero;
+    const uint256 hEmpty = wallet.PrivacyVNextLeafWalkDigest(state, 30, setWanted, setPastZero);
+    BOOST_CHECK(setWanted.empty());
+
+    CPrivacyVNextWalletNote note;
+    note.txhash = uint256(21);
+    note.nOutputIndex = 1;
+    note.nHeight = 490;
+    note.fLeafIndexKnown = false;
+    wallet.vPrivacyVNextNotes.push_back(note);
+    const uint256 hOne = wallet.PrivacyVNextLeafWalkDigest(state, 30, setWanted, setPastZero);
+    BOOST_CHECK(hOne != hEmpty);
+    BOOST_CHECK_EQUAL(setWanted.size(), 1U);
+    BOOST_CHECK_EQUAL(setPastZero.size(), 1U);
+    BOOST_CHECK(wallet.PrivacyVNextLeafWalkDigest(state, 30, setWanted, setPastZero) == hOne);
+
+    // A note above the epoch's end is not waiting on this epoch.
+    note.txhash = uint256(22);
+    note.nOutputIndex = 0;
+    note.nHeight = 501;
+    wallet.vPrivacyVNextNotes.push_back(note);
+    BOOST_CHECK(wallet.PrivacyVNextLeafWalkDigest(state, 30, setWanted, setPastZero) == hOne);
+    BOOST_CHECK_EQUAL(setWanted.size(), 1U);
+
+    CEpochState moved = state;
+    moved.nVNextTreeSize = 41;
+    BOOST_CHECK(wallet.PrivacyVNextLeafWalkDigest(moved, 30, setWanted, setPastZero) != hOne);
+    moved = state;
+    moved.hashBoundaryBlock = uint256(12);
+    BOOST_CHECK(wallet.PrivacyVNextLeafWalkDigest(moved, 30, setWanted, setPastZero) != hOne);
+    BOOST_CHECK(wallet.PrivacyVNextLeafWalkDigest(state, 31, setWanted, setPastZero) != hOne);
+
+    // More issued indices means more scan keys, so an idle walk runs again.
+    wallet.privacyVNextSeedRecord.nNextAddressIndex += 3;
+    const uint256 hKeys = wallet.PrivacyVNextLeafWalkDigest(state, 30, setWanted, setPastZero);
+    BOOST_CHECK(hKeys != hOne);
+
+    wallet.vPrivacyVNextNotes[0].fLeafIndexKnown = true;
+    BOOST_CHECK(wallet.PrivacyVNextLeafWalkDigest(state, 30, setWanted, setPastZero) != hKeys);
+    BOOST_CHECK(setWanted.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
