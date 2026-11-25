@@ -1062,6 +1062,196 @@ BOOST_AUTO_TEST_CASE(replay_records_detect_interior_skip_and_mergeset_holes)
     BOOST_REQUIRE(db.TxnAbort());
 }
 
+namespace {
+// Random block trees with on-disk bodies and DAG records, for state rebase checks.
+struct ReplayTree
+{
+    struct RawDB : CTxDB { using CTxDB::Erase; };
+    Heights heights;
+    int savedMerge = nRegtestMergesetHeight;
+    Chain chain;
+    std::vector<std::unique_ptr<Node> > nodes;
+    std::map<const CBlockIndex*, CTransaction> body;
+    CCNPayeeState savedState;
+    TxDBReadStatus savedStatus;
+    unsigned int nextInput = 0;
+    ReplayTree(unsigned int nNodes)
+    {
+        nRegtestCNPayeeHeight = 0;
+        nRegtestMergesetHeight = FORK_HEIGHT_DAG;
+        for (unsigned int i = 0; i < nNodes; ++i) nodes.emplace_back(new Node(7000 + i));
+        CTxDB db;
+        savedStatus = db.ReadCNPayeeState(savedState);
+        BOOST_REQUIRE(savedStatus != TXDB_READ_ERROR);
+        ResetCNPayeeStateCache();
+    }
+    ~ReplayTree()
+    {
+        RawDB db;
+        for (const auto& b : chain.blocks)
+        {
+            const uint256 hash = b->GetBlockHash();
+            db.EraseCNPayeeUndo(hash);
+            db.EraseMergesetAccept(hash);
+            db.Erase(std::make_pair(std::string("dagactiveset"), hash));
+        }
+        if (savedStatus == TXDB_READ_FOUND) db.WriteCNPayeeState(savedState);
+        else db.EraseCNPayeeState();
+        ResetCNPayeeStateCache();
+        nRegtestMergesetHeight = savedMerge;
+    }
+    CTransaction RandomTx(unsigned int r)
+    {
+        const Node& node = *nodes[(r >> 3) % nodes.size()];
+        switch (r % 5)
+        {
+        case 0: return node.collateral;
+        case 1: return node.Registration(1 + (r >> 8) % 3);
+        case 2: { CTransaction spend; spend.vin.push_back(CTxIn(node.Point())); spend.nTime = ++nextInput; return spend; }
+        default:
+        {
+            CTransaction tx;
+            tx.vin.push_back(CTxIn(COutPoint(uint256(500000 + ++nextInput), 0)));
+            tx.vout.push_back(CTxOut(COIN, Payee(r % 97)));
+            return tx;
+        }
+        }
+    }
+    CBlockIndex* Add(CBlockIndex* prev, unsigned int r)
+    {
+        const CTransaction tx = RandomTx(r);
+        CBlockIndex* p = chain.Add(prev, &tx);
+        body[p] = tx;
+        if (p->nHeight >= FORK_HEIGHT_DAG)
+        {
+            CTxDB db;
+            CBlock block;
+            std::string error;
+            BOOST_REQUIRE(block.ReadFromDisk(p));
+            BOOST_REQUIRE(db.WriteDAGSkippedTxs(block, {}, error));
+            BOOST_REQUIRE(db.WriteMergesetAccept(p->GetBlockHash(), CMergesetAcceptRecord()));
+        }
+        return p;
+    }
+    // Independent reference: every block applied from genesis.
+    CCNPayeeState Reference(const CBlockIndex* tip)
+    {
+        std::vector<const CBlockIndex*> path;
+        for (const CBlockIndex* p = tip; p; p = p->pprev) path.push_back(p);
+        CCNPayeeState state;
+        for (auto it = path.rbegin(); it != path.rend(); ++it)
+        {
+            BOOST_REQUIRE(ApplyCNPayeeTx(state, body[*it], (*it)->nHeight));
+            FinishCNPayeeBlock(state, (*it)->nHeight);
+        }
+        state.hashTip = tip->GetBlockHash();
+        return state;
+    }
+    // Persists the state at tip as ConnectBlock leaves it, undo backfilled along its chain.
+    void Persist(const CBlockIndex* tip)
+    {
+        CTxDB db;
+        BOOST_REQUIRE(db.EraseCNPayeeState());
+        ResetCNPayeeStateCache();
+        CCNPayeeState state;
+        BOOST_REQUIRE(LoadCNPayeeState(db, tip, state));
+        BOOST_REQUIRE(db.WriteCNPayeeState(state));
+        ResetCNPayeeStateCache();
+    }
+};
+
+bool SameCNPayeeState(const CCNPayeeState& a, const CCNPayeeState& b)
+{
+    return a.hashTip == b.hashTip && a.coins == b.coins && a.shielded == b.shielded &&
+           a.publications == b.publications;
+}
+}
+
+BOOST_AUTO_TEST_CASE(rebased_state_matches_full_replay_on_random_reorgs)
+{
+    LOCK(cs_main);
+    for (unsigned int round = 0; round < 6; ++round)
+    {
+        ReplayTree tree(5);
+        unsigned int seed = 0x9e3779b9u * (round + 1);
+        auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 4; };
+        std::vector<CBlockIndex*> all;
+        CBlockIndex* tip = NULL;
+        for (int h = 0; h < 400; ++h) { tip = tree.Add(tip, next()); all.push_back(tip); }
+        for (int b = 0; b < 8; ++b)
+        {
+            CBlockIndex* fork = all[300 + next() % 100];
+            const int length = 1 + next() % 50;
+            for (int i = 0; i < length; ++i) { fork = tree.Add(fork, next()); all.push_back(fork); }
+        }
+        for (int trial = 0; trial < 12; ++trial)
+        {
+            const CBlockIndex* from = all[300 + next() % (all.size() - 300)];
+            const CBlockIndex* parent = all[300 + next() % (all.size() - 300)];
+            tree.Persist(from);
+            CTxDB readOnly("r");
+            CCNPayeeState rebased;
+            // A replay budget below the parent's height: a replay from genesis cannot succeed.
+            const bool ok = LoadCNPayeeState(readOnly, parent, rebased, 200);
+            BOOST_REQUIRE_MESSAGE(ok, "round " << round << " trial " << trial);
+            BOOST_CHECK(SameCNPayeeState(rebased, tree.Reference(parent)));
+            ResetCNPayeeStateCache();
+            CTxDB writable;
+            BOOST_REQUIRE(LoadCNPayeeState(writable, parent, rebased, 200));
+            BOOST_CHECK(SameCNPayeeState(rebased, tree.Reference(parent)));
+            ResetCNPayeeStateCache();
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rebase_is_bounded_by_reorg_depth)
+{
+    LOCK(cs_main);
+    ReplayTree tree(4);
+    unsigned int seed = 77;
+    auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 4; };
+    std::vector<CBlockIndex*> trunk;
+    CBlockIndex* tip = NULL;
+    for (int h = 0; h < 3200; ++h) { tip = tree.Add(tip, next()); trunk.push_back(tip); }
+    CBlockIndex* sibling = tree.Add(tip->pprev, next());
+    CBlockIndex* deep = trunk[1500];
+    for (int i = 0; i < MAX_REORG_DEPTH + 10; ++i) deep = tree.Add(deep, next());
+    tree.Persist(tip);
+
+    CTxDB readOnly("r");
+    CCNPayeeState state;
+    int64_t start = GetTimeMicros();
+    BOOST_REQUIRE(LoadCNPayeeState(readOnly, sibling, state, MAX_REORG_DEPTH));
+    const int64_t nRebase = GetTimeMicros() - start;
+    BOOST_CHECK(SameCNPayeeState(state, tree.Reference(sibling)));
+    ResetCNPayeeStateCache();
+    start = GetTimeMicros();
+    BOOST_REQUIRE(LoadCNPayeeState(readOnly, tip->pprev, state, MAX_REORG_DEPTH));
+    const int64_t nBelow = GetTimeMicros() - start;
+    BOOST_CHECK(SameCNPayeeState(state, tree.Reference(tip->pprev)));
+    ResetCNPayeeStateCache();
+
+    // A fork deeper than the reorg bound is refused without walking the chain.
+    start = GetTimeMicros();
+    BOOST_CHECK(!LoadCNPayeeState(readOnly, deep, state, MAX_REORG_DEPTH));
+    const int64_t nDeep = GetTimeMicros() - start;
+    ResetCNPayeeStateCache();
+
+    // Full replay from genesis for scale.
+    CTxDB db;
+    BOOST_REQUIRE(db.EraseCNPayeeState());
+    start = GetTimeMicros();
+    BOOST_REQUIRE(LoadCNPayeeState(readOnly, sibling, state));
+    const int64_t nFull = GetTimeMicros() - start;
+    BOOST_CHECK(SameCNPayeeState(state, tree.Reference(sibling)));
+    BOOST_TEST_MESSAGE("CN payee rebase " << nRebase << "us, below tip " << nBelow << "us, deep refusal "
+                       << nDeep << "us, full replay " << nFull << "us");
+    printf("CN payee rebase %" PRId64 "us, below tip %" PRId64 "us, deep refusal %" PRId64 "us, full replay %" PRId64 "us\n",
+           nRebase, nBelow, nDeep, nFull);
+    BOOST_CHECK(nRebase * 10 < nFull);
+    BOOST_CHECK(nBelow * 10 < nFull);
+}
+
 // File fixture used by the two-node regtest conflict case.
 BOOST_AUTO_TEST_CASE(cn_conflict_block_fixture)
 {

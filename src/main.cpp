@@ -8437,7 +8437,21 @@ bool ValidatePrivacyVNextIndexPersistence(
                 return false;
             }
         }
-        const CBlock activeBlock = GetDAGActiveBlock(block, setSkipped);
+        CBlock activeBlock = GetDAGActiveBlock(block, setSkipped);
+        // Merged transactions write the same indexes as the block's own.
+        if (IsMergesetActiveAtHeight(pindex->nHeight))
+        {
+            CMergesetAcceptRecord rec;
+            std::vector<CTransaction> vMerged;
+            if (!txdb.ReadMergesetAccept(pindex->GetBlockHash(), rec) ||
+                !ReadMergesetAcceptedTxs(rec, vMerged))
+            {
+                strError = strprintf("Boundary-B merged transactions at height %d are unavailable",
+                                     pindex->nHeight);
+                return false;
+            }
+            activeBlock.vtx.insert(activeBlock.vtx.end(), vMerged.begin(), vMerged.end());
+        }
         for (std::vector<CTransaction>::const_iterator txIt =
                  activeBlock.vtx.begin();
              txIt != activeBlock.vtx.end(); ++txIt)
@@ -11895,6 +11909,49 @@ static bool ReplayCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeS
 static CCNPayeeState cnPayeeBootstrap;
 static bool fCNPayeeBootstrapBackfilled = false;
 
+void ResetCNPayeeStateCache()
+{
+    cnPayeeBootstrap = CCNPayeeState();
+    fCNPayeeBootstrapBackfilled = false;
+}
+
+static void ApplyCNPayeeUndo(CCNPayeeState& state, const CCNPayeeUndo& undo);
+
+// State at parent from a state at another block: undo back to the fork, replay forward.
+// The undo leg is bounded by the reorg depth, the replay leg by nMaxForward; false (no
+// decode failure) means unavailable.
+static bool RebaseCNPayeeState(CTxDB& txdb, const CCNPayeeState& from, const CBlockIndex* parent,
+                               CCNPayeeState& state, bool fBackfill, int nMaxForward,
+                               bool& decodeFailure)
+{
+    const int nMaxDepth = MAX_REORG_DEPTH;
+    decodeFailure = false;
+    const auto mi = mapBlockIndex.find(from.hashTip);
+    if (mi == mapBlockIndex.end() || !mi->second) return false;
+    const CBlockIndex* tip = mi->second;
+    const CBlockIndex* fork = tip->nHeight > parent->nHeight ? tip->GetAncestor(parent->nHeight) : tip;
+    const CBlockIndex* side = parent->nHeight > tip->nHeight ? parent->GetAncestor(tip->nHeight) : parent;
+    for (int n = 0; fork != side; ++n)
+    {
+        if (!fork || !side || n > nMaxDepth) return false;
+        fork = fork->pprev;
+        side = side->pprev;
+    }
+    if (!fork || tip->nHeight - fork->nHeight > nMaxDepth ||
+        parent->nHeight - fork->nHeight > nMaxForward)
+        return false;
+    CCNPayeeState base = from;
+    for (const CBlockIndex* p = tip; p != fork; p = p->pprev)
+    {
+        CCNPayeeUndo undo;
+        if (!IsCNPayeeActiveAtHeight(p->nHeight) || !txdb.ReadCNPayeeUndo(p->GetBlockHash(), undo))
+            return false;
+        ApplyCNPayeeUndo(base, undo);
+    }
+    base.hashTip = fork->GetBlockHash();
+    return ReplayCNPayeeState(txdb, parent, state, fBackfill, &base, nMaxForward, decodeFailure);
+}
+
 bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
                       int nMaxReplay)
 {
@@ -11919,6 +11976,15 @@ bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& sta
     else if (!(cnPayeeBootstrap.hashTip == 0) && (fCacheBackfilled || !fBackfill))
         base = &cnPayeeBootstrap;
     bool decodeFailure = false;
+    const int nMaxForward = nMaxReplay >= 0 ? std::min(nMaxReplay, MAX_REORG_DEPTH) : MAX_REORG_DEPTH;
+    if (status == TXDB_READ_FOUND &&
+        RebaseCNPayeeState(txdb, persisted, parent, state, fBackfill, nMaxForward, decodeFailure))
+    {
+        cnPayeeBootstrap = state;
+        fCNPayeeBootstrapBackfilled = fBackfill;
+        return true;
+    }
+    if (decodeFailure) return false;
     if (!ReplayCNPayeeState(txdb, parent, state, fBackfill, base, nMaxReplay, decodeFailure))
     {
         if (decodeFailure) return false;

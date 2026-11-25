@@ -217,6 +217,8 @@ inline bool SelectCNPayee(const CCNPayeeState& state, int nParentHeight, const u
 static const int CN_PAYEE_MEMPOOL_MAX_REPLAY = 100;
 bool LoadCNPayeeState(CTxDB& txdb, const CBlockIndex* parent, CCNPayeeState& state,
                       int nMaxReplay = -1);
+// Tests only.
+void ResetCNPayeeStateCache();
 // Mempool checks: the bounded-replay state at tip, shared until the tip changes; NULL if unavailable.
 std::shared_ptr<const CCNPayeeState> GetMempoolCNPayeeState(CTxDB& txdb, const CBlockIndex* tip);
 // State at an ancestor of tip within nMaxUndo blocks, from tip's state and stored undo.
