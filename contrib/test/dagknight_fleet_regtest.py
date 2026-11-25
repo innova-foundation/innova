@@ -518,8 +518,29 @@ def checkpoint(tag, all_nodes=True, live=True):
         stats["sel_checked"].append(len(set(sample)))
         check("%s: DK selection identical on all nodes (%d blocks)" % (tag, len(set(sample))), nd == 0, "%d disagree" % nd)
     if K and cn_live():
-        st = [rpc(i, "collateralnode", "statusshielded")["state_hash"] for i in nodes]
-        check("%s: CN state hash equal on all nodes" % tag, len(set(st)) == 1, str(st[:2]))
+        # Compare only nodes whose tip did not move around the read; an attacker reorg may
+        # keep some nodes off the common tip, which is reported as not sampled.
+        deadline, tries = time.time() + 180, 0
+        while True:
+            tries += 1
+            pre = [rpc(i, "getbestblockhash") for i in nodes]
+            hts = [rpc(i, "getblockcount") for i in nodes]
+            st = [rpc(i, "collateralnode", "statusshielded")["state_hash"] for i in nodes]
+            post = [rpc(i, "getbestblockhash") for i in nodes]
+            agree = pre == post and len(set(post)) == 1
+            if agree or time.time() > deadline:
+                break
+            time.sleep(2)
+        groups = collections.defaultdict(set)
+        for b0, b1, s in zip(pre, post, st):
+            if b0 == b1:
+                groups[b1].add(s)
+        bad = [t[:16] for t, ss in groups.items() if len(ss) > 1]
+        rows = ["n%d h=%d tip=%s cn=%s%s" % (i, ht, b1[:16], s[:16], "" if b0 == b1 else " moved")
+                for i, ht, b0, b1, s in zip(nodes, hts, pre, post, st)]
+        log("CNHASH %s %s tries=%d %s" % (tag, "sampled" if agree else "not-sampled", tries, " | ".join(rows)))
+        check("%s: CN state hash equal on all nodes sharing a tip" % tag, not bad,
+              "mismatch on tips %s; %s" % (bad, "; ".join(rows)))
         s0 = cn_status(0)
         stats["cn"].append((h, s0.get("reward_notes"), s0.get("unspent_rewards"), s0.get("spendable_rewards")))
     for i in MINERS:
