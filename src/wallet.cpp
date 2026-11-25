@@ -896,6 +896,7 @@ bool CWallet::Lock()
         };
         vchPrivacyVNextSeed.clear();
     }
+    ClearPrivacyVNextScanCache();
     return LockKeyStore();
 };
 
@@ -15818,6 +15819,63 @@ uint64_t CWallet::GetPrivacyVNextDisconnectCount() const
     return nPrivacyVNextDisconnectCount;
 }
 
+bool CWallet::ScanPrivacyVNextPayloadCached(uint8_t nNetwork, const CTransaction& tx,
+                                            const std::vector<PrivacyVNextScanKey>& vKeys,
+                                            std::vector<PrivacyVNextScanMatch>& vMatches,
+                                            std::vector<PrivacyVNextDigest>& vKeyImages,
+                                            uint8_t& nOutputCount, std::string& strError)
+{
+    CHashWriter hasher(SER_GETHASH, 0);
+    hasher << tx.GetHash() << tx.nVersion << nNetwork << (uint64_t)vKeys.size();
+    for (const PrivacyVNextScanKey& key : vKeys)
+    {
+        hasher.write((const char*)key.scanSecret.data(), key.scanSecret.size());
+        hasher.write((const char*)key.spendMaterial.data(), key.spendMaterial.size());
+    }
+    const uint256 hashKey = hasher.GetHash();
+    {
+        LOCK(cs_privacyVNextScanCache);
+        std::map<uint256, CPrivacyVNextScanResult>::const_iterator it =
+            mapPrivacyVNextScanCache.find(hashKey);
+        if (it != mapPrivacyVNextScanCache.end())
+        {
+            vMatches.clear();
+            vKeyImages = it->second.vKeyImages;
+            nOutputCount = it->second.nOutputCount;
+            strError.clear();
+            return true;
+        }
+    }
+    if (!ScanPrivacyVNextPayload(PRIVACY_VNEXT_SCAN_FULL, nNetwork, 0, (uint32_t)tx.nVersion,
+                                 tx.privacyVNext.vchPayload, vKeys, vMatches, vKeyImages,
+                                 nOutputCount, strError))
+        return false;
+    // Only payloads that open nothing are kept, so the cache holds no spend material.
+    if (!vMatches.empty())
+        return true;
+    static const size_t MAX_SCAN_CACHE = 4096;
+    LOCK(cs_privacyVNextScanCache);
+    if (mapPrivacyVNextScanCache.count(hashKey))
+        return true;
+    CPrivacyVNextScanResult& entry = mapPrivacyVNextScanCache[hashKey];
+    entry.vKeyImages = vKeyImages;
+    entry.nOutputCount = nOutputCount;
+    vPrivacyVNextScanCacheOrder.push_back(hashKey);
+    while (vPrivacyVNextScanCacheOrder.size() > MAX_SCAN_CACHE)
+    {
+        mapPrivacyVNextScanCache.erase(vPrivacyVNextScanCacheOrder.front());
+        vPrivacyVNextScanCacheOrder.pop_front();
+    }
+    return true;
+}
+
+void CWallet::ClearPrivacyVNextScanCache()
+{
+    LOCK(cs_privacyVNextScanCache);
+    mapPrivacyVNextScanCache.clear();
+    vPrivacyVNextScanCacheOrder.clear();
+}
+
 // The one read of the seed bytes a scan makes. Check and copy happen together under
 // cs_wallet, which is what CWallet::Lock() clears them under, so a relock either lands
 // before this call -- a clean refusal -- or after it, never through it.
@@ -15922,10 +15980,27 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
     const bool fSeedUnlocked = ReadPrivacyVNextScanSeed(seed, fHasSeedRecord);
 
     LOCK(cs_shielded);
-    bool fWanted = false;
-    for (size_t i = 0; !fWanted && i < vPrivacyVNextNotes.size(); ++i)
-        fWanted = !vPrivacyVNextNotes[i].fLeafIndexKnown;
-    if (!fWanted || state.vVNextActiveTxIds.empty())
+    // Only transactions carrying a note still without a position need a trial scan.
+    std::set<uint256> setWantedTx, setWantedPastZero;
+    CHashWriter wantedHasher(SER_GETHASH, 0);
+    wantedHasher << state.hashBoundaryBlock << state.nVNextTreeSize << nBase;
+    for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
+    {
+        const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i];
+        if (note.fLeafIndexKnown || note.nHeight > state.nHeightEnd)
+            continue;
+        setWantedTx.insert(note.txhash);
+        if (note.nOutputIndex != 0)
+            setWantedPastZero.insert(note.txhash);
+        wantedHasher << note.txhash << note.nOutputIndex
+                     << (bool)mapPrivacyVNextCNReceipts.count(note.txhash);
+    }
+    if (setWantedTx.empty() || state.vVNextActiveTxIds.empty())
+        return true;
+    // A walk that assigned nothing is not repeated until the epoch state or the notes change.
+    const uint256 hashWalk = wantedHasher.GetHash();
+    std::map<int, uint256>::const_iterator itWalked = mapPrivacyVNextLeafWalkIdle.find(nEpoch);
+    if (itWalked != mapPrivacyVNextLeafWalkIdle.end() && itWalked->second == hashWalk)
         return true;
 
     if (!fSeedUnlocked)
@@ -15960,6 +16035,30 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
         if (!tx.IsPrivacyVNext() || !tx.privacyVNext.IsPresent())
             continue;
 
+        // A CN reward pays a capsule-derived owner no scan key opens; it is output 0.
+        const bool fReceipt = tx.IsCoinBase() && mapPrivacyVNextCNReceipts.count(hashTx);
+        if (!setWantedTx.count(hashTx) || (fReceipt && !setWantedPastZero.count(hashTx)))
+        {
+            PrivacyVNextStateEffects effects;
+            const PrivacyVNextPayloadValidation validation =
+                ExtractPrivacyVNextPayloadEffects((uint32_t)tx.nVersion,
+                                                  tx.privacyVNext.vchPayload, effects);
+            if (!validation.IsValid())
+            {
+                strErrorOut = "IV5 epoch payload does not revalidate: " + validation.strError;
+                return false;
+            }
+            if (setWantedTx.count(hashTx) && !effects.outputLeaves.empty())
+                for (size_t n = 0; n < vPrivacyVNextNotes.size(); ++n)
+                {
+                    const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[n];
+                    if (!note.fLeafIndexKnown && note.txhash == hashTx && note.nOutputIndex == 0)
+                        vAssigned.push_back(std::make_pair(n, nRunning));
+                }
+            nRunning += effects.outputLeaves.size();
+            continue;
+        }
+
         // Self-pay rotates per payload, so the key list does too. The walk below has
         // to count every output of ours, and one missed here is a note left without a
         // tree position, which is a note that can never be spent.
@@ -15974,10 +16073,8 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
         std::vector<PrivacyVNextDigest> vKeyImages;
         uint8_t nOutputCount = 0;
         std::string strScanError;
-        if (!ScanPrivacyVNextPayload(PRIVACY_VNEXT_SCAN_FULL, nNetwork, 0,
-                                     (uint32_t)tx.nVersion,
-                                     tx.privacyVNext.vchPayload, vKeys, vMatches,
-                                     vKeyImages, nOutputCount, strScanError))
+        if (!ScanPrivacyVNextPayloadCached(nNetwork, tx, vKeys, vMatches, vKeyImages,
+                                           nOutputCount, strScanError))
         {
             strErrorOut = "IV5 epoch scan failed: " + strScanError;
             return false;
@@ -15995,8 +16092,7 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
                     std::make_pair(n, nRunning + vMatches[m].nOutputIndex));
             }
         }
-        // A CN reward pays a capsule-derived owner no scan key opens; it is output 0.
-        if (tx.IsCoinBase() && nOutputCount > 0 && mapPrivacyVNextCNReceipts.count(hashTx))
+        if (fReceipt && nOutputCount > 0)
         {
             for (size_t n = 0; n < vPrivacyVNextNotes.size(); ++n)
             {
@@ -16023,7 +16119,13 @@ bool CWallet::AssignPrivacyVNextLeafIndicesForEpoch(int nEpoch,
         return false;
     }
     if (vAssigned.empty())
+    {
+        mapPrivacyVNextLeafWalkIdle[nEpoch] = hashWalk;
+        printf("IV5 wallet: epoch %d walk placed none of %u waiting note transactions (boundary %s)\n",
+               nEpoch, (unsigned int)setWantedTx.size(),
+               state.hashBoundaryBlock.ToString().substr(0, 16).c_str());
         return true;
+    }
 
     if (fFileBacked)
     {
@@ -16215,10 +16317,8 @@ bool CWallet::ApplyPrivacyVNextBlock(const CBlock& block,
         std::vector<PrivacyVNextDigest> vKeyImages;
         uint8_t nOutputCount = 0;
         std::string strScanError;
-        if (!ScanPrivacyVNextPayload(PRIVACY_VNEXT_SCAN_FULL, nNetwork, 0,
-                                     (uint32_t)tx.nVersion,
-                                     tx.privacyVNext.vchPayload, vKeys, vMatches,
-                                     vKeyImages, nOutputCount, strScanError))
+        if (!ScanPrivacyVNextPayloadCached(nNetwork, tx, vKeys, vMatches, vKeyImages,
+                                           nOutputCount, strScanError))
         {
             strErrorOut = "IV5 wallet scan failed: " + strScanError;
             return false;
@@ -16533,37 +16633,48 @@ bool CWallet::ApplyPrivacyVNextCNPayouts(const CBlock& block, const CTransaction
 // lookup or an unconfirmed tx never drops a note.
 unsigned int CWallet::ReconcilePrivacyVNextNotes()
 {
-    AssertLockHeld(cs_shielded);
-    unsigned int nDropped = 0;
-
-    for (size_t i = vPrivacyVNextNotes.size(); i > 0; --i)
+    // Never holds cs_shielded while taking cs_main: block connection takes them in the
+    // other order.
+    std::vector<std::pair<uint256, uint32_t> > vCandidates;
     {
-        const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i - 1];
-        if (note.fSpent)
+        LOCK(cs_shielded);
+        for (size_t i = 0; i < vPrivacyVNextNotes.size(); ++i)
+            if (!vPrivacyVNextNotes[i].fSpent)
+                vCandidates.push_back(std::make_pair(vPrivacyVNextNotes[i].txhash,
+                                                     vPrivacyVNextNotes[i].nOutputIndex));
+    }
+    std::set<uint256> setGone;
+    for (size_t c = 0; c < vCandidates.size(); ++c)
+    {
+        const uint256& txhash = vCandidates[c].first;
+        if (setGone.count(txhash))
             continue;
-
         // Drop only on positive evidence; a failed lookup can also mean the tx index lacks
         // the transaction.
         CTransaction tx;
         uint256 hashBlock;
-        if (!::GetTransaction(note.txhash, tx, hashBlock))
+        if (!::GetTransaction(txhash, tx, hashBlock))
             continue;
         if (hashBlock == 0)
             continue;   // retrievable but unconfirmed; not evidence either
 
-        bool fGone = false;
-        {
-            LOCK(cs_main);
-            std::map<uint256, CBlockIndex*>::const_iterator mi =
-                mapBlockIndex.find(hashBlock);
-            // Indexed and off the chain this wallet follows is the one case that is
-            // positive evidence. Not indexed at all is not: the index may not
-            // reach back this far.
-            if (mi != mapBlockIndex.end() && mi->second != NULL &&
-                !mi->second->IsInMainChain())
-                fGone = true;
-        }
-        if (!fGone)
+        LOCK(cs_main);
+        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashBlock);
+        // Indexed and off the chain this wallet follows is the one case that is
+        // positive evidence. Not indexed at all is not: the index may not
+        // reach back this far.
+        if (mi != mapBlockIndex.end() && mi->second != NULL && !mi->second->IsInMainChain())
+            setGone.insert(txhash);
+    }
+    if (setGone.empty())
+        return 0;
+
+    LOCK(cs_shielded);
+    unsigned int nDropped = 0;
+    for (size_t i = vPrivacyVNextNotes.size(); i > 0; --i)
+    {
+        const CPrivacyVNextWalletNote& note = vPrivacyVNextNotes[i - 1];
+        if (note.fSpent || !setGone.count(note.txhash))
             continue;
 
         printf("IV5 wallet: dropping a note for transaction %s, which is no longer on "
@@ -16603,7 +16714,6 @@ bool CWallet::RescanPrivacyVNextBlocks(int nFromHeight, int& nBlocksOut,
     // operation that revisits the note set as a whole, so it is the one place a phantom
     // left by a failed disconnect can be removed.
     {
-        LOCK(cs_shielded);
         const unsigned int nDropped = ReconcilePrivacyVNextNotes();
         if (nDropped != 0)
             printf("IV5 wallet: reconciliation dropped %u note(s) before the rescan\n",

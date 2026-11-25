@@ -452,6 +452,14 @@ public:
     /** Raise the issued count to cover an address index a scan found value at, so a
      *  restored wallet's lookahead window slides forward as it discovers notes. */
     void RaisePrivacyVNextScanIndexForMatch(uint16_t nKeyIndex, size_t nAddressKeys);
+    // Full trial scan of a payload; a result that opens nothing is memoised by transaction
+    // and key list, since a reorg reconnects the same blocks. Cleared when the wallet locks.
+    bool ScanPrivacyVNextPayloadCached(uint8_t nNetwork, const CTransaction& tx,
+                                       const std::vector<PrivacyVNextScanKey>& vKeys,
+                                       std::vector<PrivacyVNextScanMatch>& vMatches,
+                                       std::vector<PrivacyVNextDigest>& vKeyImages,
+                                       uint8_t& nOutputCount, std::string& strError);
+    void ClearPrivacyVNextScanCache();
     // Base scan key list: one key per issued index, then the legacy self-pay index.
     bool BuildPrivacyVNextScanKeys(const PrivacyVNextDigest& seed,
                                    const PrivacyVNextDigest& genesis,
@@ -564,6 +572,16 @@ public:
     // them, by carrier coinbase txid. Guarded by cs_shielded.
     std::map<uint256, CPrivacyVNextCNCapsule> mapPrivacyVNextCNCapsules;
     std::map<uint256, CPrivacyVNextCNReceipt> mapPrivacyVNextCNReceipts;
+    // Epoch -> digest of the last leaf walk that placed nothing (cs_shielded).
+    std::map<int, uint256> mapPrivacyVNextLeafWalkIdle;
+    struct CPrivacyVNextScanResult
+    {
+        std::vector<PrivacyVNextDigest> vKeyImages;
+        uint8_t nOutputCount;
+    };
+    CCriticalSection cs_privacyVNextScanCache;
+    std::map<uint256, CPrivacyVNextScanResult> mapPrivacyVNextScanCache;
+    std::deque<uint256> vPrivacyVNextScanCacheOrder;
     // An ICNP capsule to a fresh issued address, opened again before it is returned.
     bool CreatePrivacyVNextCNCapsule(uint8_t nKind, const uint256& id,
                                      CPrivacyVNextCNCapsule& capsuleOut, std::string& strErrorOut);
