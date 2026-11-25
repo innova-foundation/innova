@@ -544,11 +544,27 @@ struct CTemplatePhaseTimer
         strPhases += strprintf(" %s=%.1f", name, (now - nLast) * 0.001);
         nLast = now;
     }
+    enum { DP_LOCK, DP_SCORE, DP_FORK, DP_VERDICT, DP_MERGESET, DP_DK, DP_COUNT };
+    int64_t nSubMicros[DP_COUNT] = {};
+    int nSubCalls[DP_COUNT] = {};
+    void Sub(int nSub, int64_t nFrom, int nCount = 1)
+    {
+        nSubMicros[nSub] += GetTimeMicros() - nFrom;
+        nSubCalls[nSub] += nCount;
+    }
     void Report(int nHeight)
     {
+        static const char* const SUB_NAMES[DP_COUNT] = {"dp_lock", "dp_score", "dp_fork",
+                                                        "dp_verdict", "dp_mergeset", "dp_dk"};
         int64_t nTotal = GetTimeMicros() - nStart;
         if (nTotal >= 250000 || GetBoolArg("-printtemplatetime"))
-            printf("CreateNewBlock: height %d %.1fms:%s\n", nHeight, nTotal * 0.001, strPhases.c_str());
+        {
+            std::string strSub;
+            for (int i = 0; i < DP_COUNT; i++)
+                if (nSubCalls[i])
+                    strSub += strprintf(" %s=%.1f/%d", SUB_NAMES[i], nSubMicros[i] * 0.001, nSubCalls[i]);
+            printf("CreateNewBlock: height %d %.1fms:%s |%s\n", nHeight, nTotal * 0.001, strPhases.c_str(), strSub.c_str());
+        }
     }
 };
 
@@ -707,6 +723,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
 
         txNew.vout[0].SetEmpty();
     }
+    tpl.Mark("coinbase");
 
     std::vector<uint256> vDAGParentsForBlock;
 
@@ -722,7 +739,10 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             vDAGParentsForBlock = tl_vRegtestTemplateParents;
         else
         {
+            int64_t nT = GetTimeMicros();
             LOCK2(cs_main, g_dagManager.cs_dag);
+            tpl.Sub(CTemplatePhaseTimer::DP_LOCK, nT);
+            nT = GetTimeMicros();
             std::vector<uint256> vTips = g_dagManager.GetDAGTips();
             const bool fDKTemplate = IsDAGKnightConsensusActiveAtHeight(nHeight);
 
@@ -748,6 +768,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                               return a.first > b.first; // higher score first
                           return a.second < b.second;   // deterministic tiebreak
                       });
+            tpl.Sub(CTemplatePhaseTimer::DP_SCORE, nT, (int)vTips.size());
 
             for (const auto& pair : vTipScores)
             {
@@ -773,12 +794,18 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                     continue;
                 // Bounds the branch a peer must fetch. Run first: at most
                 // 2 * DAG_MERGE_DEPTH pprev steps, whereas the verdict is an unbounded walk.
-                if (!TipForksWithinMergeDepth(pTip, pindexPrev))
+                nT = GetTimeMicros();
+                const bool fWithin = TipForksWithinMergeDepth(pTip, pindexPrev);
+                tpl.Sub(CTemplatePhaseTimer::DP_FORK, nT);
+                if (!fWithin)
                     continue;
                 // The trust filter above is transient: it stops excluding a branch this node
                 // may never switch to as soon as this chain outgrows it, and the block that
                 // merges it then cannot be served to a peer that lacks it.
-                if (DAGMergeBlockedByVerdict(TemplateSwitchVerdict(pTip, templateVerdicts)))
+                nT = GetTimeMicros();
+                const bool fBlocked = DAGMergeBlockedByVerdict(TemplateSwitchVerdict(pTip, templateVerdicts));
+                tpl.Sub(CTemplatePhaseTimer::DP_VERDICT, nT);
+                if (fBlocked)
                     continue;
 
                 if (fDKTemplate)
@@ -786,9 +813,17 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                     // keep a leaf only if the set stays valid with the virtual selected; skip it otherwise
                     vDAGParentsForBlock.push_back(hashTip);
                     std::string strErr;
-                    if ((IsMergesetActiveAtHeight(nHeight) &&
-                         !g_dagManager.CheckMergesetParentSet(vDAGParentsForBlock, nHeight, strErr)) ||
-                        CheckDAGKnightConsensusParents(vDAGParentsForBlock, nHeight, strErr) != DK_VALID)
+                    nT = GetTimeMicros();
+                    bool fKeep = !IsMergesetActiveAtHeight(nHeight) ||
+                                 g_dagManager.CheckMergesetParentSet(vDAGParentsForBlock, nHeight, strErr);
+                    tpl.Sub(CTemplatePhaseTimer::DP_MERGESET, nT);
+                    if (fKeep)
+                    {
+                        nT = GetTimeMicros();
+                        fKeep = CheckDAGKnightConsensusParents(vDAGParentsForBlock, nHeight, strErr) == DK_VALID;
+                        tpl.Sub(CTemplatePhaseTimer::DP_DK, nT);
+                    }
+                    if (!fKeep)
                         vDAGParentsForBlock.pop_back();
                     continue;
                 }
