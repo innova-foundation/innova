@@ -1,6 +1,7 @@
 #include "transactiontablemodel.h"
 #include "nametablemodel.h"
 #include "guiutil.h"
+#include "safetext.h"
 #include "transactionrecord.h"
 #include "guiconstants.h"
 #include "transactiondesc.h"
@@ -397,7 +398,7 @@ QString TransactionTableModel::formatTxDate(const TransactionRecord *wtx) const
  */
 QString TransactionTableModel::lookupAddress(const std::string &address, bool tooltip) const
 {
-    QString label = walletModel->getAddressTableModel()->labelForAddressCached(QString::fromStdString(address));
+    QString label = SafeText::OneLine(walletModel->getAddressTableModel()->labelForAddressCached(QString::fromStdString(address)));
     QString description;
     if(!label.isEmpty())
     {

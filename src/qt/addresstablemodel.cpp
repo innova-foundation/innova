@@ -1,6 +1,7 @@
 #include "main.h"
 #include "addresstablemodel.h"
 #include "guiutil.h"
+#include "safetext.h"
 #include "walletmodel.h"
 
 #include "wallet.h"
@@ -256,7 +257,7 @@ QVariant AddressTableModel::data(const QModelIndex &index, int role) const
             }
             else
             {
-                return rec->label;
+                return role == Qt::DisplayRole ? SafeText::OneLine(rec->label) : rec->label;
             }
         case Address:
             return rec->address;
