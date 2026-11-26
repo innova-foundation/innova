@@ -1137,7 +1137,8 @@ bool CNode::ReceiveMsgBytes(const char *pch, unsigned int nBytes, bool* pfComple
         // get current incomplete message, or create a new one
         if (vRecvMsg.empty() ||
             vRecvMsg.back().complete())
-            vRecvMsg.push_back(CNetMessage(SER_NETWORK, nRecvVersion));
+            vRecvMsg.push_back(CNetMessage(SER_NETWORK, nRecvVersion,
+                                           nVersion == 0 ? MAX_PREHANDSHAKE_MESSAGE_SIZE : MAX_SIZE));
 
         CNetMessage& msg = vRecvMsg.back();
 
@@ -1206,13 +1207,11 @@ int CNetMessage::readHeader(const char *pch, unsigned int nBytes)
         return -1;
     }
 
-    // reject messages larger than MAX_SIZE
-    if (hdr.nMessageSize > MAX_SIZE)
+    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > nMaxSize)
             return -1;
 
-    // switch state to reading message data
+    // The body buffer grows as bytes arrive, not from the declared size.
     in_data = true;
-    vRecv.resize(hdr.nMessageSize);
 
     return nCopy;
 }
@@ -1223,6 +1222,9 @@ int CNetMessage::readData(const char *pch, unsigned int nBytes)
         return -1;
     unsigned int nRemaining = hdr.nMessageSize - nDataPos;
     unsigned int nCopy = std::min(nRemaining, nBytes);
+
+    if (vRecv.size() < nDataPos + nCopy)
+        vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + RECV_BUFFER_CHUNK));
 
     if (nCopy > 0)
         memcpy(&vRecv[nDataPos], pch, nCopy);

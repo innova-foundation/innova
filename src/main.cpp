@@ -21680,6 +21680,30 @@ void PruneStaleBlockAskRecords(int64_t nNowUs)
     }
 }
 
+bool QueueGetData(CNode* pfrom, const std::vector<CInv>& vInv)
+{
+    if (pfrom->vRecvGetData.size() + vInv.size() > MAX_RECV_GETDATA_SIZE)
+        return false;
+    pfrom->vRecvGetData.insert(pfrom->vRecvGetData.end(), vInv.begin(), vInv.end());
+    return true;
+}
+
+void PruneStaleTxAskRecords(int64_t nNowUs)
+{
+    const int64_t nExpiryUs = TX_ASK_EXPIRY_SECONDS * 1000000;
+    const int64_t nCutoff = nNowUs - nExpiryUs;
+    const int64_t nCeiling = nNowUs + nExpiryUs;
+    LOCK(cs_mapAlreadyAskedFor);
+    for (std::map<CInv, int64_t>::iterator it = mapAlreadyAskedFor.begin(); it != mapAlreadyAskedFor.end(); )
+    {
+        if (it->first.type != MSG_BLOCK && it->first.type != MSG_FILTERED_BLOCK &&
+            (it->second < nCutoff || it->second > nCeiling))
+            mapAlreadyAskedFor.erase(it++);
+        else
+            ++it;
+    }
+}
+
 void CNode::PushGetHeaders(const CBlockLocator& locator, const uint256& hashStop)
 {
     const int64_t nNow = GetTime();
@@ -22095,7 +22119,12 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         if (fDebugNet || (vInv.size() != 1))
             printf("received getdata (%" PRIszu" invsz)\n", vInv.size());
 
-        pfrom->vRecvGetData.insert(pfrom->vRecvGetData.end(), vInv.begin(), vInv.end());
+        if (!QueueGetData(pfrom, vInv))
+        {
+            pfrom->fDisconnect = true;
+            return error("getdata queue over %u entries, peer=%s",
+                         (unsigned int)MAX_RECV_GETDATA_SIZE, pfrom->addr.ToString().c_str());
+        }
         ProcessGetData(pfrom);
     }
 
@@ -23584,6 +23613,12 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         int64_t nNow = GetTime() * 1000000;
         pto->ExpireBlockInFlight();
         ReleaseExpiredBlockRequests(pto);
+        {
+            static std::atomic<int64_t> nLastTxAskPrune(0);
+            int64_t nLast = nLastTxAskPrune.load();
+            if (nNow - nLast >= 10 * 1000000 && nLastTxAskPrune.compare_exchange_strong(nLast, nNow))
+                PruneStaleTxAskRecords(nNow);
+        }
         // While this peer holds an orphan whose ancestors are being fetched, ask it only for
         // those ancestors. Deferred entries keep their place. The gate is this peer's own entry.
         const std::vector<uint256> vOwnGap = GetOrphanGapHashesForPeer(pto->GetId());
