@@ -5,6 +5,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "parallelverify.h"
 #include "init.h"
 #include "clientversion.h"
 #include "nullsend_driver.h"
@@ -180,6 +181,8 @@ void Shutdown(void* parg)
         // Joined before cs_main: a flusher inside IsInitialBlockDownload() would deadlock.
         StopWalletDBFlushThread();
         LogShutdownStep("wallet flush thread", nStepStart);
+
+        StopParallelVerify();
 
         {
             // Held to the end of Finalise(): no block connects past this point.
@@ -858,6 +861,8 @@ std::string HelpMessage()
         "  -rpcuser=<user>        " + _("Username for JSON-RPC connections") + "\n" +
         "  -rpcpassword=<pw>      " + _("Password for JSON-RPC connections") + "\n" +
         "  -rpcport=<port>        " + _("Listen for JSON-RPC connections on <port> (default: 14531 or testnet: 15531)") + "\n" +
+        "  -rpcthreads=<n>        " + _("Maximum concurrent JSON-RPC connections (default: 32)") + "\n" +
+        "  -par=<n>               " + _("Block verification threads (0 = one per core, <0 = leave that many cores free, default: 0)") + "\n" +
         "  -rpcallowip=<ip>       " + _("Allow JSON-RPC connections from specified IP address") + "\n" +
         "  -rpcconnect=<ip>       " + _("Send commands to node running on <ip> (default: 127.0.0.1)") + "\n" +
         "  -disablerpchelp        " + _("Disable full RPC command listing in help (security)") + "\n" +
@@ -2682,6 +2687,13 @@ bool AppInit2()
         PrintBlockTree();
         return false;
     };
+
+    {
+        const int nVerifyThreads = ParallelVerifyThreadsForArg(
+            (int)GetArg("-par", 0), (int)boost::thread::hardware_concurrency());
+        StartParallelVerify(nVerifyThreads - 1);
+        printf("Using %d block verification threads\n", nVerifyThreads);
+    }
 
     InitIBDBatching();
 

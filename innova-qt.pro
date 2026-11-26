@@ -451,6 +451,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/nullsend_driver.h \
     src/zkproof.h \
     src/verifycache.h \
+    src/parallelverify.h \
     src/lelantus.h \
     src/curvetree.h \
     src/ipa.h \
@@ -720,6 +721,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/rpcmigration.cpp \
     src/zkproof.cpp \
     src/verifycache.cpp \
+    src/parallelverify.cpp \
     src/lelantus.cpp \
     src/curvetree.cpp \
     src/ipa.cpp \

@@ -655,6 +655,7 @@ set(INNOVA_CXX_SOURCES
     src/rpcmigration.cpp
     src/zkproof.cpp
     src/verifycache.cpp
+    src/parallelverify.cpp
     src/lelantus.cpp
     src/curvetree.cpp
     src/ipa.cpp
@@ -777,6 +778,7 @@ set(INNOVA_HEADERS
     src/nullsend_driver.h
     src/zkproof.h
     src/verifycache.h
+    src/parallelverify.h
     src/lelantus.h
     src/curvetree.h
     src/ipa.h

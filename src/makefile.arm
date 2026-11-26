@@ -317,6 +317,7 @@ OBJS= \
     obj/privacy_vnext_ffi.o \
     obj/zkproof.o \
     obj/verifycache.o \
+    obj/parallelverify.o \
     obj/lelantus.o \
     obj/curvetree.o \
     obj/ipa.o \
@@ -421,6 +422,7 @@ OBJS= \
     obj/privacy_vnext_ffi.o \
     obj/zkproof.o \
     obj/verifycache.o \
+    obj/parallelverify.o \
     obj/lelantus.o \
     obj/curvetree.o \
     obj/ipa.o \

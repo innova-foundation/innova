@@ -145,6 +145,7 @@ OBJS= \
     obj/privacy_vnext_builder.o \
     obj/zkproof.o \
     obj/verifycache.o \
+    obj/parallelverify.o \
     obj/lelantus.o \
     obj/curvetree.o \
     obj/ipa.o \

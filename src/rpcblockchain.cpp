@@ -966,6 +966,8 @@ Value getdifficulty(const Array& params, bool fHelp)
             "getdifficulty\n"
             "Returns the difficulty as a multiple of the minimum difficulty.");
 
+    LOCK(cs_main);
+
     Object obj;
     obj.push_back(Pair("proof-of-work",        GetDifficulty()));
     obj.push_back(Pair("proof-of-stake",       GetDifficulty(GetLastBlockIndex(pindexBest, true))));
@@ -1010,6 +1012,8 @@ Value getblockhash(const Array& params, bool fHelp)
         throw runtime_error(
             "getblockhash <index>\n"
             "Returns hash of block in best-block-chain at <index>.");
+
+    LOCK(cs_main);
 
     int nHeight = params[0].get_int();
     if (nHeight < 0 || nHeight > nBestHeight)
@@ -1152,6 +1156,8 @@ Value getblockheader(const Array& params, bool fHelp)
             "\nExamples:\n"
             );
 
+    LOCK(cs_main);
+
     std::string strHash = params[0].get_str();
     uint256 hash(strHash);
 
@@ -1194,6 +1200,8 @@ Value getblockbynumber(const Array& params, bool fHelp)
             "getblockbynumber <number> [txinfo]\n"
             "txinfo optional to print more detailed tx info\n"
             "Returns details of a block with given block-number.");
+
+    LOCK(cs_main);
 
     int nHeight = params[0].get_int();
     if (nHeight < 0 || nHeight > nBestHeight)

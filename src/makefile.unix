@@ -253,6 +253,7 @@ OBJS= \
     obj/privacy_vnext_builder.o \
     obj/zkproof.o \
     obj/verifycache.o \
+    obj/parallelverify.o \
     obj/lelantus.o \
     obj/curvetree.o \
     obj/ipa.o \
@@ -460,6 +461,8 @@ obj/test/idag_connect_rule_tests.o obj/test/iv5_privacy_coverage_tests.o \
     obj/test/nullsend_round_tests.o \
     obj/test/background_verify_walk_tests.o \
     obj/test/drift_fork_rule_tests.o \
+    obj/test/parallel_verify_tests.o \
+    obj/test/rpc_unlocked_tests.o \
     obj/test/stake_kernel_v4_tests.o \
     obj/test/settlement_headroom_clamp_tests.o \
     obj/test/block_spacing_floor_tests.o \

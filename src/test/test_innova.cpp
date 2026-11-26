@@ -5,6 +5,7 @@
 #include "checkpoints.h"
 #include "db.h"
 #include "main.h"
+#include "parallelverify.h"
 #include "txdb.h"
 #include "wallet.h"
 #include "zkproof.h"
@@ -57,6 +58,8 @@ struct TestingSetup {
             fPrintToConsole = true;
         noui_connect();
         bitdb.MakeMock();
+        // Every block the suite validates goes through the warm-up threads.
+        StartParallelVerify(3);
         if (!LoadBlockIndex(true))
             throw std::runtime_error("test regtest block index failed to load");
         if (!CZKContext::Initialize())
@@ -74,6 +77,7 @@ struct TestingSetup {
         fRequestShutdown = true;
         fShutdown = true;
         StopWalletDBFlushThread();
+        StopParallelVerify();
         UnregisterWallet(pwalletMain);
         delete pwalletMain;
         pwalletMain = NULL;
