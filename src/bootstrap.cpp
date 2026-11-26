@@ -221,6 +221,22 @@ bool IsOfficialReleaseUrl(const std::string& url)
     return rest.compare(0, 9, "download/") == 0 || rest.compare(0, 16, "latest/download/") == 0;
 }
 
+bool ResolveManifestKey(bool fMainnet, const std::string& strOverride, std::string& strKey, std::string& strErr)
+{
+    strErr.clear();
+    if (!fMainnet) {
+        strKey = strOverride.empty() ? BOOTSTRAP_MANIFEST_PUBKEY : strOverride;
+        return true;
+    }
+    strKey = BOOTSTRAP_MANIFEST_PUBKEY;
+    if (strKey.empty()) {
+        strErr = "this build has no release signing key, so mainnet bootstrap is disabled; "
+                 "sync from the network or use a release build. -bootstrapmanifestpubkey does not apply on mainnet";
+        return false;
+    }
+    return true;
+}
+
 bool VerifyManifestSignature(const std::string& manifest, const std::string& strSig, const std::string& strPubKeyHex)
 {
     if (strPubKeyHex.empty() || !IsHex(strPubKeyHex))
@@ -2063,13 +2079,14 @@ bool IsNewerThanLocal(const boost::filesystem::path& dataDir, int nManifestHeigh
 // Mainnet refuses a manifest without a valid signature by the release key.
 static bool CheckManifestSigned(const std::string& manifestUrl, const std::string& manifest)
 {
-    const std::string strKey = GetArg("-bootstrapmanifestpubkey", BOOTSTRAP_MANIFEST_PUBKEY);
     const bool fRequired = !fTestNet && !fRegTest;
-    if (strKey.empty()) {
-        if (fRequired)
-            printf("Bootstrap: no release signing key is configured, refusing the manifest\n");
-        return !fRequired;
+    std::string strKey, strErr;
+    if (!ResolveManifestKey(fRequired, GetArg("-bootstrapmanifestpubkey", ""), strKey, strErr)) {
+        printf("Bootstrap: %s\n", strErr.c_str());
+        return false;
     }
+    if (strKey.empty())
+        return true;
     std::string strSig;
     if (!FetchString(manifestUrl + BOOTSTRAP_SIGNATURE_SUFFIX, strSig, false) ||
         !VerifyManifestSignature(manifest, strSig, strKey)) {

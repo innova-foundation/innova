@@ -765,7 +765,7 @@ std::string HelpMessage()
         "  -getbootstrap          " + _("Download and apply the release bootstrap at startup") + "\n" +
         "  -nobootstrap           " + _("Never download a bootstrap, and drop a pending one") + "\n" +
         "  -bootstrapurl=<url>    " + _("Bootstrap manifest URL among the official release assets") + "\n" +
-        "  -bootstrapmanifestpubkey=<hex> " + _("Public key that must sign the bootstrap manifest (testing)") + "\n" +
+        "  -bootstrapmanifestpubkey=<hex> " + _("Public key that must sign the bootstrap manifest (testnet and regtest only)") + "\n" +
         "  -bootstrapconnections=<n> " + _("Parallel bootstrap download connections, 1 to 16 (default: 4)") + "\n" +
         "  -bootstrapchunkmb=<n>  " + _("Bootstrap download range size in MB, 1 to 1024 (default: 64)") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 300 while syncing, 64 once synced)") + "\n" +

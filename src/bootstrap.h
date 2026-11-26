@@ -29,8 +29,8 @@ static const std::string BOOTSTRAP_MANIFEST = "innovabootstrap.sha256";
 // Detached signature beside the manifest: base64 of `signmessage` over the manifest bytes
 static const std::string BOOTSTRAP_SIGNATURE_SUFFIX = ".sig";
 
-// Hex public key that signs release manifests. Placeholder: empty refuses every manifest
-// until the release key is set. -bootstrapmanifestpubkey overrides it.
+// Hex public key that signs release manifests. Placeholder: empty refuses every mainnet
+// manifest until the release key is set. -bootstrapmanifestpubkey applies off mainnet only.
 static const std::string BOOTSTRAP_MANIFEST_PUBKEY_PLACEHOLDER = "";
 static const std::string BOOTSTRAP_MANIFEST_PUBKEY = BOOTSTRAP_MANIFEST_PUBKEY_PLACEHOLDER;
 
@@ -41,6 +41,9 @@ bool ConfineToDataDir(const boost::filesystem::path& dataDir, const std::string&
 bool IsOfficialReleaseUrl(const std::string& url);
 
 // True when strSig is a compact signature by strPubKeyHex over the manifest bytes
+// The manifest key for this network. Mainnet uses only the built-in key; false, with
+// strErr set, when the build has none.
+bool ResolveManifestKey(bool fMainnet, const std::string& strOverride, std::string& strKey, std::string& strErr);
 bool VerifyManifestSignature(const std::string& manifest, const std::string& strSig, const std::string& strPubKeyHex);
 
 // '# tip <hash>' in the manifest, empty if absent or malformed
