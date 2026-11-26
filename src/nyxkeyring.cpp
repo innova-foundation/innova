@@ -1434,9 +1434,10 @@ void NyxDeviceEraseOpk(NyxOwnDevice& dev, uint32_t id)
     for (size_t i = 0; i < dev.opks.size(); ++i)
         if (dev.opks[i].id == id)
         {
-            OPENSSL_cleanse(dev.opks[i].sk, 32);
-            dev.opks.erase(dev.opks.begin() + i);
-            OPENSSL_cleanse(dev.opks.data() + dev.opks.size(), sizeof(NyxOpk));
+            OPENSSL_cleanse(&dev.opks[i], sizeof(NyxOpk));
+            std::rotate(dev.opks.begin() + i, dev.opks.begin() + i + 1, dev.opks.end());
+            OPENSSL_cleanse(&dev.opks.back(), sizeof(NyxOpk));
+            dev.opks.pop_back();
             return;
         }
 }

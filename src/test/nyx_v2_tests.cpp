@@ -144,7 +144,7 @@ std::vector<unsigned char> StoreObject(uint8_t v0, uint8_t v1, int64_t nTime, ui
     for (size_t i = 0; i < payload.size(); ++i)
         payload[i] = (unsigned char)(seed * 13 + i);
     smsg.nPayload = payload.size();
-    BOOST_REQUIRE_EQUAL(SecureMsgStore(&smsg.hash[0], &payload[0], payload.size(), true), 0);
+    BOOST_REQUIRE_EQUAL(SecureMsgStore(smsg.Header(), &payload[0], payload.size(), true), 0);
     std::vector<unsigned char> key(16);
     memcpy(&key[0], &nTime, 8);
     memcpy(&key[8], &payload[0], 8);
@@ -543,14 +543,14 @@ BOOST_AUTO_TEST_CASE(validate_v1_unchanged)
     for (int v = 0; v < 2; ++v)
     {
         V2Guard g(v == 1);
-        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], payload.size()), 0);
+        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], payload.size()), 0);
         // v1 flags are not inspected, oversize keeps the v1 cap.
         std::vector<unsigned char> big(SMSG_MAX_MSG_WORST + 1, 0);
-        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &big[0], big.size()), 5);
+        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &big[0], big.size()), 5);
         std::vector<unsigned char> v2size(SMSG_V2_MAX_PAYLOAD, 0);
-        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &v2size[0], v2size.size()), 5);
+        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &v2size[0], v2size.size()), 5);
         payload[3] ^= 1;
-        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], payload.size()), 3);
+        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], payload.size()), 3);
         payload[3] ^= 1;
     }
 }
@@ -566,25 +566,25 @@ BOOST_AUTO_TEST_CASE(validate_v2_rules)
     smsg.nPayload = payload.size();
     {
         V2Guard g(true);
-        BOOST_REQUIRE_EQUAL(SecureMsgSetHash(smsg.hash, &payload[0], payload.size()), 0);
-        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], payload.size()), 0);
+        BOOST_REQUIRE_EQUAL(SecureMsgSetHash(smsg.Header(), &payload[0], payload.size()), 0);
+        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], payload.size()), 0);
     }
     {
         V2Guard g(false);
-        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], payload.size()), 4);
+        BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], payload.size()), 4);
     }
 
     V2Guard g(true);
     smsg.flags = 1;
-    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], payload.size()), 4);
+    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], payload.size()), 4);
     smsg.flags = 0;
     smsg.version[1] = 2;
-    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], payload.size()), 4);
+    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], payload.size()), 4);
     smsg.version[1] = 0;
 
     std::vector<unsigned char> big(SMSG_V2_MAX_PAYLOAD + 1, 0);
-    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &big[0], big.size()), 5);
-    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.hash, &payload[0], NYX_FRAME_PREFIX), 1);
+    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &big[0], big.size()), 5);
+    BOOST_CHECK_EQUAL(SecureMsgValidate(smsg.Header(), &payload[0], NYX_FRAME_PREFIX), 1);
 
     // Public object rules.
     SecureMessage pub;
@@ -807,13 +807,13 @@ BOOST_AUTO_TEST_CASE(v1_peer_v2_object_dropped_without_penalty)
     smsg.SetTimestamp(now);
     smsg.cpkR[0] = 2;
     smsg.nPayload = payload.size();
-    BOOST_REQUIRE_EQUAL(SecureMsgSetHash(smsg.hash, &payload[0], payload.size()), 0);
+    BOOST_REQUIRE_EQUAL(SecureMsgSetHash(smsg.Header(), &payload[0], payload.size()), 0);
 
     std::vector<unsigned char> bunch(12);
     uint32_t one = 1;
     memcpy(&bunch[0], &one, 4);
     memcpy(&bunch[4], &nBucket, 8);
-    bunch.insert(bunch.end(), smsg.hash, smsg.hash + SMSG_HDR_LEN);
+    bunch.insert(bunch.end(), smsg.Header(), smsg.Header() + SMSG_HDR_LEN);
     bunch.insert(bunch.end(), payload.begin(), payload.end());
 
     Peer v1(31011, V52_PROTO_VERSION, false);
@@ -857,7 +857,7 @@ BOOST_AUTO_TEST_CASE(reload_caps_by_version)
         smsg.SetTimestamp(now);
         std::vector<unsigned char> payload(SMSG_V2_MAX_PAYLOAD, 0x7e);
         smsg.nPayload = payload.size();
-        BOOST_REQUIRE_EQUAL(SecureMsgStore(smsg.hash, &payload[0], payload.size(), true), 0);
+        BOOST_REQUIRE_EQUAL(SecureMsgStore(smsg.Header(), &payload[0], payload.size(), true), 0);
         StoreObject(1, 1, now, 40);
 
         LOCK(cs_smsg);
@@ -890,7 +890,7 @@ BOOST_AUTO_TEST_CASE(reload_caps_by_version)
         smsg.SetTimestamp(now);
         std::vector<unsigned char> payload(SMSG_MAX_MSG_WORST + 1, 0x7f);
         smsg.nPayload = payload.size();
-        BOOST_REQUIRE_EQUAL(SecureMsgStore(smsg.hash, &payload[0], payload.size(), true), 0);
+        BOOST_REQUIRE_EQUAL(SecureMsgStore(smsg.Header(), &payload[0], payload.size(), true), 0);
         StoreObject(1, 1, now, 41);
         LOCK(cs_smsg);
         SecMsgBucket& b = smsgBuckets[nBucket];

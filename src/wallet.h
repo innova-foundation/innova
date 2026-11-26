@@ -940,17 +940,18 @@ public:
         @return multimap of ordered transactions and accounting entries
         @warning Returned pointers are *only* valid within the scope of passed acentries
      */
-    TxItems OrderedTxItems(std::list<CAccountingEntry>& acentries, std::string strAccount = "", bool fShowCoinstake = true);
+    TxItems OrderedTxItems(std::list<CAccountingEntry>& acentries, std::string strAccount = "", bool fShowCoinstake = true,
+                           CWalletDB* pwalletdb = NULL);
 
     void MarkDirty();
-    bool AddToWallet(const CWalletTx& wtxIn);
+    bool AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdb = NULL);
     bool AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pblock,
                                   bool fUpdate = false, bool fFindBlock = false,
                                   std::string* pErrorOut = NULL,
                                   const std::set<uint256>* pDAGSkippedTxs = NULL);
     bool EraseFromWallet(uint256 hash);
     bool WalletUpdateSpentChecked(const CTransaction& prevout, bool fBlock,
-                                  std::string& strErrorOut);
+                                  std::string& strErrorOut, CWalletDB* pwalletdb = NULL);
     void WalletUpdateSpent(const CTransaction& prevout, bool fBlock = false);
     bool ScanForWalletTransactionsChecked(CBlockIndex* pindexStart,
                                           bool fUpdate, int& nFoundOut,
@@ -2052,7 +2053,7 @@ public:
         return true;
     }
 
-    bool WriteToDisk();
+    bool WriteToDisk(CWalletDB* pwalletdb = NULL);
 
     int64_t GetTxTime() const;
     int GetRequestCount() const;

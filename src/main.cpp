@@ -8758,6 +8758,31 @@ bool IsInitialBlockDownload()
     return fIBD;
 }
 
+bool MiningLagDecision(int nHeight, int nFreshPeerHeight, int nLagTolerance)
+{
+    return nFreshPeerHeight > nHeight + nLagTolerance;
+}
+
+// Independent of the IBD latch, which only re-enters past a large lag.
+bool IsBehindForMining()
+{
+    if (IsInitialBlockDownload())
+        return true;
+    if (fRegTest)
+        return false;
+    int nFreshPeerHeight = -1;
+    int64_t nLastRecv = 0;
+    {
+        TRY_LOCK(cs_vNodes, lockNodes);
+        if (!lockNodes)
+            return false;
+        ScanPeersForCatchup(vNodes, GetTime(), nBestHeight, nFreshPeerHeight, nLastRecv);
+    }
+    const unsigned int nTargetSpacing = GetTargetSpacingForHeight(nBestHeight + 1);
+    const int nLag = (nTargetSpacing <= 1) ? (int)GetArg("-mininglag", 8) : nCoinbaseMaturity * 2;
+    return MiningLagDecision(nBestHeight, nFreshPeerHeight, nLag);
+}
+
 void static InvalidChainFound(CBlockIndex* pindexNew)
 {
     if (pindexNew->nChainTrust > nBestInvalidTrust)
@@ -21153,7 +21178,32 @@ int64_t FindBlockFrameMagic(FILE* file, int64_t nPos)
     return -1;
 }
 
-bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete)
+CBlockImportScope::CBlockImportScope(bool fReindexing)
+{
+    fImporting = true;
+    fReindex = fReindexing;
+}
+
+CBlockImportScope::~CBlockImportScope()
+{
+    fImporting = false;
+    fReindex = false;
+    FlushIBDBatch();
+}
+
+int HighestIndexedHeight(bool* pfOrphans)
+{
+    LOCK(cs_main);
+    int nHighest = -1;
+    for (const auto& item : mapBlockIndex)
+        if (item.second && item.second->nHeight > nHighest)
+            nHighest = item.second->nHeight;
+    if (pfOrphans)
+        *pfOrphans = !mapOrphanBlocks.empty();
+    return nHighest;
+}
+
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete, int* pnFailed)
 {
     int64_t nStart = GetTimeMillis();
 
@@ -21241,6 +21291,8 @@ bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete)
            nLoaded, nFailed, nSkipped, nKnown, GetTimeMillis() - nStart);
     if (pfComplete)
         *pfComplete = fEndOfFile;
+    if (pnFailed)
+        *pnFailed = nFailed;
     // Import is the only cold connect-from-genesis path, and the node may exit
     // before RPC is reachable, so emit the phase breakdown here as well.
     if (fBlockProfile)

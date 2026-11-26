@@ -224,6 +224,32 @@ BOOST_AUTO_TEST_CASE(a_bdb_write_fsyncs_the_pending_ibd_batch_first)
     InitIBDBatching();
 }
 
+static DB_LSN LastCheckpointLsn()
+{
+    DB_TXN_STAT* pstat = NULL;
+    BOOST_REQUIRE_EQUAL(bitdb.dbenv.txn_stat(&pstat, 0), 0);
+    const DB_LSN lsn = pstat->st_last_ckp;
+    free(pstat);
+    return lsn;
+}
+
+BOOST_AUTO_TEST_CASE(a_wallet_write_does_not_checkpoint_on_every_close)
+{
+    bitdb.dbenv.txn_checkpoint(0, 0, 0);
+    const DB_LSN before = LastCheckpointLsn();
+    for (int i = 0; i < 3; i++)
+    {
+        CWalletDB walletdb(pwalletMain->strWalletFile);
+        BOOST_CHECK(walletdb.WriteName("lazy-checkpoint-test", strprintf("%d", i)));
+    }
+    const DB_LSN after = LastCheckpointLsn();
+    BOOST_CHECK_MESSAGE(before.file == after.file && before.offset == after.offset,
+                        "closing a wallet handle forced a checkpoint");
+    bitdb.dbenv.txn_checkpoint(0, 0, 0);
+    const DB_LSN forced = LastCheckpointLsn();
+    BOOST_CHECK(forced.file != after.file || forced.offset != after.offset);
+}
+
 static std::string strIBDFlushFailure;
 static void RecordIBDFlushFailure(const std::string& s) { strIBDFlushFailure = s; }
 
@@ -1302,6 +1328,54 @@ BOOST_AUTO_TEST_CASE(a_node_at_the_tip_stays_out_of_ibd_and_parks_relayed_blocks
     pA->UpdateBestKnownBlock(nBestHeight + 1000000, uint256(0));
     pB->UpdateBestKnownBlock(nBestHeight + 1000000, uint256(0));
     BOOST_CHECK(IsInitialBlockDownload());
+}
+
+BOOST_AUTO_TEST_CASE(mining_pauses_past_a_small_lag_while_the_ibd_latch_holds)
+{
+    BOOST_CHECK(!MiningLagDecision(100, 108, 8));
+    BOOST_CHECK(MiningLagDecision(100, 109, 8));
+    BOOST_CHECK(!MiningLagDecision(100, -1, 8));
+
+    BOOST_REQUIRE(pindexBest != NULL);
+    TipPeers peers;
+    BOOST_REQUIRE(GetTargetSpacingForHeight(nBestHeight + 1) <= 1);
+    CNode* pA = peers.Add(19731, nBestHeight + 1);
+    CNode* pB = peers.Add(19732, nBestHeight + 1);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    BOOST_CHECK(!IsBehindForMining());
+
+    pA->UpdateBestKnownBlock(nBestHeight + 8, uint256(0));
+    pB->UpdateBestKnownBlock(nBestHeight + 8, uint256(0));
+    BOOST_CHECK(!IsBehindForMining());
+
+    pA->UpdateBestKnownBlock(nBestHeight + 38, uint256(0));
+    pB->UpdateBestKnownBlock(nBestHeight + 38, uint256(0));
+    BOOST_CHECK(!IsInitialBlockDownload());
+    BOOST_CHECK_MESSAGE(IsBehindForMining(), "a node 38 blocks behind kept mining");
+}
+
+BOOST_AUTO_TEST_CASE(an_import_sets_the_node_import_flags_and_syncs_on_exit)
+{
+    BOOST_REQUIRE(pindexBest != NULL);
+    TipPeers peers;
+    peers.Add(19741, nBestHeight + 1);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    {
+        CBlockImportScope scope(true);
+        BOOST_CHECK(fImporting);
+        BOOST_CHECK(fReindex);
+        BOOST_CHECK(IsInitialBlockDownload());
+        NoteUnsyncedIBDCommit();
+    }
+    BOOST_CHECK(!fImporting);
+    BOOST_CHECK(!fReindex);
+    BOOST_CHECK(!IBDBatchPending());
+    {
+        CBlockImportScope scope(false);
+        BOOST_CHECK(fImporting);
+        BOOST_CHECK(!fReindex);
+    }
+    BOOST_CHECK(!fImporting);
 }
 
 BOOST_AUTO_TEST_CASE(a_cs_vnodes_miss_repeats_the_last_answer)
