@@ -3440,6 +3440,28 @@ void RelayTransaction(const CTransaction& tx, const uint256& hash, const CDataSt
         vRelayExpiration.push_back(std::make_pair(GetTime() + 15 * 60, inv));
     }
 
+    const bool fPrivateOrigin = IsPrivateRelayOrigin(hash);
+    if (fPrivateOrigin)
+    {
+        // Onion peers only, when there are any: the first hop never sees this node's address.
+        std::vector<CNode*> vTor;
+        LOCK(cs_vNodes);
+        for (CNode* pnode : vNodes)
+            if (pnode && !pnode->fDisconnect && pnode->hSocket != INVALID_SOCKET &&
+                pnode->nVersion != 0 && pnode->fRelayTxes && pnode->addr.IsTor())
+                vTor.push_back(pnode);
+        if (!vTor.empty())
+        {
+            const size_t nPick = GetRand(vTor.size());
+            vTor[nPick]->PushMessage("tx", tx);
+            if (vTor.size() > 1)
+                vTor[(nPick + 1) % vTor.size()]->PushMessage("tx", tx);
+            if (fDebugNet || GetBoolArg("-debugtxrelay", false))
+                printf("TXRELAY onion tx=%s peers=%u\n", hash.ToString().substr(0,10).c_str(),
+                       (unsigned)std::min<size_t>(2, vTor.size()));
+            return;
+        }
+    }
     if (fForceRelay)
     {
         if (dandelionState.IsEnabled())
@@ -3467,8 +3489,8 @@ void RelayTransaction(const CTransaction& tx, const uint256& hash, const CDataSt
     }
 
     bool fShielded = tx.IsShielded() || tx.IsPrivacyVNext();
-    // This node's own note vote always stems from the origin.
-    const bool fOwnNoteVote = IsOwnNoteVoteOrigin(hash);
+    // This node's own note vote, and a private-origin tx with no onion peer, stem from the origin.
+    const bool fOwnNoteVote = IsOwnNoteVoteOrigin(hash) || fPrivateOrigin;
     if (dandelionState.IsEnabled())
     {
         if (dandelionState.AddTransaction(hash, fShielded, false))

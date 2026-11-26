@@ -504,6 +504,12 @@ static const CRPCCommand vRPCCommands[] =
     { "name_show",              &name_show,              false,  false },
     { "name_rendezvous",        &name_rendezvous,        false,  false },
     { "name_rendezvous_encode", &name_rendezvous_encode, false,  false },
+    { "name_commit",            &name_commit,            false,  true },
+    { "name_reveal",            &name_reveal,            false,  true },
+    { "name_seal",              &name_seal,              false,  false },
+    { "name_service_encode",    &name_service_encode,    false,  false },
+    { "name_recipientkey",      &name_recipientkey,      false,  true },
+    { "name_resolve",           &name_resolve,           false,  false },
     { "name_debug",             &name_debug,             false,  false },
     { "name_count",             &name_count,             false,  false },
 
@@ -1913,6 +1919,10 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "sendtoname"             && n > 1) ConvertTo<double>(params[1]);
     if (strMethod == "name_rendezvous"        && n > 1) ConvertTo<bool>(params[1]);
     if (strMethod == "name_rendezvous_encode" && n > 1) ConvertTo<boost::int64_t>(params[1]);
+    if (strMethod == "name_reveal"            && n > 2) ConvertTo<boost::int64_t>(params[2]);
+    if (strMethod == "name_reveal"            && n > 3) ConvertTo<boost::int64_t>(params[3]);
+    if (strMethod == "name_seal"              && n > 2) ConvertTo<Array>(params[2]);
+    if (strMethod == "name_service_encode"    && n > 1) ConvertTo<boost::int64_t>(params[1]);
 
     return params;
 }

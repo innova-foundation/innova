@@ -416,6 +416,7 @@ TEST_OBJS= \
     obj/test/name_rental_tests.o \
     obj/test/idns_privacy_tests.o \
     obj/test/idns_rendezvous_tests.o \
+    obj/test/idns_commit_tests.o \
     obj/test/idns_packet_tests.o \
     obj/test/p2p_bounds_tests.o \
     obj/test/fuzz_deserialize_tests.o \

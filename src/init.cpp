@@ -909,6 +909,7 @@ std::string HelpMessage()
         "  -regtestiv5notevote=<n>  " + _("Regtest only: IV5 note-weighted finality voting activation height") + "\n" +
         "  -regtestmergeset=<n>     " + _("Regtest only: mergeset acceptance activation height (an epoch's first height)") + "\n" +
         "  -regtestcnpayee=<n>     " + _("Regtest only: deterministic CN payee activation height (default: 711)") + "\n" +
+        "  -regtestidnscommit=<n>  " + _("Regtest only: IDNS commit/reveal and short-name premium activation height") + "\n" +
         "  -regtestprivatefinality=<n> " + _("Regtest only: private finality activation height; epochs opening at or above it count note votes only (default: unset)") + "\n" +
         "  -regtestdagwork=<n>     " + _("Regtest only: work-weighted fork choice activation height (default: unset)") + "\n" +
         "  -regtestdagprunedepth=<n> " + _("Regtest only: DAG prune depth (default: 100000)") + "\n" +
@@ -1756,6 +1757,16 @@ bool AppInit2()
         if (nF < FORK_HEIGHT_DAG || nF > (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
             return InitError(_("-regtestcnpayee is out of range"));
         nRegtestCNPayeeHeight = (int)nF;
+    }
+
+    if (mapArgs.count("-regtestidnscommit"))
+    {
+        if (!fRegTest)
+            return InitError(_("-regtestidnscommit requires -regtest"));
+        const int64_t nF = GetArg("-regtestidnscommit", (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET);
+        if (nF < 1 || nF > (int64_t)PRIVACY_VNEXT_HEIGHT_UNSET)
+            return InitError(_("-regtestidnscommit is out of range"));
+        nRegtestIDNSCommitHeight = (int)nF;
     }
 
     if (mapArgs.count("-regtestprivatefinality"))

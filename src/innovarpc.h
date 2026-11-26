@@ -346,6 +346,12 @@ extern json_spirit::Value name_mempool(const json_spirit::Array& params, bool fH
 extern json_spirit::Value name_show(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value name_rendezvous(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value name_rendezvous_encode(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value name_commit(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value name_reveal(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value name_seal(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value name_service_encode(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value name_recipientkey(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value name_resolve(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value name_debug(const json_spirit::Array& params, bool fHelp);
 
 extern json_spirit::Value getnewstealthaddress(const json_spirit::Array& params, bool fHelp);

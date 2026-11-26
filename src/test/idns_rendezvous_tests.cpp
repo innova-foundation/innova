@@ -178,6 +178,7 @@ public:
 
     bool CheckNameTxShape(const CTransaction&, int, std::string&) { return false; }
     bool CheckNameTxFee(const CTransaction&, int64_t, bool&, std::string&) { return true; }
+    bool CheckNameTxInputs(const CTransaction&, const std::vector<CTxOut>&, const std::vector<CDiskTxPos>&, int, std::string&) { return true; }
     bool DisconnectInputs(const CTransaction&) { return true; }
     bool ConnectBlock(CTxDB&, CBlockIndex*) { return true; }
     bool ExtractAddress(const CScript&, std::string&) { return false; }

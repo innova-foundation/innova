@@ -41,6 +41,12 @@ public:
     virtual bool CheckNameTxFee(const CTransaction& tx, int64_t nFees,
                                 bool& fPaidNameFeeOut,
                                 std::string& strReason) = 0;
+    // From the commit/reveal fork: a name_new must spend a matured commit that opens
+    // to its name, salt and owner. vPrevOut/vPrevPos follow tx.vin.
+    virtual bool CheckNameTxInputs(const CTransaction& tx,
+                                   const std::vector<CTxOut>& vPrevOut,
+                                   const std::vector<CDiskTxPos>& vPrevPos,
+                                   int nMinedHeight, std::string& strReason) = 0;
     //virtual bool CheckInputs(const CTransactionRef& tx, const CBlockIndex* pindexBlock, std::vector<nameTempProxy> &vName, const CDiskTxPos& pos, const CAmount& txFee) = 0;
     //virtual bool ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTxIndex>& mapTestPool, const CDiskTxPos& posThisTx, const CBlockIndex* pindexBlock, bool fBlock, bool fMiner, unsigned int flags, bool fValidateSig) = 0;
     virtual bool DisconnectInputs(const CTransaction& tx) = 0;
