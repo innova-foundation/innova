@@ -2927,6 +2927,8 @@ Value reservebalance(const Array& params, bool fHelp)
             "<reserve> is true or false to turn balance reserve on or off.\n"
             "<amount> is a real and rounded to cent.\n"
             "Set reserve amount not participating in network protection.\n"
+            "It limits only transparent PoS staking; it does not affect finality vote weight\n"
+            "or designated voting notes.\n"
             "If no parameters provided current setting is printed.\n");
 
     if (params.size() > 0)

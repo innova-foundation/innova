@@ -354,8 +354,8 @@ success "six encrypted wallets hold IV5 seeds"
 # ------------------------------------------------------------------
 header "2. Funding: transparent stake and one provisioning address per node"
 # ------------------------------------------------------------------
-mine_to 0 40 || { fail "mining failed"; exit 1; }
-declare -A PROV_ADDR
+mine_to 0 300 || { fail "mining failed"; exit 1; }
+PROV_ADDR=()
 for ((n=0; n<NUM_NODES; n++)); do
     S="$(rpc "$n" getnewaddress | tr -d '"[:space:]')"
     P="$(rpc "$n" getnewaddress | tr -d '"[:space:]')"
@@ -363,7 +363,7 @@ for ((n=0; n<NUM_NODES; n++)); do
     fund_addr "$S" "$STAKE_FUND" >/dev/null || { fail "stake funding of node$n failed"; exit 1; }
     fund_addr "$P" "$PROVISION_FUND" >/dev/null || { fail "provision funding of node$n failed"; exit 1; }
 done
-mine_to 0 50 || exit 1
+mine_to 0 320 || exit 1
 success "each node holds $STAKE_FUND INN stake and $PROVISION_FUND INN on a separate address"
 
 # ------------------------------------------------------------------
