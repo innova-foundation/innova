@@ -1981,6 +1981,26 @@ void BitcoinGUI::updateStakingIcon()
     if (!pwalletMain)
         return;
 
+    // From the private-finality fork the vote rides a designated note, not transparent weight.
+    bool fNoteLane = false;
+    int nDesignated = 0, nEligible = 0, nDelay = 0;
+    {
+        TRY_LOCK(cs_main, lockMain);
+        if (!lockMain)
+            return;
+        TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
+        if (!lockWallet)
+            return;
+        const int nHeight = nBestHeight;
+        if (IsPrivateFinalityConfigured() && GetFirstPrivateFinalityEpoch() >= 0 &&
+            IsPrivateFinalityActiveForEpoch(GetEpochForHeight(nHeight + 1)))
+        {
+            fNoteLane = true;
+            nDesignated = pwalletMain->CountOwnedDesignatedVoteNotes(
+                GetFinalityMinVoteWeight(nHeight + 1), nHeight, nEligible, nDelay);
+        }
+    }
+
     bool fHasPeers;
     {
         TRY_LOCK(cs_vNodes, lockNodes);
@@ -1988,7 +2008,30 @@ void BitcoinGUI::updateStakingIcon()
             return; // Skip this update if lock is contended
         fHasPeers = !vNodes.empty();
     }
-    if (nWeight && GetBoolArg("-staking", true) && pwalletMain && !pwalletMain->IsLocked() && fHasPeers && !IsInitialBlockDownload())
+    const bool fRunning = GetBoolArg("-staking", true) && !pwalletMain->IsLocked() && fHasPeers && !IsInitialBlockDownload();
+    if (fNoteLane && fRunning)
+    {
+        const int nEpoch = GetEpochForHeight(nBestHeight);
+        const int nVoted = GetFinalityVoteSchedule().VotedEpoch();
+        QString strVote = nVoted == nEpoch ? tr("Voted this epoch (%1).").arg(nEpoch)
+                        : nVoted >= 0 ? tr("Last vote: epoch %1 (now %2).").arg(nVoted).arg(nEpoch)
+                                      : tr("Waiting for the next epoch boundary to vote.");
+        if (nEligible > 0)
+        {
+            labelStakingIcon->setPixmap(QIcon(":/icons/staking_on").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+            labelStakingIcon->setToolTip(tr("Voting on finality with a designated note (%1 eligible).<br>%2").arg(nEligible).arg(strVote));
+        }
+        else
+        {
+            labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+            if (nDesignated > 0 && nDelay > 0)
+                labelStakingIcon->setToolTip(tr("Not voting yet: voting note delay, %1 blocks remaining.").arg(nDelay));
+            else
+                labelStakingIcon->setToolTip(tr("Not voting: transparent finality voting is retired.<br>Prepare a voting note on the Staking page to vote."));
+        }
+        return;
+    }
+    if (!fNoteLane && nWeight && GetBoolArg("-staking", true) && pwalletMain && !pwalletMain->IsLocked() && fHasPeers && !IsInitialBlockDownload())
     {
         uint64_t nNetworkWeight = GetPoSKernelPS();
         uint64_t nEstimateTime = (10 * nTargetSpacing) * nNetworkWeight / nWeight;

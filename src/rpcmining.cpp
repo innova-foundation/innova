@@ -117,8 +117,15 @@ Value getstakinginfo(const Array& params, bool fHelp)
             "  \"search-interval\": n,              (numeric) last coinstake search interval\n"
             "  \"weight\": n,                       (numeric) this wallet's stake weight\n"
             "  \"netstakeweight\": n,               (numeric) network stake weight\n"
-            "  \"expectedtime\": n                  (numeric) expected seconds to a reward, -1 if not staking\n"
-            "}\n");
+            "  \"expectedtime\": n,                 (numeric) expected seconds to a reward, -1 if not staking\n"
+            "  After the DAG fork, also:\n"
+            "  \"transparent_retired\": true|false, (boolean) finality votes ride designated notes, not weight\n"
+            "  \"designated_vote_notes\": n,        (numeric) designated voting notes this wallet owns\n"
+            "  \"eligible_vote_notes\": n,          (numeric) of those, eligible to vote now\n"
+            "  \"vote_note_delay_blocks\": n,       (numeric) blocks until the next note becomes eligible\n"
+            "  \"finality_details\": \"...\"         (string) getfinalitystakinginfo has the full vote state\n"
+            "}\n"
+            "After the DAG fork no PoS blocks are produced; weight earns through finality voting.\n");
 
     uint64_t nMinWeight = 0, nMaxWeight = 0, nWeight = 0;
     pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
@@ -158,6 +165,24 @@ Value getstakinginfo(const Array& params, bool fHelp)
     obj.push_back(Pair("netstakeweight", nNetworkWeight));
 
     obj.push_back(Pair("expectedtime", nExpectedTime));
+
+    if (nBestHeight >= FORK_HEIGHT_DAG)
+    {
+        const int nHeight = nBestHeight;
+        const int nEpoch = GetEpochForHeight(nHeight + 1);
+        const bool fRetired = IsPrivateFinalityConfigured() && IsPrivateFinalityActiveForEpoch(nEpoch);
+        int nDesignated = 0, nEligibleNow = 0, nDelay = 0;
+        {
+            LOCK2(cs_main, pwalletMain->cs_wallet);
+            nDesignated = pwalletMain->CountOwnedDesignatedVoteNotes(
+                GetFinalityMinVoteWeight(nHeight + 1), nHeight, nEligibleNow, nDelay);
+        }
+        obj.push_back(Pair("transparent_retired", fRetired));
+        obj.push_back(Pair("designated_vote_notes", nDesignated));
+        obj.push_back(Pair("eligible_vote_notes", nEligibleNow));
+        obj.push_back(Pair("vote_note_delay_blocks", nDelay));
+        obj.push_back(Pair("finality_details", std::string("see getfinalitystakinginfo")));
+    }
 
     return obj;
 }
