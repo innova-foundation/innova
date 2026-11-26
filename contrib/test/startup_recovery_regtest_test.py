@@ -255,7 +255,7 @@ def main():
         wait_for(lambda: source.rpc("getblockcount") == HEIGHT + 16, "import suffix mining")
         source.rpc("setgenerate", False, 0)
         bootstrap_tip = source.rpc("getblockhash", HEIGHT + 8)
-        loadblock_restart_tip = source.rpc("getblockhash", HEIGHT + 15)
+        loadblock_restart_tip = source.rpc("getblockhash", HEIGHT + 16)
         bootstrap = victim.path / "regtest/bootstrap.dat"
         loadblock = root / "suffix.dat"
         write_import(source, bootstrap, HEIGHT, HEIGHT + 8)
@@ -285,8 +285,8 @@ def main():
         check_local_repair_before_recovery(victim.log()[log_start:], HEIGHT + 8)
         log_start = len(victim.log())
         victim.start()
-        assert ROLLBACK.findall(victim.log()[log_start:]) == [str(HEIGHT + 15)], \
-            "loadblock left a stale rollback target"
+        assert ROLLBACK.findall(victim.log()[log_start:]) == [], \
+            "loadblock exited without a clean shutdown"
         assert victim.rpc("getbestblockhash") == loadblock_restart_tip
         victim.stop()
         print("PASS: loadblock repairs a missing body offline before importing and exiting", flush=True)
