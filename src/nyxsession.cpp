@@ -397,8 +397,9 @@ static void PushSkipped(std::vector<NyxSkippedKey>& v, const NyxSkippedKey& k)
 static void EraseSkipped(std::vector<NyxSkippedKey>& v, size_t i)
 {
     OPENSSL_cleanse(&v[i], sizeof(NyxSkippedKey));
-    v.erase(v.begin() + i);
-    OPENSSL_cleanse(v.data() + v.size(), sizeof(NyxSkippedKey));
+    std::rotate(v.begin() + i, v.begin() + i + 1, v.end());
+    OPENSSL_cleanse(&v.back(), sizeof(NyxSkippedKey));
+    v.pop_back();
 }
 
 static int SkipKeys(NyxRatchet& s, uint32_t until, int64_t now)

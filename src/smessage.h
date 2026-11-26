@@ -117,6 +117,10 @@ public:
         memcpy(timestamp, &nValue, sizeof(nValue));
     }
 
+    // The header is the first SMSG_HDR_LEN bytes of the object, not of hash[].
+    unsigned char* Header() { return reinterpret_cast<unsigned char*>(this); }
+    const unsigned char* Header() const { return reinterpret_cast<const unsigned char*>(this); }
+
     ~SecureMessage()
     {
         if (pPayload)
@@ -139,6 +143,8 @@ public:
 
 };
 #pragma pack(pop)
+static_assert(offsetof(SecureMessage, hash) == 0 && offsetof(SecureMessage, pPayload) == SMSG_HDR_LEN,
+              "SecureMessage header must be the leading SMSG_HDR_LEN bytes");
 
 
 class MessageData
