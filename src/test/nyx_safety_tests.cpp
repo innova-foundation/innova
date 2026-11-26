@@ -2,6 +2,8 @@
 
 #include "base58.h"
 #include "nyxsafety.h"
+#include "innovarpc.h"
+#include "json/json_spirit_utils.h"
 
 #include <boost/filesystem.hpp>
 
@@ -46,6 +48,23 @@ BOOST_AUTO_TEST_CASE(detects_key_material)
     // A bare txid is not flagged.
     BOOST_CHECK_EQUAL(NyxDetectSecret("tx " + hex + " confirmed"), NYX_SECRET_NONE);
     BOOST_CHECK(!std::string(NYX_SECRET_WARNING).empty());
+}
+
+static std::string SessionRefusal(const char* op)
+{
+    json_spirit::Array p;
+    p.push_back("session"); p.push_back(op); p.push_back("iAddrA"); p.push_back("iAddrB");
+    p.push_back("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about");
+    try { nyx(p, false); }
+    catch (const json_spirit::Object& e) { return json_spirit::find_value(e, "message").get_str(); }
+    catch (const std::exception& e) { return e.what(); }
+    return "";
+}
+
+BOOST_AUTO_TEST_CASE(session_rpcs_refuse_secrets)
+{
+    BOOST_CHECK(SessionRefusal("send").find("Send refused") == 0);
+    BOOST_CHECK(SessionRefusal("groupsend").find("Send refused") == 0);
 }
 
 BOOST_AUTO_TEST_CASE(scam_heuristic)

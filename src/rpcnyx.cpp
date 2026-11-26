@@ -1228,7 +1228,7 @@ static Value nyx_identity(const Array& params, const std::string& sub)
 static Value nyx_session(const Array& params)
 {
     static const char* usage =
-        "nyx session send <from> <to> <message>     PQXDH/X3DH session message to every live device of <to>\n"
+        "nyx session send <from> <to> <message> [force]   PQXDH/X3DH session message to every live device of <to>\n"
         "nyx session list <address>                 Sessions of this node's device for <address>\n"
         "nyx session messages <address> [peer]      Session inbox and sent messages (decrypted once, stored sealed)\n"
         "nyx session delete <address> <peer>        Erase the session state with <peer>\n"
@@ -1236,7 +1236,7 @@ static Value nyx_session(const Array& params)
         "nyx session fetchfile <address> <logical_id> <dest>   Fetch, verify and decrypt a received attachment\n"
         "  (both need -enablefilerpc=1 and a reachable IPFS API, -ipfsapi; see docs/ipfs.md)\n"
         "nyx session groupcreate <address> <name> <member>...  Group over sessions (max 10 members incl. you)\n"
-        "nyx session groupsend <address> <gid> <message>\n"
+        "nyx session groupsend <address> <gid> <message> [force]\n"
         "nyx session groupadd|groupremove <address> <gid> <member>   Owner only; a removed member gets no later message\n"
         "nyx session groupleave <address> <gid>\n"
         "nyx session grouplist <address>\n"
@@ -1244,7 +1244,10 @@ static Value nyx_session(const Array& params)
     const std::string op = params.size() > 1 ? params[1].get_str() : "";
     std::string sError;
     bool fOk = false;
-    if (op == "send" && params.size() == 5)
+    if ((op == "send" || op == "groupsend") && (params.size() == 5 || params.size() == 6)
+        && NyxDetectSecret(params[4].get_str()) != NYX_SECRET_NONE && !(params.size() == 6 && NyxParseForce(params[5])))
+        throw JSONRPCError(-8, std::string("Send refused. ") + NYX_SECRET_WARNING);
+    if (op == "send" && (params.size() == 5 || params.size() == 6))
     {
         Object o;
         if (!NyxSessSend(params[2].get_str(), params[3].get_str(), params[4].get_str(), o, sError))
@@ -1287,7 +1290,7 @@ static Value nyx_session(const Array& params)
             throw JSONRPCError(-13, sError);
         return o;
     }
-    if (op == "groupsend" && params.size() == 5)
+    if (op == "groupsend" && (params.size() == 5 || params.size() == 6))
     {
         Object o;
         if (!NyxGroupSend2(params[2].get_str(), params[3].get_str(), params[4].get_str(), o, sError))
