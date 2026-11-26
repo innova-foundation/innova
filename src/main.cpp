@@ -13053,28 +13053,6 @@ size_t PrewarmBlockSignatures(CTxDB& txdb, const CBlock& block, const CBlockInde
     return RunParallelVerify(vJobs);
 }
 
-// Runs this block's IV5 payload verdicts on the verification threads so the proof cache is
-// warm; CheckTransaction still runs every check in order and alone decides validity.
-size_t PrewarmPayloadVerdicts(const CBlock& block)
-{
-    if (ParallelVerifyWorkers() <= 0 || !VerifyProofCacheEnabled())
-        return 0;
-    std::vector<std::function<void()> > vJobs;
-    for (const CTransaction& tx : block.vtx)
-    {
-        if (!tx.IsPrivacyVNext())
-            continue;
-        const CTransaction* pTx = &tx;
-        vJobs.push_back([pTx]() {
-            ValidatePrivacyVNextPayload(static_cast<uint32_t>(pTx->nVersion),
-                                        pTx->privacyVNext.vchPayload);
-        });
-    }
-    if (vJobs.size() < 2)
-        return 0;
-    return RunParallelVerify(vJobs);
-}
-
 bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                           bool fWriteNames, ConnectResult* pResult)
 {
@@ -19057,7 +19035,6 @@ bool CBlock::CheckBlock(bool fCheckPOW, bool fCheckMerkleRoot, bool fCheckSig) c
     // skip the context-free re-run; the merkle check below still binds the bytes.
     const uint256 hashBlock = GetHash();
     const bool fTxChecked = fCheckMerkleRoot && CheckedTxBlockSeen(hashBlock);
-    PrewarmPayloadVerdicts(*this);
     {
     BLOCK_PHASE(BP_CHECKTX);
     for (const CTransaction& tx : vtx)
