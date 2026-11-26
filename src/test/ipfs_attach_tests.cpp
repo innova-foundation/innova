@@ -77,10 +77,20 @@ private:
 
     static void Send(int c, const std::string& s)
     {
+        // The client may close mid-reply; never take SIGPIPE.
+#ifdef SO_NOSIGPIPE
+        const int one = 1;
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#ifdef MSG_NOSIGNAL
+        const int flags = MSG_NOSIGNAL;
+#else
+        const int flags = 0;
+#endif
         size_t off = 0;
         while (off < s.size())
         {
-            const ssize_t n = send(c, s.data() + off, s.size() - off, 0);
+            const ssize_t n = send(c, s.data() + off, s.size() - off, flags);
             if (n <= 0)
                 return;
             off += n;
