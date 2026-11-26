@@ -780,6 +780,29 @@ QThreadPool* Pool()
     return pool;
 }
 
+QThreadPool* ProvePool()
+{
+    static QThreadPool* pool = NULL;
+    if (!pool)
+    {
+        pool = new QThreadPool();
+        pool->setMaxThreadCount(1);
+    }
+    return pool;
+}
+
+bool IsProvingMethod(const QString& method)
+{
+    static const char* kProving[] = {
+        "z_iv5transfer", "z_shieldall", "z_migratetopool", "z_holdiv5note",
+        "mixprepare", "mixjoin", "name_rendezvous", NULL
+    };
+    for (int i = 0; kProving[i] != NULL; i++)
+        if (method == QLatin1String(kProving[i]))
+            return true;
+    return false;
+}
+
 static std::atomic<bool> fPoolClosed(false);
 
 bool Closed()
@@ -791,6 +814,7 @@ void WaitIdle()
 {
     fPoolClosed = true;
     Pool()->waitForDone();
+    ProvePool()->waitForDone();
 }
 
 bool Call(const QString& method, const QStringList& params,

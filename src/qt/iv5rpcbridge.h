@@ -327,6 +327,9 @@ bool MaskDisclosesAmount(int nMask);
 
 // Pool for RPC reads that would otherwise wait on cs_main or cs_wallet in the GUI thread.
 QThreadPool* Pool();
+// Separate pool for calls that build proofs, so a long proof never queues the reads.
+QThreadPool* ProvePool();
+bool IsProvingMethod(const QString& method);
 // Waits for queued reads and refuses new ones; called before the core shuts down.
 void WaitIdle();
 bool Closed();
@@ -334,7 +337,7 @@ bool Closed();
 // Runs work() on the pool and hands its result to done() in ctx's thread. Nothing runs
 // if ctx is gone by then.
 template <typename Work, typename Done>
-void RunAsync(QObject* ctx, Work work, Done done)
+void RunAsyncOn(QThreadPool* pool, QObject* ctx, Work work, Done done)
 {
     typedef decltype(work()) Result;
     if (Closed())
@@ -344,7 +347,13 @@ void RunAsync(QObject* ctx, Work work, Done done)
         done(watcher->result());
         watcher->deleteLater();
     });
-    watcher->setFuture(QtConcurrent::run(Pool(), work));
+    watcher->setFuture(QtConcurrent::run(pool, work));
+}
+
+template <typename Work, typename Done>
+void RunAsync(QObject* ctx, Work work, Done done)
+{
+    RunAsyncOn(Pool(), ctx, work, done);
 }
 
 struct CallReply
@@ -358,7 +367,7 @@ struct CallReply
 template <typename Done>
 void CallAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
 {
-    RunAsync(ctx, [method, params]() {
+    RunAsyncOn(IsProvingMethod(method) ? ProvePool() : Pool(), ctx, [method, params]() {
         CallReply r;
         r.fOk = Call(method, params, r.result, r.error);
         return r;
