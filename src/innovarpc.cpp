@@ -13,6 +13,7 @@
 
 #undef printf
 #include <boost/asio.hpp>
+#include <atomic>
 #include <boost/asio/ip/v6_only.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/foreach.hpp>
@@ -51,6 +52,7 @@ static std::string strRPCUserColonPass;
 const Object emptyobj;
 
 void ThreadRPCServer3(void* parg);
+static void ThreadRPCServerSlot(void* parg);
 
 static inline unsigned short GetDefaultRPCPort()
 {
@@ -340,7 +342,7 @@ static const CRPCCommand vRPCCommands[] =
     { "listbanned",             &listbanned,             true,   true },
     { "clearbanned",            &clearbanned,            true,   true },
     { "dumpbootstrap",          &dumpbootstrap,          false,  false },
-    { "getdifficulty",          &getdifficulty,          true,   false },
+    { "getdifficulty",          &getdifficulty,          true,   true },
     { "getinfo",                &getinfo,                true,   false },
 	{ "walletstatus",           &walletstatus,           true,   false },
     { "getsubsidy",             &getsubsidy,             true,   false },
@@ -378,21 +380,21 @@ static const CRPCCommand vRPCCommands[] =
     { "sendmany",               &sendmany,               false,  false },
     { "addmultisigaddress",     &addmultisigaddress,     false,  false },
     { "addredeemscript",        &addredeemscript,        false,  false },
-    { "getrawmempool",          &getrawmempool,          true,   false },
-    { "getblock",               &getblock,               false,  false },
-	{ "getblockheader",         &getblockheader,         false,  false },
+    { "getrawmempool",          &getrawmempool,          true,   true },
+    { "getblock",               &getblock,               false,  true },
+	{ "getblockheader",         &getblockheader,         false,  true },
     { "setbestblockbyheight",   &setbestblockbyheight,   false,  false },
     { "invalidateblock",        &invalidateblock,        false,  false },
     { "reconsiderblock",        &reconsiderblock,        false,  false },
     { "erasedagvertex",        &erasedagvertex,        false,  false },
-    { "getblockbynumber",       &getblockbynumber,       false,  false },
-    { "getblockhash",           &getblockhash,           false,  false },
+    { "getblockbynumber",       &getblockbynumber,       false,  true },
+    { "getblockhash",           &getblockhash,           false,  true },
     { "gettransaction",         &gettransaction,         false,  false },
     { "listtransactions",       &listtransactions,       false,  false },
     { "listaddressgroupings",   &listaddressgroupings,   false,  false },
 	{ "listaddressgroups",      &listaddressgroups,      false,  false },
     { "signmessage",            &signmessage,            false,  false },
-    { "verifymessage",          &verifymessage,          false,  false },
+    { "verifymessage",          &verifymessage,          false,  true },
     { "getwork",                &getwork,                true,   false },
     { "getworkex",              &getworkex,              true,   false },
     { "listaccounts",           &listaccounts,           false,  false },
@@ -409,11 +411,11 @@ static const CRPCCommand vRPCCommands[] =
     { "importwallet",           &importwallet,           false,  false },
     { "importprivkey",          &importprivkey,          false,  false },
     { "listunspent",            &listunspent,            false,  false },
-    { "getrawtransaction",      &getrawtransaction,      false,  false },
+    { "getrawtransaction",      &getrawtransaction,      false,  true },
     { "createrawtransaction",   &createrawtransaction,   false,  false },
-    { "decoderawtransaction",   &decoderawtransaction,   false,  false },
+    { "decoderawtransaction",   &decoderawtransaction,   false,  true },
     { "createmultisig",         &createmultisig,         false,  false },
-    { "decodescript",           &decodescript,           false,  false },
+    { "decodescript",           &decodescript,           false,  true },
     { "signrawtransaction",     &signrawtransaction,     false,  false },
     { "sendrawtransaction",     &sendrawtransaction,     false,  false },
     { "sweepburnoutputs",       &sweepburnoutputs,       false,  false },
@@ -424,7 +426,7 @@ static const CRPCCommand vRPCCommands[] =
     { "resendtx",               &resendtx,               false,  false},
     { "makekeypair",            &makekeypair,            false,  true},
     { "setdebug",               &setdebug,               true,   false },
-    { "gettxout",               &gettxout,               true,   false },
+    { "gettxout",               &gettxout,               true,   true },
     { "importaddress",          &importaddress,          false,  false },
     { "burn",                   &burn,                   false,  false },
     { "mixprepare",             &mixprepare,             false,  true },
@@ -657,6 +659,7 @@ static string HTTPReply(int nStatus, const string& strMsg, bool keepalive)
     else if (nStatus == HTTP_FORBIDDEN) cStatus = "Forbidden";
     else if (nStatus == HTTP_NOT_FOUND) cStatus = "Not Found";
     else if (nStatus == HTTP_INTERNAL_SERVER_ERROR) cStatus = "Internal Server Error";
+    else if (nStatus == HTTP_SERVICE_UNAVAILABLE) cStatus = "Service Unavailable";
     else cStatus = "";
     return strprintf(
             "HTTP/1.1 %d %s\r\n"
@@ -1103,13 +1106,56 @@ static void RPCAcceptHandler(boost::shared_ptr< basic_socket_acceptor<Protocol, 
         delete conn;
     }
 
+    else if (!AcquireRPCConnectionSlot())
+    {
+        printf("RPC connection refused: %d connections open (-rpcthreads)\n", RPCConnectionsOpen());
+        if (!fUseSSL)
+            conn->stream() << HTTPReply(HTTP_SERVICE_UNAVAILABLE, "", false) << std::flush;
+        delete conn;
+    }
+
     // start HTTP client thread
-    else if (!NewThread(ThreadRPCServer3, conn)) {
+    else if (!NewThread(ThreadRPCServerSlot, conn)) {
         printf("Failed to create RPC server client thread\n");
+        ReleaseRPCConnectionSlot();
         delete conn;
     }
 
     vnThreadsRunning[THREAD_RPCLISTENER]--;
+}
+
+static std::atomic<int> nRPCConnections(0);
+
+int RPCConnectionLimit()
+{
+    const int64_t n = GetArg("-rpcthreads", DEFAULT_RPC_CONNECTIONS);
+    return n < 1 ? 1 : (n > 1024 ? 1024 : (int)n);
+}
+
+bool AcquireRPCConnectionSlot()
+{
+    const int nLimit = RPCConnectionLimit();
+    int n = nRPCConnections.load();
+    while (n < nLimit)
+        if (nRPCConnections.compare_exchange_weak(n, n + 1))
+            return true;
+    return false;
+}
+
+void ReleaseRPCConnectionSlot()
+{
+    --nRPCConnections;
+}
+
+int RPCConnectionsOpen()
+{
+    return nRPCConnections.load();
+}
+
+static void ThreadRPCServerSlot(void* parg)
+{
+    ThreadRPCServer3(parg);
+    ReleaseRPCConnectionSlot();
 }
 
 void ThreadRPCServer2(void* parg)

@@ -206,6 +206,8 @@ Value getrawtransaction(const Array& params, bool fHelp)
             "If verbose is non-zero, returns an Object\n"
             "with information about <txid>.");
 
+    LOCK(cs_main);
+
     uint256 hash;
     hash.SetHex(params[0].get_str());
 

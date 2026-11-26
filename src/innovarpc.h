@@ -41,6 +41,7 @@ enum HTTPStatusCode
     HTTP_FORBIDDEN             = 403,
     HTTP_NOT_FOUND             = 404,
     HTTP_INTERNAL_SERVER_ERROR = 500,
+    HTTP_SERVICE_UNAVAILABLE   = 503,
 };
 
 // Bitcoin RPC error codes
@@ -85,6 +86,13 @@ enum RPCErrorCode
 };
 
 json_spirit::Object JSONRPCError(int code, const std::string& message);
+
+static const int DEFAULT_RPC_CONNECTIONS = 32;
+// Open JSON-RPC connections are capped at -rpcthreads; one thread serves each.
+int RPCConnectionLimit();
+bool AcquireRPCConnectionSlot();
+void ReleaseRPCConnectionSlot();
+int RPCConnectionsOpen();
 
 void ThreadRPCServer(void* parg);
 int CommandLineRPC(int argc, char *argv[]);
