@@ -232,6 +232,13 @@ BOOST_AUTO_TEST_CASE(reveal_rules_from_the_fork)
     // Expired commit.
     BOOST_CHECK(!CheckInputs(tx, commitOut, chain.PosAt(nTip - GetNameCommitWindow() - 5), nTip + 1, strReason));
 
+    // Depth and window edges.
+    const int nMin = GetNameCommitMinDepth(), nWin = GetNameCommitWindow();
+    BOOST_CHECK_MESSAGE(CheckInputs(tx, commitOut, chain.PosAt(nTip + 1 - nMin), nTip + 1, strReason), strReason);
+    BOOST_CHECK(!CheckInputs(tx, commitOut, chain.PosAt(nTip + 2 - nMin), nTip + 1, strReason));
+    BOOST_CHECK_MESSAGE(CheckInputs(tx, commitOut, chain.PosAt(nTip + 1 - nWin), nTip + 1, strReason), strReason);
+    BOOST_CHECK(!CheckInputs(tx, commitOut, chain.PosAt(nTip - nWin), nTip + 1, strReason));
+
     // Unconfirmed commit.
     BOOST_CHECK(!CheckInputs(tx, commitOut, CDiskTxPos(), nTip + 1, strReason));
 
