@@ -8,6 +8,7 @@
 #include "base58.h"
 #include "hooks.h"
 #include "idnsdescriptor.h"
+#include "idnsrecord.h"
 #include "json/json_spirit_writer_template.h"
 #include "key.h"
 #include "main.h"
@@ -177,6 +178,7 @@ public:
 
     bool CheckNameTxShape(const CTransaction&, int, std::string&) { return false; }
     bool CheckNameTxFee(const CTransaction&, int64_t, bool&, std::string&) { return true; }
+    bool CheckNameTxInputs(const CTransaction&, const std::vector<CTxOut>&, const std::vector<CDiskTxPos>&, int, std::string&) { return true; }
     bool DisconnectInputs(const CTransaction&) { return true; }
     bool ConnectBlock(CTxDB&, CBlockIndex*) { return true; }
     bool ExtractAddress(const CScript&, std::string&) { return false; }
@@ -391,10 +393,10 @@ BOOST_AUTO_TEST_CASE(an_unknown_descriptor_version_is_refused_not_answered)
 
     // Future version, malformed tag and bare family prefix are unsupported, not records.
     const std::string strFuture =
-        std::string(IDNS_RENDEZVOUS_FAMILY) + "2:" + strHost + ":8080";
+        std::string(IDNS_RENDEZVOUS_FAMILY) + "3:" + strHost + ":8080";
     BOOST_CHECK_EQUAL((int)ClassifyIDnsValue(strFuture, rendezvous, strErr),
                       (int)IDNS_VALUE_UNSUPPORTED);
-    BOOST_CHECK(strErr.find("version 2") != std::string::npos);
+    BOOST_CHECK(strErr.find("version 3") != std::string::npos);
     BOOST_CHECK_EQUAL((int)ClassifyIDnsValue(
                           std::string(IDNS_RENDEZVOUS_FAMILY) + "1:not-an-onion:80",
                           rendezvous, strErr),
@@ -423,6 +425,21 @@ BOOST_AUTO_TEST_CASE(an_unknown_descriptor_version_is_refused_not_answered)
     canned.strValue = strFuture;
     BOOST_CHECK(!GetIDnsRecordValue("dns:future.inn", strAnswer));
     BOOST_CHECK(strAnswer.empty());
+
+    // A value sealed under the queried name is answered in the clear; under another name it is not.
+    {
+        const std::string strSealedName = "dns:sealed.inn";
+        std::string strSealed, strSealErr;
+        BOOST_REQUIRE(SealIDnsNameRecord(std::vector<unsigned char>(strSealedName.begin(), strSealedName.end()),
+                                         "A=198.51.100.5", strSealed, strSealErr));
+        canned.strValue = strSealed;
+        BOOST_CHECK(GetIDnsRecordValue(strSealedName, strAnswer));
+        BOOST_CHECK_EQUAL(strAnswer, "A=198.51.100.5");
+        BOOST_CHECK(!GetIDnsRecordValue("dns:other.inn", strAnswer));
+        BOOST_CHECK(strAnswer.empty());
+        canned.strValue = "idnsenc1r:AAAA";
+        BOOST_CHECK(!GetIDnsRecordValue(strSealedName, strAnswer));
+    }
 
     // And a name that does not resolve still does not resolve.
     canned.fFound = false;
@@ -510,7 +527,7 @@ BOOST_AUTO_TEST_CASE(a_rendezvous_dial_sends_a_hostname_and_no_address)
         BOOST_CHECK(hSocket == INVALID_SOCKET);
 
         CIDnsRendezvous future = rendezvous;
-        future.nVersion = IDNS_RENDEZVOUS_VERSION + 1;
+        future.nVersion = IDNS_SERVICE_VERSION + 1;
         BOOST_CHECK(!ConnectIDnsRendezvous(future, hSocket, strErr));
         BOOST_CHECK(hSocket == INVALID_SOCKET);
     }

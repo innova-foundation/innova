@@ -5,6 +5,9 @@
 #include "wallet.h"
 #include "innovarpc.h"
 #include "idnsdescriptor.h"
+#include "idnsrecord.h"
+
+#include <openssl/hmac.h>
 
 extern CWallet* pwalletMain;
 extern std::map<uint256, CTransaction> mapTransactions;
@@ -35,8 +38,10 @@ public:
                                   string& strReason);
     virtual bool CheckNameTxFee(const CTransaction& tx, int64_t nFees,
                                 bool& fPaidNameFeeOut, string& strReason);
-    //virtual bool CheckInputs(const CTransactionRef& tx, const CBlockIndex* pindexBlock, vector<nameTempProxy> &vName, const CDiskTxPos& pos, const CAmount& txFee);
-    //virtual bool ConnectInputs(CTxDB& txdb, map<uint256, CTxIndex>& mapTestPool, const CTransaction& tx, vector<CTransaction>& vTxPrev, vector<CTxIndex>& vTxindex, const CBlockIndex* pindexBlock, const CDiskTxPos& txPos, vector<nameTempProxy>& vName);
+    virtual bool CheckNameTxInputs(const CTransaction& tx,
+                                   const vector<CTxOut>& vPrevOut,
+                                   const vector<CDiskTxPos>& vPrevPos,
+                                   int nMinedHeight, string& strReason);
     virtual bool DisconnectInputs(const CTransaction& tx);
     virtual bool ConnectBlock(CTxDB& txdb, CBlockIndex* pindex);
     virtual bool ExtractAddress(const CScript& script, string& address);
@@ -332,6 +337,204 @@ CAmount GetNameOpFee2(const CBlockIndex* pindexBlock, const int nRentalDays, int
     txMinFee = max(txMinFee, MIN_NAME_FEE);
 
     return txMinFee;
+}
+
+int nRegtestIDNSCommitHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
+
+int GetNameCommitMinDepth()
+{
+    return fRegTest ? 3 : 60;
+}
+
+int GetNameCommitWindow()
+{
+    return fRegTest ? 40 : 43200;
+}
+
+uint256 NameCommitment(const vector<unsigned char>& vchName,
+                       const vector<unsigned char>& vchSalt,
+                       const CScript& scriptOwner)
+{
+    static const char TAG[] = "innova-idns-commit";
+    CDataStream ss(SER_GETHASH, 0);
+    ss.write(TAG, sizeof(TAG) - 1);
+    ss << vchName << vchSalt << std::vector<unsigned char>(scriptOwner.begin(), scriptOwner.end());
+    return Hash(ss.begin(), ss.end());
+}
+
+static const char NAME_REVEAL_TAG[] = "idnsreveal";
+
+CScript NameRevealSaltScript(const vector<unsigned char>& vchSalt)
+{
+    return CScript() << OP_RETURN
+                     << vector<unsigned char>(NAME_REVEAL_TAG, NAME_REVEAL_TAG + sizeof(NAME_REVEAL_TAG) - 1)
+                     << vchSalt;
+}
+
+bool GetNameRevealSalt(const CTransaction& tx, vector<unsigned char>& vchSaltOut)
+{
+    const vector<unsigned char> vchTag(NAME_REVEAL_TAG, NAME_REVEAL_TAG + sizeof(NAME_REVEAL_TAG) - 1);
+    bool fFound = false;
+    for (unsigned int i = 0; i < tx.vout.size(); i++)
+    {
+        const CScript& script = tx.vout[i].scriptPubKey;
+        CScript::const_iterator pc = script.begin();
+        opcodetype opcode;
+        vector<unsigned char> vchTagIn, vchSalt;
+        if (!script.GetOp(pc, opcode) || opcode != OP_RETURN)
+            continue;
+        if (!script.GetOp(pc, opcode, vchTagIn) || vchTagIn != vchTag)
+            continue;
+        if (!script.GetOp(pc, opcode, vchSalt) || vchSalt.size() != NAME_COMMIT_SALT_LEN || pc != script.end())
+            return false;
+        if (fFound)
+            return false;
+        vchSaltOut = vchSalt;
+        fFound = true;
+    }
+    return fFound;
+}
+
+bool GetNameOwnerScript(const CScript& scriptName, CScript& scriptOwnerOut)
+{
+    NameTxInfo nti;
+    CScript::const_iterator pc = scriptName.begin();
+    if (!DecodeNameScript(scriptName, nti, pc, false, false))
+        return false;
+    scriptOwnerOut = CScript(pc, scriptName.end());
+    return !scriptOwnerOut.empty();
+}
+
+bool DecodeNameCommitTx(const CTransaction& tx, uint256& hashCommitOut, int& nOutOut)
+{
+    if (tx.nVersion != NAMECOIN_TX_VERSION)
+        return false;
+    bool fFound = false;
+    for (unsigned int i = 0; i < tx.vout.size(); i++)
+    {
+        NameTxInfo nti;
+        if (!DecodeNameScript(tx.vout[i].scriptPubKey, nti, false, false) || nti.op != OP_NAME_COMMIT)
+            continue;
+        if (fFound)
+            return false;
+        hashCommitOut = uint256(nti.vchName);
+        nOutOut = i;
+        fFound = true;
+    }
+    return fFound;
+}
+
+size_t NamePremiumLength(const vector<unsigned char>& vchName)
+{
+    size_t nColon = 0;
+    while (nColon < vchName.size() && nColon <= 16 && vchName[nColon] != ':')
+        nColon++;
+    if (nColon > 0 && nColon <= 16 && nColon < vchName.size())
+        return vchName.size() - nColon - 1;
+    return vchName.size();
+}
+
+int64_t GetNamePremium(const vector<unsigned char>& vchName)
+{
+    const size_t n = NamePremiumLength(vchName);
+    if (n <= 2) return 500 * COIN;
+    if (n == 3) return 100 * COIN;
+    if (n == 4) return 20 * COIN;
+    if (n == 5) return 5 * COIN;
+    return 0;
+}
+
+// Height of the block at pos on the chain through pindexFrom, at most nMaxBack below it.
+static bool FindNameCommitHeight(const CBlockIndex* pindexFrom, const CDiskTxPos& pos,
+                                 int nMaxBack, int& nHeightOut)
+{
+    for (const CBlockIndex* p = pindexFrom; p && nMaxBack >= 0; p = p->pprev, nMaxBack--)
+    {
+        if (p->nFile == pos.nFile && p->nBlockPos == pos.nBlockPos)
+        {
+            nHeightOut = p->nHeight;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The reveal rule for a name_new mined at nHeight on top of pindexPrev.
+static bool CheckNameReveal(const CTransaction& tx, const NameTxInfo& nti,
+                            bool fFoundPrev, const NameTxInfo& prevNti,
+                            const CDiskTxPos& posCommit,
+                            const CBlockIndex* pindexPrev, int nHeight,
+                            string& strReason)
+{
+    if (!fFoundPrev || prevNti.op != OP_NAME_COMMIT)
+    {
+        strReason = "name_new does not spend a name commit";
+        return false;
+    }
+    vector<unsigned char> vchSalt;
+    if (!GetNameRevealSalt(tx, vchSalt))
+    {
+        strReason = "name_new carries no reveal salt";
+        return false;
+    }
+    CScript scriptOwner;
+    if (nti.nOut < 0 || nti.nOut >= (int)tx.vout.size() ||
+        !GetNameOwnerScript(tx.vout[nti.nOut].scriptPubKey, scriptOwner))
+    {
+        strReason = "name_new has no owner script";
+        return false;
+    }
+    if (prevNti.vchName.size() != 32 ||
+        NameCommitment(nti.vchName, vchSalt, scriptOwner) != uint256(prevNti.vchName))
+    {
+        strReason = "name_new does not open its commit";
+        return false;
+    }
+    if (posCommit.IsNull())
+    {
+        strReason = "name commit is unconfirmed";
+        return false;
+    }
+    int nCommitHeight = -1;
+    if (!FindNameCommitHeight(pindexPrev, posCommit, GetNameCommitWindow(), nCommitHeight))
+    {
+        strReason = "name commit is not within the reveal window on this chain";
+        return false;
+    }
+    const int nDepth = nHeight - nCommitHeight;
+    if (nDepth < GetNameCommitMinDepth())
+    {
+        strReason = strprintf("name commit has depth %d, needs %d", nDepth, GetNameCommitMinDepth());
+        return false;
+    }
+    if (nDepth > GetNameCommitWindow())
+    {
+        strReason = "name commit is older than the reveal window";
+        return false;
+    }
+    return true;
+}
+
+// The single name-script input of tx; commit inputs count only from F.
+static bool FindPrevNameInput(const vector<CTxOut>& vPrevOut, int nHeight,
+                              bool& fFoundOut, int& nInputOut, NameTxInfo& prevOut)
+{
+    fFoundOut = false;
+    nInputOut = 0;
+    for (unsigned int i = 0; i < vPrevOut.size(); i++)
+    {
+        NameTxInfo prev;
+        if (!DecodeNameScript(vPrevOut[i].scriptPubKey, prev))
+            continue;
+        if (prev.op == OP_NAME_COMMIT && !IsIDNSCommitActive(nHeight))
+            continue;
+        if (fFoundOut)
+            return false;
+        fFoundOut = true;
+        nInputOut = i;
+        prevOut = prev;
+    }
+    return true;
 }
 
 bool RemoveNameScriptPrefix(const CScript& scriptIn, CScript& scriptOut)
@@ -755,8 +958,14 @@ CHooks* InitHook()
 // A name op's fee is enough if it covers the rate at any of the last 10 PoW
 // blocks, which absorbs the rate drifting between broadcast and mining.
 bool NameFeeCovers(const CBlockIndex* pindexBlock, const NameTxInfo& nti,
-                   int64_t txFee)
+                   int64_t txFee, int64_t nPremium)
 {
+    if (nPremium > 0)
+    {
+        if (txFee < nPremium)
+            return false;
+        txFee -= nPremium;
+    }
     const CBlockIndex* lastPoW = GetLastBlockIndex(pindexBlock, false);
     for (int i = 1; i <= 10 && lastPoW; i++)
     {
@@ -794,7 +1003,9 @@ bool IsNameFeeEnough(CTxDB& txdb, const CTransaction& tx,
     }
     txFee = tx.GetValueIn(mapInputs) - tx.GetValueOut();
 
-    return NameFeeCovers(pindexBlock, nti, txFee);
+    const int64_t nPremium = nti.op == OP_NAME_NEW && IsIDNSCommitActive(pindexBlock->nHeight)
+                                 ? GetNamePremium(nti.vchName) : 0;
+    return NameFeeCovers(pindexBlock, nti, txFee, nPremium);
 }
 
 // Relay/production policy, input-independent half: does this tx carry a name operation
@@ -812,6 +1023,10 @@ bool CNamecoinHooks::CheckNameTxShape(const CTransaction& tx, int nMinedHeight,
     NameTxInfo nti;
     if (!DecodeNameTx(tx, nti))
     {
+        uint256 hashCommit;
+        int nCommitOut = -1;
+        if (IsIDNSCommitActive(nMinedHeight) && DecodeNameCommitTx(tx, hashCommit, nCommitOut))
+            return true;
         strReason = "name script does not decode";
         return false;
     }
@@ -834,6 +1049,45 @@ bool CNamecoinHooks::CheckNameTxShape(const CTransaction& tx, int nMinedHeight,
     return true;
 }
 
+// Relay/production policy: from F a name_new must reveal a matured commit.
+bool CNamecoinHooks::CheckNameTxInputs(const CTransaction& tx,
+                                       const vector<CTxOut>& vPrevOut,
+                                       const vector<CDiskTxPos>& vPrevPos,
+                                       int nMinedHeight, string& strReason)
+{
+    strReason.clear();
+    NameTxInfo nti;
+    if (tx.nVersion != NAMECOIN_TX_VERSION || !DecodeNameTx(tx, nti))
+        return true;
+    bool fFound = false;
+    int nInput = 0;
+    NameTxInfo prev;
+    if (!FindPrevNameInput(vPrevOut, nMinedHeight, fFound, nInput, prev))
+    {
+        strReason = "multiple name inputs";
+        return false;
+    }
+    if (nti.op != OP_NAME_NEW)
+    {
+        if (fFound && prev.op == OP_NAME_COMMIT)
+        {
+            strReason = "only name_new may spend a name commit";
+            return false;
+        }
+        return true;
+    }
+    if (!IsIDNSCommitActive(nMinedHeight))
+        return true;
+    if (vPrevPos.size() != vPrevOut.size())
+    {
+        strReason = "input positions are incomplete";
+        return false;
+    }
+    return CheckNameReveal(tx, nti, fFound, prev,
+                           fFound ? vPrevPos[nInput] : CDiskTxPos(),
+                           pindexBest, nMinedHeight, strReason);
+}
+
 // Relay/production policy, input-dependent half. name_delete buys no term and
 // owes no name fee, so it stays on the ordinary minimum like any other tx.
 bool CNamecoinHooks::CheckNameTxFee(const CTransaction& tx, int64_t nFees,
@@ -845,6 +1099,10 @@ bool CNamecoinHooks::CheckNameTxFee(const CTransaction& tx, int64_t nFees,
     NameTxInfo nti;
     if (tx.nVersion != NAMECOIN_TX_VERSION || !DecodeNameTx(tx, nti))
     {
+        uint256 hashCommit;
+        int nCommitOut = -1;
+        if (tx.nVersion == NAMECOIN_TX_VERSION && DecodeNameCommitTx(tx, hashCommit, nCommitOut))
+            return true;
         strReason = "not a decodable name transaction";
         return false;
     }
@@ -852,10 +1110,15 @@ bool CNamecoinHooks::CheckNameTxFee(const CTransaction& tx, int64_t nFees,
     if (nti.op != OP_NAME_NEW && nti.op != OP_NAME_UPDATE)
         return true;
 
-    if (!NameFeeCovers(pindexBest, nti, nFees))
+    const int nMinedHeight = pindexBest ? pindexBest->nHeight + 1 : 0;
+    const int64_t nPremium = nti.op == OP_NAME_NEW && IsIDNSCommitActive(nMinedHeight)
+                                 ? GetNamePremium(nti.vchName) : 0;
+    if (!NameFeeCovers(pindexBest, nti, nFees, nPremium))
     {
-        strReason = strprintf("fee %" PRId64 " does not cover the rate for a %d-day term",
-                              nFees, nti.nRentalDays);
+        strReason = strprintf("fee %" PRId64 " does not cover the rate for a %d-day term%s",
+                              nFees, nti.nRentalDays,
+                              nPremium ? strprintf(" plus the %s INN short-name premium",
+                                                   FormatMoney(nPremium).c_str()).c_str() : "");
         return false;
     }
 
@@ -915,7 +1178,8 @@ bool DecodeNameScript(const CScript& script, NameTxInfo& ret, CScript::const_ite
         return false;
     ret.op = opcode - OP_1 + 1;
 
-    if (ret.op != OP_NAME_NEW && ret.op != OP_NAME_UPDATE && ret.op != OP_NAME_DELETE)
+    if (ret.op != OP_NAME_NEW && ret.op != OP_NAME_UPDATE && ret.op != OP_NAME_DELETE &&
+        ret.op != OP_NAME_COMMIT)
         return false;
 
     ret.err_msg = "failed to read OP_DROP after op_type";
@@ -933,6 +1197,28 @@ bool DecodeNameScript(const CScript& script, NameTxInfo& ret, CScript::const_ite
     if ((opcode == OP_DROP || opcode == OP_2DROP) || !(opcode >= 0 && opcode <= OP_PUSHDATA4))
         return false;
     ret.vchName = vch;
+
+    // name_commit: OP_4 OP_DROP <commitment32> OP_DROP <owner>
+    if (ret.op == OP_NAME_COMMIT)
+    {
+        ret.err_msg = "failed to read OP_DROP in name_commit";
+        if (ret.vchName.size() != 32)
+            return false;
+        if (!script.GetOp(pc, opcode))
+            return false;
+        if (opcode != OP_DROP)
+            return false;
+        ret.err_msg = "";
+        if (checkAddressAndIfIsMine)
+        {
+            CTxDestination address;
+            CScript scriptPubKey(pc, script.end());
+            if (ExtractDestination(scriptPubKey, address))
+                ret.strAddress = CBitcoinAddress(address).ToString();
+            ret.fIsMine = IsMine(*pwalletMain, address);
+        }
+        return true;
+    }
 
     // if name_delete - read OP_DROP after name and exit.
     if (ret.op == OP_NAME_DELETE)
@@ -1504,6 +1790,653 @@ Value name_rendezvous_encode(const Array& params, bool fHelp)
     return oOut;
 }
 
+bool createNameScript(CScript& nameScript, const vector<unsigned char> &vchName, const vector<unsigned char> &vchValue, int nRentalDays, int op, string& err_msg);
+bool IsWalletLocked(NameTxReturn& ret);
+
+// Policy for values in the descriptor and sealed families: unparseable ones are refused.
+static bool CheckIDnsFamilyValue(const vector<unsigned char>& vchValue, string& strErr)
+{
+    const string strValue = stringFromVch(vchValue);
+    if (IsIDnsRendezvousFamily(strValue))
+    {
+        CIDnsRendezvous r;
+        return ParseIDnsRendezvous(strValue, r, strErr);
+    }
+    if (IsIDnsSealedToRecipients(strValue))
+    {
+        size_t n = 0;
+        return CheckIDnsRecipientRecord(strValue, n, strErr);
+    }
+    if (IsIDnsSealedFamily(strValue))
+    {
+        const string strTag = IDNS_SEALED_NAME_TAG;
+        if (strValue.compare(0, strTag.size(), strTag) != 0)
+        {
+            strErr = "unknown sealed record version";
+            return false;
+        }
+        const string strBody = strValue.substr(strTag.size());
+        bool fInvalid = false;
+        const vector<unsigned char> v = DecodeBase64(strBody.c_str(), &fInvalid);
+        if (fInvalid || v.size() <= 28 || EncodeBase64(&v[0], v.size()) != strBody)
+        {
+            strErr = "malformed sealed record";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Owner key for a name, derived from the IV5 shielded seed: never in the transparent keypool,
+// recoverable from the recovery phrase.
+static bool DeriveNameOwnerKey(const vector<unsigned char>& vchName, CKey& keyOut, string& strErr)
+{
+    CKeyingMaterial seed;
+    if (!pwalletMain->GetPrivacyVNextSeed(seed) || seed.size() != 32)
+    {
+        strErr = "wallet has no unlocked IV5 shielded seed";
+        return false;
+    }
+    for (unsigned char nCounter = 0; nCounter < 16; nCounter++)
+    {
+        static const char TAG[] = "innova-idns-owner";
+        vector<unsigned char> msg(TAG, TAG + sizeof(TAG) - 1);
+        msg.push_back(nCounter);
+        msg.insert(msg.end(), vchName.begin(), vchName.end());
+        unsigned char out[64];
+        unsigned int nOut = 0;
+        if (!HMAC(EVP_sha512(), &seed[0], seed.size(), &msg[0], msg.size(), out, &nOut) || nOut != 64)
+        {
+            OPENSSL_cleanse(&seed[0], seed.size());
+            strErr = "owner key derivation failed";
+            return false;
+        }
+        CSecret secret(out, out + 32);
+        OPENSSL_cleanse(out, sizeof(out));
+        CKey key;
+        if (key.SetSecret(secret, true) && key.IsValid())
+        {
+            OPENSSL_cleanse(&secret[0], secret.size());
+            OPENSSL_cleanse(&seed[0], seed.size());
+            keyOut = key;
+            return true;
+        }
+        OPENSSL_cleanse(&secret[0], secret.size());
+    }
+    OPENSSL_cleanse(&seed[0], seed.size());
+    strErr = "owner key derivation failed";
+    return false;
+}
+
+// Owner script for a new name op: an IV5-derived key when requested, else a fresh keypool key.
+static bool GetNameOwnerDestination(const vector<unsigned char>& vchName, bool fShieldedOwner,
+                                    CScript& scriptOut, string& strErr)
+{
+    if (fShieldedOwner)
+    {
+        CKey key;
+        if (!DeriveNameOwnerKey(vchName, key, strErr))
+            return false;
+        const CPubKey pub = key.GetPubKey();
+        if (!pwalletMain->HaveKey(pub.GetID()) && !pwalletMain->AddKey(key))
+        {
+            strErr = "failed to store the name owner key";
+            return false;
+        }
+        scriptOut = GetScriptForDestination(pub.GetID());
+        return true;
+    }
+    CPubKey pub;
+    if (!GetNameDestinationKey(pub))
+    {
+        strErr = "failed to get key from pool";
+        return false;
+    }
+    scriptOut = GetScriptForDestination(pub.GetID());
+    return true;
+}
+
+// Salt for a commit, recomputable from the owner key, so nothing is stored between commit and reveal.
+static bool NameCommitSalt(const CKey& keyOwner, const vector<unsigned char>& vchName,
+                           vector<unsigned char>& vchSaltOut)
+{
+    bool fCompressed = false;
+    CSecret secret = keyOwner.GetSecret(fCompressed);
+    if (secret.size() != 32)
+        return false;
+    static const char TAG[] = "innova-idns-salt";
+    vector<unsigned char> msg(TAG, TAG + sizeof(TAG) - 1);
+    msg.insert(msg.end(), vchName.begin(), vchName.end());
+    unsigned char out[32];
+    unsigned int nOut = 0;
+    const bool fOk = HMAC(EVP_sha256(), &secret[0], secret.size(), &msg[0], msg.size(), out, &nOut) && nOut == 32;
+    OPENSSL_cleanse(&secret[0], secret.size());
+    if (!fOk)
+        return false;
+    vchSaltOut.assign(out, out + 32);
+    return true;
+}
+
+static bool NameOwnerKey(const CScript& scriptOwner, CKey& keyOut)
+{
+    CTxDestination dest;
+    if (!ExtractDestination(scriptOwner, dest))
+        return false;
+    const CKeyID* pKeyID = boost::get<CKeyID>(&dest);
+    return pKeyID && pwalletMain->GetKey(*pKeyID, keyOut);
+}
+
+// One ordinary send to a new key; the name op then spends only that output.
+static bool FundNameOpIsolated(CAmount nAmount, uint256& hashFund, unsigned int& nOutFund,
+                               string& strErr)
+{
+    CPubKey pub;
+    if (!pwalletMain->GetKeyFromPool(pub, false))
+    {
+        strErr = "failed to get key from pool";
+        return false;
+    }
+    const CScript script = GetScriptForDestination(pub.GetID());
+    vector<pair<CScript, int64_t> > vecSend;
+    vecSend.push_back(make_pair(script, nAmount));
+    CWalletTx wtx;
+    CReserveKey reservekey(pwalletMain);
+    int64_t nFee = 0;
+    int32_t nChangePos = -1;
+    if (!pwalletMain->CreateTransaction(vecSend, wtx, reservekey, nFee, nChangePos, NULL, NULL, &strErr))
+    {
+        if (strErr.empty())
+            strErr = strprintf("could not fund the name operation with %s INN", FormatMoney(nAmount).c_str());
+        return false;
+    }
+    MarkPrivateRelayOrigin(wtx.GetHash());
+    if (!pwalletMain->CommitTransaction(wtx, reservekey))
+    {
+        strErr = "the funding transaction was rejected";
+        return false;
+    }
+    for (unsigned int i = 0; i < wtx.vout.size(); i++)
+        if (wtx.vout[i].scriptPubKey == script && wtx.vout[i].nValue == nAmount)
+        {
+            hashFund = wtx.GetHash();
+            nOutFund = i;
+            return true;
+        }
+    strErr = "funding output not found";
+    return false;
+}
+
+// Creates and relays a name op whose only inputs are wtxNameIn's name output and, when more
+// value is needed, one isolated funding output. Change goes to a fresh key.
+static bool SendNameOp(const vector<pair<CScript, CAmount> >& vecSend, const CWalletTx& wtxNameIn,
+                       CAmount nFeeInput, CWalletTx& wtxNew, string& strErr)
+{
+    if (fWalletUnlockStakingOnly)
+    {
+        strErr = "wallet is unlocked for staking only";
+        return false;
+    }
+    CAmount nOut = 0;
+    size_t nBytes = 400;
+    for (unsigned int i = 0; i < vecSend.size(); i++)
+    {
+        nOut += vecSend[i].second;
+        nBytes += vecSend[i].first.size() + 40;
+    }
+    const bool fNameIn = !wtxNameIn.IsNull();
+    const unsigned int nNameOut = fNameIn ? IndexOfNameOutput(wtxNameIn) : 0;
+    const CAmount nCredit = fNameIn ? wtxNameIn.vout[nNameOut].nValue : 0;
+    const CAmount nNeed = nOut + max(nFeeInput, MIN_TX_FEE) +
+                          MIN_TX_FEE * (CAmount)(3 + nBytes / 1000) - nCredit;
+
+    const CWalletTx* pwtxFund = NULL;
+    unsigned int nFundOut = 0;
+    if (nNeed > 0)
+    {
+        uint256 hashFund;
+        if (!FundNameOpIsolated(max(nNeed, MIN_TXOUT_AMOUNT), hashFund, nFundOut, strErr))
+            return false;
+        map<uint256, CWalletTx>::const_iterator it = pwalletMain->mapWallet.find(hashFund);
+        if (it == pwalletMain->mapWallet.end())
+        {
+            strErr = "funding transaction is not in the wallet";
+            return false;
+        }
+        pwtxFund = &it->second;
+    }
+    const CAmount nIn = nCredit + (pwtxFund ? pwtxFund->vout[nFundOut].nValue : 0);
+
+    CReserveKey reservekey(pwalletMain);
+    CPubKey pubChange;
+    if (!reservekey.GetReservedKey(pubChange))
+    {
+        strErr = "failed to get a change key";
+        return false;
+    }
+    const CScript scriptChange = GetScriptForDestination(pubChange.GetID());
+
+    CAmount nFee = max(nFeeInput, MIN_TX_FEE);
+    for (int nTry = 0; nTry < 8; nTry++)
+    {
+        CTransaction tx;
+        tx.nVersion = wtxNew.nVersion;
+        for (unsigned int i = 0; i < vecSend.size(); i++)
+            tx.vout.push_back(CTxOut(vecSend[i].second, vecSend[i].first));
+        CAmount nChange = nIn - nOut - nFee;
+        if (nChange < 0)
+        {
+            strErr = "insufficient funds for the name operation fee";
+            return false;
+        }
+        if (nChange > 0 && nChange < MIN_TXOUT_AMOUNT)
+        {
+            nFee += nChange;
+            nChange = 0;
+        }
+        if (nChange > 0)
+            tx.vout.insert(tx.vout.begin() + GetRandInt(tx.vout.size() + 1), CTxOut(nChange, scriptChange));
+        if (fNameIn)
+            tx.vin.push_back(CTxIn(wtxNameIn.GetHash(), nNameOut));
+        if (pwtxFund)
+            tx.vin.push_back(CTxIn(pwtxFund->GetHash(), nFundOut));
+        unsigned int nIdx = 0;
+        if (fNameIn && !SignNameSignatureINN(*pwalletMain, wtxNameIn, tx, nIdx++))
+        {
+            strErr = "signing the name input failed";
+            return false;
+        }
+        if (pwtxFund && !SignSignature(*pwalletMain, *pwtxFund, tx, nIdx++))
+        {
+            strErr = "signing the funding input failed";
+            return false;
+        }
+        const unsigned int nSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+        if (nSize >= MAX_STANDARD_TX_SIZE)
+        {
+            strErr = "name transaction too large";
+            return false;
+        }
+        const CAmount nMinFee = max(nFeeInput, tx.GetMinFee(1, GMF_SEND, nSize));
+        if (nFee < nMinFee)
+        {
+            nFee = nMinFee;
+            continue;
+        }
+        *static_cast<CTransaction*>(&wtxNew) = tx;
+        wtxNew.BindWallet(pwalletMain);
+        wtxNew.fTimeReceivedIsTxTime = true;
+        wtxNew.fFromMe = true;
+        {
+            CTxDB txdb("r");
+            wtxNew.AddSupportingTransactions(txdb);
+        }
+        if (nChange == 0)
+            reservekey.ReturnKey();
+        MarkPrivateRelayOrigin(wtxNew.GetHash());
+        if (!pwalletMain->CommitTransaction(wtxNew, reservekey))
+        {
+            strErr = "the name transaction was rejected";
+            return false;
+        }
+        return true;
+    }
+    strErr = "name transaction fee did not settle";
+    return false;
+}
+
+// The unspent wallet commit that opens to vchName, with its owner script and salt.
+static bool FindWalletNameCommit(const vector<unsigned char>& vchName, const CWalletTx*& pwtxOut,
+                                 CScript& scriptOwnerOut, vector<unsigned char>& vchSaltOut)
+{
+    for (map<uint256, CWalletTx>::const_iterator it = pwalletMain->mapWallet.begin();
+         it != pwalletMain->mapWallet.end(); ++it)
+    {
+        const CWalletTx& wtx = it->second;
+        uint256 hashCommit;
+        int nOut = -1;
+        if (!DecodeNameCommitTx(wtx, hashCommit, nOut) || wtx.IsSpent(nOut))
+            continue;
+        CScript scriptOwner;
+        CKey key;
+        vector<unsigned char> vchSalt;
+        if (!GetNameOwnerScript(wtx.vout[nOut].scriptPubKey, scriptOwner) ||
+            !NameOwnerKey(scriptOwner, key) || !NameCommitSalt(key, vchName, vchSalt) ||
+            NameCommitment(vchName, vchSalt, scriptOwner) != hashCommit)
+            continue;
+        pwtxOut = &wtx;
+        scriptOwnerOut = scriptOwner;
+        vchSaltOut = vchSalt;
+        return true;
+    }
+    return false;
+}
+
+static bool ParseBoolParam(const Value& v)
+{
+    if (v.type() == bool_type)
+        return v.get_bool();
+    if (v.type() == int_type)
+        return v.get_int() != 0;
+    const string s = v.get_str();
+    return s == "1" || s == "true";
+}
+
+Value name_commit(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 2)
+        throw runtime_error(
+            "name_commit <name> [shieldedowner]\n"
+            "Commits to registering <name> without revealing it. Reveal with name_reveal once the\n"
+            "commit has the required depth and before the reveal window closes.\n"
+            "With [shieldedowner] (default: when the wallet has an IV5 seed) the name is owned by a\n"
+            "key derived from the IV5 shielded seed.\n"
+            "Funded from a fresh isolated output; change goes to a fresh address."
+            + HelpRequiringPassphrase());
+    if (!IsSynchronized())
+        throw runtime_error("Blockchain is still downloading - wait until it is done.");
+
+    const vector<unsigned char> vchName = vchFromValue(params[0]);
+    if (vchName.empty() || vchName.size() > MAX_NAME_LENGTH)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "invalid name length");
+    const bool fShieldedOwner = params.size() > 1 ? ParseBoolParam(params[1])
+                                                  : pwalletMain->HasPrivacyVNextSeed();
+
+    NameTxReturn ret;
+    if (IsWalletLocked(ret))
+        throw JSONRPCError(ret.err_code, ret.err_msg);
+
+    CWalletTx wtx;
+    wtx.nVersion = NAMECOIN_TX_VERSION;
+    CScript scriptOwner;
+    uint256 hashCommit;
+    int nHeight = 0;
+    {
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        nHeight = pindexBest ? pindexBest->nHeight + 1 : 0;
+        if (!IsIDNSCommitActive(nHeight))
+            throw JSONRPCError(RPC_MISC_ERROR, "IDNS commit/reveal is not active at this height (activation height unset or not reached); use name_new");
+        if (NameActive(vchName))
+            throw JSONRPCError(RPC_WALLET_ERROR, "name is active");
+
+        string strErr;
+        if (!GetNameOwnerDestination(vchName, fShieldedOwner, scriptOwner, strErr))
+            throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+        CKey key;
+        vector<unsigned char> vchSalt;
+        if (!NameOwnerKey(scriptOwner, key) || !NameCommitSalt(key, vchName, vchSalt))
+            throw JSONRPCError(RPC_WALLET_ERROR, "owner key is not available");
+        hashCommit = NameCommitment(vchName, vchSalt, scriptOwner);
+
+        CScript scriptCommit;
+        scriptCommit << OP_NAME_COMMIT << OP_DROP
+                     << vector<unsigned char>(hashCommit.begin(), hashCommit.end()) << OP_DROP;
+        scriptCommit += scriptOwner;
+        vector<pair<CScript, CAmount> > vecSend;
+        vecSend.push_back(make_pair(scriptCommit, MIN_TXOUT_AMOUNT));
+        if (!SendNameOp(vecSend, CWalletTx(), MIN_TX_FEE, wtx, strErr))
+            throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+    }
+
+    CTxDestination dest;
+    ExtractDestination(scriptOwner, dest);
+    Object o;
+    o.push_back(Pair("txid", wtx.GetHash().GetHex()));
+    o.push_back(Pair("commitment", hashCommit.GetHex()));
+    o.push_back(Pair("owner", CBitcoinAddress(dest).ToString()));
+    o.push_back(Pair("shielded_owner", fShieldedOwner));
+    o.push_back(Pair("reveal_min_depth", GetNameCommitMinDepth()));
+    o.push_back(Pair("reveal_window", GetNameCommitWindow()));
+    return o;
+}
+
+Value name_reveal(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 3 || params.size() > 4)
+        throw runtime_error(
+            "name_reveal <name> <value> <days> [valueAsFilepath]\n"
+            "Registers <name> by opening this wallet's matured commit for it.\n"
+            "<days> must be between 1 and 180. Names whose label (after any \"ns:\") is 5 bytes\n"
+            "or shorter pay a premium: <=2: 500, 3: 100, 4: 20, 5: 5 INN."
+            + HelpRequiringPassphrase());
+    if (!IsSynchronized())
+        throw runtime_error("Blockchain is still downloading - wait until it is done.");
+
+    const vector<unsigned char> vchName = vchFromValue(params[0]);
+    vector<unsigned char> vchValue = vchFromValue(params[1]);
+    const int nRentalDays = params[2].get_int();
+    if (nRentalDays < 1 || nRentalDays > MAX_RENTAL_DAYS)
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                           strprintf("<days> must be between 1 and %d", MAX_RENTAL_DAYS));
+    if (params.size() > 3 && params[3].get_int() != 0)
+    {
+        string strErr;
+        if (!ReadNameValueFile(GetDataDir(), stringFromVch(vchValue), vchValue, strErr))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+    }
+    string strErr;
+    if (!CheckIDnsFamilyValue(vchValue, strErr))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+
+    NameTxReturn ret;
+    if (IsWalletLocked(ret))
+        throw JSONRPCError(ret.err_code, ret.err_msg);
+
+    CWalletTx wtx;
+    wtx.nVersion = NAMECOIN_TX_VERSION;
+    CScript scriptOwner;
+    {
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        const int nHeight = pindexBest ? pindexBest->nHeight + 1 : 0;
+        if (!IsIDNSCommitActive(nHeight))
+            throw JSONRPCError(RPC_MISC_ERROR, "IDNS commit/reveal is not active at this height (activation height unset or not reached); use name_new");
+        if (NameActive(vchName))
+            throw JSONRPCError(RPC_WALLET_ERROR, "name_new on an unexpired name");
+        if (mapNamePending.count(vchName) && mapNamePending[vchName].size())
+            throw JSONRPCError(RPC_WALLET_ERROR, "there are pending operations on that name");
+
+        const CWalletTx* pwtxCommit = NULL;
+        vector<unsigned char> vchSalt;
+        if (!FindWalletNameCommit(vchName, pwtxCommit, scriptOwner, vchSalt))
+            throw JSONRPCError(RPC_WALLET_ERROR, "no unspent commit for this name in the wallet");
+        const int nDepth = pwtxCommit->GetDepthInMainChain();
+        if (nDepth < GetNameCommitMinDepth())
+            throw JSONRPCError(RPC_WALLET_ERROR,
+                               strprintf("commit has %d confirmations, needs %d", nDepth, GetNameCommitMinDepth()));
+        if (nDepth > GetNameCommitWindow())
+            throw JSONRPCError(RPC_WALLET_ERROR, "commit is older than the reveal window; commit again");
+
+        const int64_t nStartHeight = nHeight;
+        if (RefuseNameTermWipedByIDNSReset(nStartHeight,
+                nStartHeight + NameRentalBlocks(nStartHeight, nRentalDays), ret))
+            throw JSONRPCError(ret.err_code, ret.err_msg);
+
+        CScript nameScript;
+        if (!createNameScript(nameScript, vchName, vchValue, nRentalDays, OP_NAME_NEW, strErr))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+        nameScript += scriptOwner;
+
+        vector<pair<CScript, CAmount> > vecSend;
+        vecSend.push_back(make_pair(nameScript, MIN_TXOUT_AMOUNT));
+        vecSend.push_back(make_pair(NameRevealSaltScript(vchSalt), (CAmount)0));
+        const CAmount nFee = GetNameOpFee2(pindexBest, nRentalDays, OP_NAME_NEW, vchName, vchValue) +
+                             GetNamePremium(vchName);
+        if (!SendNameOp(vecSend, *pwtxCommit, nFee, wtx, strErr))
+            throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+    }
+    CTxDestination dest;
+    ExtractDestination(scriptOwner, dest);
+    Object o;
+    o.push_back(Pair("txid", wtx.GetHash().GetHex()));
+    o.push_back(Pair("owner", CBitcoinAddress(dest).ToString()));
+    o.push_back(Pair("premium", ValueFromAmount(GetNamePremium(vchName))));
+    return o;
+}
+
+// Wallet private key bytes for a recipient key; the address must be the wallet's.
+static bool RecipientSecretForKey(const CKeyID& keyID, CIDnsRecipientSecret& secret)
+{
+    CKey key;
+    if (!pwalletMain->GetKey(keyID, key))
+        return false;
+    bool fCompressed = false;
+    CSecret s = key.GetSecret(fCompressed);
+    const bool fOk = s.size() == 32 && DeriveIDnsRecipientSecret(&s[0], s.size(), secret);
+    if (!s.empty())
+        OPENSSL_cleanse(&s[0], s.size());
+    return fOk;
+}
+
+Value name_recipientkey(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "name_recipientkey <address>\n"
+            "The idnsrk1 key others use to seal name records to you (X25519 + ML-KEM-768),\n"
+            "derived from the private key of <address>, e.g. your Nyx address."
+            + HelpRequiringPassphrase());
+    CBitcoinAddress address(params[0].get_str());
+    CKeyID keyID;
+    if (!address.IsValid() || !address.GetKeyID(keyID))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "invalid address");
+    NameTxReturn ret;
+    if (IsWalletLocked(ret))
+        throw JSONRPCError(ret.err_code, ret.err_msg);
+    CIDnsRecipientSecret secret;
+    CIDnsRecipientKey key;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        if (!RecipientSecretForKey(keyID, secret) || !GetIDnsRecipientKey(secret, key))
+            throw JSONRPCError(RPC_WALLET_ERROR, "address key is not in this wallet");
+    }
+    return key.ToString();
+}
+
+Value name_seal(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 2 || params.size() > 3)
+        throw runtime_error(
+            "name_seal <name> <plaintext> [recipients]\n"
+            "Builds a sealed name value. Without [recipients], an idnsenc1 record anyone who knows\n"
+            "<name> can open. With [recipients] (array of idnsrk1 keys, at most 8), an idnsenc1r\n"
+            "record only they can open. Pass the result to name_reveal, name_new or name_update.");
+    const vector<unsigned char> vchName = vchFromValue(params[0]);
+    const string strPlain = params[1].get_str();
+    string strValue, strErr;
+    if (params.size() > 2)
+    {
+        vector<CIDnsRecipientKey> vKeys;
+        const Array& a = params[2].get_array();
+        for (unsigned int i = 0; i < a.size(); i++)
+        {
+            CIDnsRecipientKey k;
+            if (!k.FromString(a[i].get_str(), strErr))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+            vKeys.push_back(k);
+        }
+        if (!SealIDnsRecipientRecord(vchName, strPlain, vKeys, strValue, strErr))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+    }
+    else if (!SealIDnsNameRecord(vchName, strPlain, strValue, strErr))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+    if (strValue.size() > MAX_VALUE_LENGTH)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "sealed value exceeds the name value limit");
+    Object o;
+    o.push_back(Pair("value", strValue));
+    o.push_back(Pair("length", (int)strValue.size()));
+    return o;
+}
+
+Value name_service_encode(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 3 || params.size() > 4)
+        throw runtime_error(
+            "name_service_encode <onionhost> <port> <ipfscid> [servicepk]\n"
+            "Builds an idnsrv2 descriptor: an onion service, an IPFS CID and an optional 32-byte\n"
+            "service key (hex). Pass \"\" for an unused onion or CID; one of them is required.");
+    string strValue, strErr;
+    if (!BuildIDnsService(params[0].get_str(), params[1].get_int(), params[2].get_str(),
+                          params.size() > 3 ? params[3].get_str() : "", strValue, strErr))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
+    Object o;
+    o.push_back(Pair("value", strValue));
+    o.push_back(Pair("length", (int)strValue.size()));
+    return o;
+}
+
+// Opens a sealed value for this wallet: under the name, or with the given or any wallet key.
+bool OpenIDnsValueForWallet(const vector<unsigned char>& vchName, const string& strValue,
+                            const CKeyID* pKeyID, string& strPlainOut, string& strErr)
+{
+    if (!IsIDnsSealedToRecipients(strValue))
+        return OpenIDnsNameRecord(vchName, strValue, strPlainOut, strErr);
+    if (!pwalletMain || pwalletMain->IsLocked())
+    {
+        strErr = "wallet is locked";
+        return false;
+    }
+    set<CKeyID> setKeys;
+    if (pKeyID)
+        setKeys.insert(*pKeyID);
+    else
+        pwalletMain->GetKeys(setKeys);
+    LOCK(pwalletMain->cs_wallet);
+    for (set<CKeyID>::const_iterator it = setKeys.begin(); it != setKeys.end(); ++it)
+    {
+        CIDnsRecipientSecret secret;
+        if (!RecipientSecretForKey(*it, secret))
+            continue;
+        if (OpenIDnsRecipientRecord(vchName, strValue, secret, strPlainOut, strErr))
+            return true;
+        if (!strErr.empty())
+            return false;
+    }
+    strErr = "record is not addressed to this wallet";
+    return false;
+}
+
+Value name_resolve(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 2)
+        throw runtime_error(
+            "name_resolve <name> [address]\n"
+            "Shows a name's value, opening a sealed record when this node can: idnsenc1 with the\n"
+            "name, idnsenc1r with [address]'s key or any wallet key.");
+    const vector<unsigned char> vchName = vchFromValue(params[0]);
+    vector<unsigned char> vchValue;
+    {
+        LOCK(cs_main);
+        if (!GetNameValue(vchName, vchValue, true))
+            throw JSONRPCError(RPC_WALLET_ERROR, "name is not active");
+    }
+    const string strValue = stringFromVch(vchValue);
+    if (!IsIDnsSealedFamily(strValue))
+        return IDnsValueInfo(stringFromVch(vchName), strValue);
+
+    CKeyID keyID;
+    const CKeyID* pKeyID = NULL;
+    if (params.size() > 1)
+    {
+        CBitcoinAddress address(params[1].get_str());
+        if (!address.IsValid() || !address.GetKeyID(keyID))
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "invalid address");
+        pKeyID = &keyID;
+    }
+    string strPlain, strErr;
+    Object o;
+    if (!OpenIDnsValueForWallet(vchName, strValue, pKeyID, strPlain, strErr))
+    {
+        o.push_back(Pair("name", stringFromVch(vchName)));
+        o.push_back(Pair("kind", IsIDnsSealedToRecipients(strValue) ? "sealed-recipients" : "sealed-name"));
+        o.push_back(Pair("opened", false));
+        o.push_back(Pair("error", strErr));
+        return o;
+    }
+    o = IDnsValueInfo(stringFromVch(vchName), strPlain);
+    o.push_back(Pair("sealed", IsIDnsSealedToRecipients(strValue) ? "recipients" : "name"));
+    o.push_back(Pair("opened", true));
+    return o;
+}
+
 Value name_mempool (const Array& params, bool fHelp)
 {
     if (fHelp || params.size() > 0)
@@ -1920,6 +2853,7 @@ Value name_new(const Array& params, bool fHelp)
                 "<days> must be between 1 and 180 (six months).\n"
                 "Refused if the IDNS reset would expire the name before the term ends; start with -allowwipednames to override.\n"
                 "[address] to register the name to\n"
+                "From the 5.2.0.5 fork registration is name_commit then name_reveal.\n"
                 "If [valueAsFilepath] is non-zero, <value> names a file inside <datadir>/namevalues whose bytes become the value\n"
                 "Cost is 0.9 INN To TX Fees and 0.1 To Name Registration."
                 + HelpRequiringPassphrase());
@@ -1934,8 +2868,8 @@ Value name_new(const Array& params, bool fHelp)
         throw JSONRPCError(RPC_INVALID_PARAMETER,
                            strprintf("<days> must be between 1 and %d", MAX_RENTAL_DAYS));
     string strAddress = "";
-    if (params.size() == 4)
-        string strAddress = params[3].get_str();
+    if (params.size() > 3)
+        strAddress = params[3].get_str();
 
     bool fValueAsFilepath = false;
     if (params.size() > 4)
@@ -1947,6 +2881,10 @@ Value name_new(const Array& params, bool fHelp)
         if (!ReadNameValueFile(GetDataDir(), stringFromVch(vchValue), vchValue, strErr))
             throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
     }
+
+    string strFamilyErr;
+    if (!CheckIDnsFamilyValue(vchValue, strFamilyErr))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strFamilyErr);
 
     NameTxReturn ret = name_new(vchName, vchValue, nRentalDays, strAddress);
     if (!ret.ok)
@@ -2000,6 +2938,13 @@ NameTxReturn name_new(const vector<unsigned char> &vchName,
             return ret;
         }
 
+        if (IsIDNSCommitActive(pindexBest ? pindexBest->nHeight + 1 : 0))
+        {
+            ret.err_code = RPC_MISC_ERROR;
+            ret.err_msg = "registration is commit/reveal from this height: use name_commit, then name_reveal";
+            return ret;
+        }
+
         // Earliest height this registration can confirm at, which is also the
         // height its term is measured from.
         const int64_t nStartHeight = pindexBest ? pindexBest->nHeight + 1 : 0;
@@ -2049,7 +2994,13 @@ NameTxReturn name_new(const vector<unsigned char> &vchName,
         //std::string strError = pwalletMain->SendMoney(nameScript, CENT, sNarr, wtx, false);
 
         CAmount nameFee = GetNameOpFee2(pindexBest, nRentalDays, OP_NAME_NEW, vchName, vchValue);
-        SendName(nameScript, MIN_TXOUT_AMOUNT, wtx, wtxIn, nameFee);
+        vector<pair<CScript, CAmount> > vecSend;
+        vecSend.push_back(make_pair(nameScript, MIN_TXOUT_AMOUNT));
+        if (!SendNameOp(vecSend, wtxIn, nameFee, wtx, ret.err_msg))
+        {
+            ret.err_code = RPC_WALLET_ERROR;
+            return ret;
+        }
         // std::string strError = pwalletMain->SendMoneyToDestination(address.Get(), CENT, sNarr, wtx);
         //string strError = pwalletMain->CreateTransaction(nameScript, CENT, sNarr, wtx, reservekey, nFeeRequired, nullptr);
         //nTransactionFee = prevFee;
@@ -2089,6 +3040,7 @@ Value name_update(const Array& params, bool fHelp)
         throw runtime_error(
                 "name_update <name> <value> <days> [toaddress] [valueAsFilepath]\n"
                 "Update name and value, add days to expiration time and transfer a name to diffrent address.\n"
+                "[toaddress] \"shielded\" moves the name to a key derived from the IV5 shielded seed.\n"
                 "<days> must be between 0 and 180 (six months).\n"
                 "Refused if the IDNS reset would expire the name before the extended term ends; start with -allowwipednames to override.\n"
                 "If [valueAsFilepath] is non-zero, <value> names a file inside <datadir>/namevalues whose bytes become the value."
@@ -2117,6 +3069,10 @@ Value name_update(const Array& params, bool fHelp)
         if (!ReadNameValueFile(GetDataDir(), stringFromVch(vchValue), vchValue, strErr))
             throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
     }
+
+    string strFamilyErr;
+    if (!CheckIDnsFamilyValue(vchValue, strFamilyErr))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strFamilyErr);
 
     NameTxReturn ret = name_update(vchName, vchValue, nRentalDays, strAddress);
     if (!ret.ok)
@@ -2219,7 +3175,12 @@ NameTxReturn name_update(const vector<unsigned char> &vchName,
         }
 
     //form script and send
-        if (strAddress != "")
+        if (strAddress == "shielded")
+        {
+            if (!GetNameOwnerDestination(vchName, true, scriptPubKey, ret.err_msg))
+                return ret;
+        }
+        else if (strAddress != "")
         {
             CBitcoinAddress address(strAddress);
             if (!address.IsValid())
@@ -2249,15 +3210,13 @@ NameTxReturn name_update(const vector<unsigned char> &vchName,
 
         CWalletTx& wtxIn = pwalletMain->mapWallet[wtxInHash];
 
-        int64_t prevFee = nTransactionFee;
-        nTransactionFee = GetNameOpFee(pindexBest, nRentalDays, OP_NAME_UPDATE, vchName, vchValue);
-        string strError = SendMoneyWithInputTx(nameScript, CENT, 0, wtxIn, wtx);
-        nTransactionFee = prevFee;
-
-        if (strError != "")
+        vector<pair<CScript, CAmount> > vecSend;
+        vecSend.push_back(make_pair(nameScript, CENT));
+        if (!SendNameOp(vecSend, wtxIn,
+                        GetNameOpFee(pindexBest, nRentalDays, OP_NAME_UPDATE, vchName, vchValue),
+                        wtx, ret.err_msg))
         {
             ret.err_code = RPC_WALLET_ERROR;
-            ret.err_msg = strError;
             return ret;
         }
     }
@@ -2390,12 +3349,11 @@ NameTxReturn name_delete(const vector<unsigned char> &vchName)
 
         CWalletTx& wtxIn = pwalletMain->mapWallet[wtxInHash];
 
-        string strError = SendMoneyWithInputTx(nameScript, CENT, 0, wtxIn, wtx);
-
-        if (strError != "")
+        vector<pair<CScript, CAmount> > vecSend;
+        vecSend.push_back(make_pair(nameScript, CENT));
+        if (!SendNameOp(vecSend, wtxIn, MIN_TX_FEE, wtx, ret.err_msg))
         {
             ret.err_code = RPC_WALLET_ERROR;
-            ret.err_msg = strError;
             return ret;
         }
     }
@@ -3381,7 +4339,8 @@ bool DecodeNameTx(const CTransaction& tx, NameTxInfo& nti, bool checkValuesCorre
     {
         const CTxOut& out = tx.vout[i];
         NameTxInfo ntiTmp;
-        if (DecodeNameScript(out.scriptPubKey, ntiTmp, checkValuesCorrectness, checkAddressAndIfIsMine))
+        if (DecodeNameScript(out.scriptPubKey, ntiTmp, checkValuesCorrectness, checkAddressAndIfIsMine) &&
+            ntiTmp.op != OP_NAME_COMMIT)
         {
             // If more than one name op, fail
             if (found)
@@ -3400,11 +4359,13 @@ bool DecodeNameTx(const CTransaction& tx, NameTxInfo& nti, bool checkValuesCorre
 int IndexOfNameOutput(const CTransaction& tx)
 {
     NameTxInfo nti;
-    bool good = DecodeNameTx(tx, nti);
-
-    if (!good)
-        throw runtime_error("IndexOfNameOutput() : name output not found");
-    return nti.nOut;
+    if (DecodeNameTx(tx, nti))
+        return nti.nOut;
+    uint256 hashCommit;
+    int nOut = -1;
+    if (DecodeNameCommitTx(tx, hashCommit, nOut))
+        return nOut;
+    throw runtime_error("IndexOfNameOutput() : name output not found");
 }
 
 void CNamecoinHooks::AddToPendingNames(const CTransaction& tx)
@@ -3419,6 +4380,10 @@ void CNamecoinHooks::AddToPendingNames(const CTransaction& tx)
     }
 
     NameTxInfo nti;
+    uint256 hashCommit;
+    int nCommitOut = -1;
+    if (!DecodeNameTx(tx, nti) && DecodeNameCommitTx(tx, hashCommit, nCommitOut))
+        return;
     if (!DecodeNameTx(tx, nti))
     {
         error("AddToPendingNames() : could not decode name script in tx %s", tx.ToString().c_str());
@@ -3568,16 +4533,36 @@ bool ConnectInputs(CTxDB& txdb,
     int nInput = 0;
     bool found = false;
     NameTxInfo prev_nti;
-    for (int i = 0; i < tx.vin.size(); i++) //this scans all scripts of tx.vin
+    if (IsIDNSCommitActive(pindexBlock->nHeight))
     {
-        CTxOut& out = vTxPrev[i].vout[tx.vin[i].prevout.n];
-
-        if (DecodeNameScript(out.scriptPubKey, prev_nti))
+        vector<CTxOut> vPrevOut;
+        vPrevOut.reserve(tx.vin.size());
+        for (unsigned int i = 0; i < tx.vin.size(); i++)
+            vPrevOut.push_back(vTxPrev[i].vout[tx.vin[i].prevout.n]);
+        if (!FindPrevNameInput(vPrevOut, pindexBlock->nHeight, found, nInput, prev_nti))
+            return error("ConnectInputsHook() : multiple previous name transactions in %s", tx.GetHash().GetHex().c_str());
+    }
+    else
+    {
+        // Pre-fork scan, kept exactly: a failed decode may still overwrite prev_nti fields,
+        // and an op-4 script never decoded.
+        for (int i = 0; i < tx.vin.size(); i++)
         {
-            if (found)
-                return error("ConnectInputsHook() : multiple previous name transactions in %s", tx.GetHash().GetHex().c_str());
-            found = true;
-            nInput = i;
+            CTxOut& out = vTxPrev[i].vout[tx.vin[i].prevout.n];
+            const vector<unsigned char> vchNameBefore = prev_nti.vchName;
+            bool fDecoded = DecodeNameScript(out.scriptPubKey, prev_nti);
+            if (prev_nti.op == OP_NAME_COMMIT)
+            {
+                prev_nti.vchName = vchNameBefore;
+                fDecoded = false;
+            }
+            if (fDecoded)
+            {
+                if (found)
+                    return error("ConnectInputsHook() : multiple previous name transactions in %s", tx.GetHash().GetHex().c_str());
+                found = true;
+                nInput = i;
+            }
         }
     }
 
@@ -3585,6 +4570,12 @@ bool ConnectInputs(CTxDB& txdb,
     NameTxInfo nti;
     if (!DecodeNameTx(tx, nti))
     {
+        // A commit indexes nothing; it is only checked when a reveal spends it.
+        uint256 hashCommit;
+        int nCommitOut = -1;
+        if (IsIDNSCommitActive(pindexBlock->nHeight) &&
+            DecodeNameCommitTx(tx, hashCommit, nCommitOut))
+            return true;
         if (pindexBlock->nHeight > RELEASE_HEIGHT)
             return error("ConnectInputsHook(): could not decode namecoin tx %s in block %d", tx.GetHash().GetHex().c_str(), pindexBlock->nHeight);
         return false;
@@ -3645,6 +4636,15 @@ bool ConnectInputs(CTxDB& txdb,
                 if (pindexBlock->nHeight > RELEASE_HEIGHT)
                     return error("%s name_new on an unexpired name", info.c_str());
                 return false;
+            }
+
+            if (IsIDNSCommitActive(pindexBlock->nHeight))
+            {
+                string strReason;
+                if (!CheckNameReveal(tx, nti, found, prev_nti,
+                                     found ? vTxindex[nInput].pos : CDiskTxPos(),
+                                     pindexBlock->pprev, pindexBlock->nHeight, strReason))
+                    return error("%s %s", info.c_str(), strReason.c_str());
             }
             break;
         }

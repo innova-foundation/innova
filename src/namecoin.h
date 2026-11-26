@@ -24,6 +24,9 @@ static const int MAX_RENTAL_DAYS_PRE_V5 = 100*365;
 static const int OP_NAME_NEW = 0x01;
 static const int OP_NAME_UPDATE = 0x02;
 static const int OP_NAME_DELETE = 0x03;
+// Commitment to a later name_new; indexes nothing. Decoded only from the 5.2.0.5 fork.
+static const int OP_NAME_COMMIT = 0x04;
+static const size_t NAME_COMMIT_SALT_LEN = 32;
 static const unsigned int NAMEINDEX_CHAIN_SIZE = 1000;
 // Bumped for the piecewise day->block conversion: stored nExpiresAt values from
 // the flat 5760-blocks-per-day formula are not comparable with the new ones, so
@@ -43,6 +46,43 @@ inline int GetIDNSReleaseHeight() {
     return 1200000;
 }
 #define RELEASE_HEIGHT (GetIDNSReleaseHeight())
+
+// Commit/reveal registration, short-name premium and owner binding.
+// Own activation height; unset means the rules never activate.
+static const int MAINNET_IDNS_COMMIT_HEIGHT = PRIVACY_VNEXT_HEIGHT_UNSET;
+extern int nRegtestIDNSCommitHeight;
+inline int GetForkHeightIDNSCommit()
+{
+    extern bool fRegTest;
+    extern bool fTestNet;
+    if (fRegTest) return nRegtestIDNSCommitHeight;
+    return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_IDNS_COMMIT_HEIGHT;
+}
+inline bool IsIDNSCommitActive(int nHeight)
+{
+    const int nF = GetForkHeightIDNSCommit();
+    return nF != PRIVACY_VNEXT_HEIGHT_UNSET && nHeight >= nF;
+}
+// A reveal at height h needs its commit at a height c with
+// MinDepth <= h - c <= Window.
+int GetNameCommitMinDepth();
+int GetNameCommitWindow();
+
+// SHA256d("innova-idns-commit" || len(name) || name || salt || len(owner) || owner).
+uint256 NameCommitment(const std::vector<unsigned char>& vchName,
+                       const std::vector<unsigned char>& vchSalt,
+                       const CScript& scriptOwner);
+// The commit output of a name tx, if any.
+bool DecodeNameCommitTx(const CTransaction& tx, uint256& hashCommitOut, int& nOutOut);
+// OP_RETURN "idnsreveal" <salt32>, the reveal's salt carrier.
+CScript NameRevealSaltScript(const std::vector<unsigned char>& vchSalt);
+bool GetNameRevealSalt(const CTransaction& tx, std::vector<unsigned char>& vchSaltOut);
+// Owner script of a name output: the script after the name prefix.
+bool GetNameOwnerScript(const CScript& scriptName, CScript& scriptOwnerOut);
+// Label length the premium is charged on: the name with a leading "<ns>:" removed.
+size_t NamePremiumLength(const std::vector<unsigned char>& vchName);
+// Extra fee a name_new must carry from F, by label length.
+int64_t GetNamePremium(const std::vector<unsigned char>& vchName);
 
 // Term bound in force for a name op mined at nHeight. The v5 gate is the IDNS
 // reset height, which is 0 off mainnet so clean chains carry the 180-day bound
@@ -437,7 +477,7 @@ std::string nameFromOp(int op);
 
 int64_t GetNameOpFee(const CBlockIndex* pindexBlock, const int nRentalDays, int op, const std::vector<unsigned char> &vchName, const std::vector<unsigned char> &vchValue);
 struct NameTxInfo;
-bool NameFeeCovers(const CBlockIndex* pindexBlock, const NameTxInfo& nti, int64_t txFee);
+bool NameFeeCovers(const CBlockIndex* pindexBlock, const NameTxInfo& nti, int64_t txFee, int64_t nPremium = 0);
 CAmount GetNameOpFee2(const CBlockIndex* pindexBlock, const int nRentalDays, int op, const std::vector<unsigned char> &vchName, const std::vector<unsigned char> &vchValue);
 
 struct NameTxInfo

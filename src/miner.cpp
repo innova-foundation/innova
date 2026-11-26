@@ -1340,6 +1340,8 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             double dPriority = 0;
             int64_t nTotalIn = 0;
             bool fMissingInputs = false;
+            std::vector<CTxOut> vNamePrevOut;
+            std::vector<CDiskTxPos> vNamePrevPos;
             BOOST_FOREACH(const CTxIn& txin, tx.vin)
             {
                 if (tx.nVersion == ANON_TXN_VERSION
@@ -1372,10 +1374,14 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                     mapDependers[txin.prevout.hash].push_back(porphan);
                     porphan->setDependsOn.insert(txin.prevout.hash);
                     nTotalIn += mempool.mapTx[txin.prevout.hash].vout[txin.prevout.n].nValue;
+                    vNamePrevOut.push_back(mempool.mapTx[txin.prevout.hash].vout[txin.prevout.n]);
+                    vNamePrevPos.push_back(CDiskTxPos());
                     continue;
                 }
                 int64_t nValueIn = txPrev.vout[txin.prevout.n].nValue;
                 nTotalIn += nValueIn;
+                vNamePrevOut.push_back(txPrev.vout[txin.prevout.n]);
+                vNamePrevPos.push_back(txindex.pos);
 
                 int nConf = txindex.GetDepthInMainChain();
                 dPriority += (double)nValueIn * nConf;
@@ -1398,6 +1404,19 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
 
             if (fMissingInputs)
                 continue;
+
+            // The reveal window closes with height too.
+            if (tx.nVersion == NAMECOIN_TX_VERSION && vNamePrevOut.size() == tx.vin.size())
+            {
+                std::string strNameReason;
+                if (!hooks->CheckNameTxInputs(tx, vNamePrevOut, vNamePrevPos, nCandidateHeight, strNameReason))
+                {
+                    printf("CreateNewBlock: excluding name transaction %s: %s\n",
+                           tx.GetHash().ToString().substr(0,10).c_str(),
+                           strNameReason.c_str());
+                    continue;
+                }
+            }
 
             // Priority is sum(valuein * age) / txsize
             unsigned int nTxSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);

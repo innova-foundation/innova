@@ -336,6 +336,7 @@ OBJS= \
     obj/mstimestamp.o \
     obj/muhash.o \
     obj/idnsdescriptor.o \
+    obj/idnsrecord.o \
     obj/nullsend_v2008.o \
     obj/nullsend_driver.o \
     obj/privacy_vnext_store.o \
@@ -442,6 +443,7 @@ OBJS= \
     obj/mstimestamp.o \
     obj/muhash.o \
     obj/idnsdescriptor.o \
+    obj/idnsrecord.o \
     obj/nullsend_v2008.o \
     obj/nullsend_driver.o \
     obj/privacy_vnext_store.o \

@@ -1957,6 +1957,9 @@ void RecordMempoolNoteVoteEpoch(const uint256& txid, int nEpoch);
  *  they leave the stem phase. */
 void MarkOwnNoteVoteOrigin(const uint256& txid);
 bool IsOwnNoteVoteOrigin(const uint256& txid);
+// Own transactions relayed only to onion peers when any are connected, else stemmed.
+void MarkPrivateRelayOrigin(const uint256& txid);
+bool IsPrivateRelayOrigin(const uint256& txid);
 /** True while txid is in the Dandelion stem phase on this node. */
 bool IsDandelionStemPhase(const uint256& txid);
 

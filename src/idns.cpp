@@ -169,15 +169,20 @@ IDns::~IDns() {
 IDnsLookupResult IDns::Lookup(const std::string& key, std::string& value) {
   // Name state is read under cs_main; a busy lock answers SERVFAIL rather than block shutdown.
   for (int i = 0; i < 20 && !m_stop; ++i) {
+    std::string raw;
     {
       TRY_LOCK(cs_main, lockMain);
-      if (lockMain) {
-        if (IsInitialBlockDownload())
-          return IDNS_LOOKUP_BUSY;
-        return GetIDnsRecordValue("dns:" + key, value) ? IDNS_LOOKUP_FOUND : IDNS_LOOKUP_MISSING;
+      if (!lockMain) {
+        MilliSleep(25);
+        continue;
       }
+      if (IsInitialBlockDownload())
+        return IDNS_LOOKUP_BUSY;
+      if (hooks == NULL || !hooks->getNameValue("dns:" + key, raw))
+        return IDNS_LOOKUP_MISSING;
     }
-    MilliSleep(25);
+    // Opening a sealed value is slow; cs_main is released first.
+    return ResolveIDnsRecordValue("dns:" + key, raw, value) ? IDNS_LOOKUP_FOUND : IDNS_LOOKUP_MISSING;
   }
   return IDNS_LOOKUP_BUSY;
 }

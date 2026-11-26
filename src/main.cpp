@@ -3107,6 +3107,23 @@ bool IsOwnNoteVoteOrigin(const uint256& txid)
     return setOwnNoteVoteOrigins.count(txid) != 0;
 }
 
+static CCriticalSection cs_privateRelayOrigins;
+static std::set<uint256> setPrivateRelayOrigins;
+
+void MarkPrivateRelayOrigin(const uint256& txid)
+{
+    LOCK(cs_privateRelayOrigins);
+    if (setPrivateRelayOrigins.size() > 1024)
+        setPrivateRelayOrigins.clear();
+    setPrivateRelayOrigins.insert(txid);
+}
+
+bool IsPrivateRelayOrigin(const uint256& txid)
+{
+    LOCK(cs_privateRelayOrigins);
+    return setPrivateRelayOrigins.count(txid) != 0;
+}
+
 bool IsDandelionStemPhase(const uint256& txid)
 {
     if (!dandelionState.IsEnabled())
@@ -4852,6 +4869,21 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
             {
                 string strFeeReason;
                 if (!hooks->CheckNameTxFee(tx, nFees, fPaidNameFee, strFeeReason))
+                    return error("CTxMemPool::accept() : name transaction %s rejected: %s",
+                                 hash.ToString().substr(0,10).c_str(),
+                                 strFeeReason.c_str());
+                vector<CTxOut> vPrevOut;
+                vector<CDiskTxPos> vPrevPos;
+                for (const CTxIn& txin : tx.vin)
+                {
+                    MapPrevTx::const_iterator mi = mapInputs.find(txin.prevout.hash);
+                    if (mi == mapInputs.end() || txin.prevout.n >= mi->second.second.vout.size())
+                        return error("CTxMemPool::accept() : name transaction %s input missing",
+                                     hash.ToString().substr(0,10).c_str());
+                    vPrevOut.push_back(mi->second.second.vout[txin.prevout.n]);
+                    vPrevPos.push_back(mi->second.first.pos);
+                }
+                if (!hooks->CheckNameTxInputs(tx, vPrevOut, vPrevPos, nEffectiveMempoolHeight, strFeeReason))
                     return error("CTxMemPool::accept() : name transaction %s rejected: %s",
                                  hash.ToString().substr(0,10).c_str(),
                                  strFeeReason.c_str());

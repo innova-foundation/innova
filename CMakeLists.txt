@@ -643,6 +643,7 @@ set(INNOVA_CXX_SOURCES
     src/idns.cpp
     src/idnspacket.cpp
     src/idnsdescriptor.cpp
+    src/idnsrecord.cpp
     src/namecoin.cpp
     src/collateral.cpp
     src/activecollateralnode.cpp
@@ -769,6 +770,7 @@ set(INNOVA_HEADERS
     src/idns.h
     src/idnspacket.h
     src/idnsdescriptor.h
+    src/idnsrecord.h
     src/hooks.h
     src/namecoin.h
     src/collateral.h

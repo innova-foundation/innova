@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "hooks.h"
+#include "idnsrecord.h"
 #include "netbase.h"
 #include "util.h"
 
@@ -137,6 +138,84 @@ bool IsIDnsOnionV3Host(const std::string& strHost, std::string& strErr)
     return true;
 }
 
+static bool ParseOnionField(const std::string& str, std::string& strHost, int& nPort,
+                            std::string& strErr)
+{
+    const size_t nSep = str.find(':');
+    if (nSep == std::string::npos)
+    {
+        strErr = "onion field has no port";
+        return false;
+    }
+    strHost = str.substr(0, nSep);
+    if (!IsIDnsOnionV3Host(strHost, strErr))
+        return false;
+    if (!ParseDecimalStrict(str.substr(nSep + 1), 5, 1, 65535, nPort))
+    {
+        strErr = "onion field has an invalid port";
+        return false;
+    }
+    return true;
+}
+
+static bool ParseIDnsServiceBody(const std::string& strBody, CIDnsRendezvous& out,
+                                 std::string& strErr)
+{
+    static const char* KEYS[] = {"onion=", "ipfs=", "pk="};
+    CIDnsRendezvous r;
+    r.nVersion = IDNS_SERVICE_VERSION;
+    size_t nPos = 0, nNextKey = 0;
+    bool fAny = false;
+    while (nPos <= strBody.size())
+    {
+        size_t nEnd = strBody.find(';', nPos);
+        if (nEnd == std::string::npos)
+            nEnd = strBody.size();
+        const std::string strField = strBody.substr(nPos, nEnd - nPos);
+        size_t k = nNextKey;
+        while (k < 3 && strField.compare(0, strlen(KEYS[k]), KEYS[k]) != 0)
+            k++;
+        if (k == 3)
+        {
+            strErr = "service descriptor field is unknown, repeated or out of order";
+            return false;
+        }
+        const std::string strVal = strField.substr(strlen(KEYS[k]));
+        if (k == 0 && !ParseOnionField(strVal, r.strHost, r.nPort, strErr))
+            return false;
+        if (k == 1)
+        {
+            if (!IsIDnsIpfsCid(strVal))
+            {
+                strErr = "service descriptor has an invalid IPFS CID";
+                return false;
+            }
+            r.strIpfsCid = strVal;
+        }
+        if (k == 2)
+        {
+            if (strVal.size() != 64 || strVal.find_first_not_of("0123456789abcdef") != std::string::npos)
+            {
+                strErr = "service key must be 64 lowercase hex characters";
+                return false;
+            }
+            r.strServicePk = strVal;
+        }
+        fAny = true;
+        nNextKey = k + 1;
+        if (nEnd == strBody.size())
+            break;
+        nPos = nEnd + 1;
+    }
+    if (!fAny || (r.strHost.empty() && r.strIpfsCid.empty()))
+    {
+        strErr = "service descriptor needs an onion or an IPFS field";
+        return false;
+    }
+    out = r;
+    return true;
+}
+
 bool IsIDnsRendezvousFamily(const std::string& strValue)
 {
     const size_t nFamily = strlen(IDNS_RENDEZVOUS_FAMILY);
@@ -154,7 +233,7 @@ bool ParseIDnsRendezvous(const std::string& strValue, CIDnsRendezvous& out,
         strErr = "value is not a rendezvous descriptor";
         return false;
     }
-    if (strValue.size() > IDNS_RENDEZVOUS_MAX_VALUE)
+    if (strValue.size() > IDNS_SERVICE_MAX_VALUE)
     {
         strErr = "rendezvous descriptor is too long";
         return false;
@@ -172,10 +251,17 @@ bool ParseIDnsRendezvous(const std::string& strValue, CIDnsRendezvous& out,
         strErr = "malformed rendezvous descriptor tag";
         return false;
     }
+    if (nVersion == IDNS_SERVICE_VERSION)
+        return ParseIDnsServiceBody(strValue.substr(nBodyPos), out, strErr);
     if (nVersion != IDNS_RENDEZVOUS_VERSION)
     {
         strErr = strprintf("unsupported rendezvous descriptor version %d",
                            nVersion);
+        return false;
+    }
+    if (strValue.size() > IDNS_RENDEZVOUS_MAX_VALUE)
+    {
+        strErr = "rendezvous descriptor is too long";
         return false;
     }
 
@@ -219,6 +305,27 @@ IDnsValueKind ClassifyIDnsValue(const std::string& strValue,
 std::string CIDnsRendezvous::ToValue() const
 {
     std::string strErr;
+    if (nVersion == IDNS_SERVICE_VERSION)
+    {
+        std::string strBody;
+        if (!strHost.empty())
+        {
+            if (!IsIDnsOnionV3Host(strHost, strErr) || nPort < 1 || nPort > 65535)
+                return std::string();
+            strBody = strprintf("onion=%s:%d", strHost.c_str(), nPort);
+        }
+        if (!strIpfsCid.empty())
+            strBody += (strBody.empty() ? "" : ";") + std::string("ipfs=") + strIpfsCid;
+        if (strBody.empty())
+            return std::string();
+        if (!strServicePk.empty())
+            strBody += ";pk=" + strServicePk;
+        const std::string strValue = strprintf("%s%d:", IDNS_RENDEZVOUS_FAMILY, IDNS_SERVICE_VERSION) + strBody;
+        CIDnsRendezvous check;
+        if (strValue.size() > IDNS_SERVICE_MAX_VALUE || !ParseIDnsRendezvous(strValue, check, strErr))
+            return std::string();
+        return strValue;
+    }
     if (nVersion != IDNS_RENDEZVOUS_VERSION || nPort < 1 || nPort > 65535)
         return std::string();
     if (!IsIDnsOnionV3Host(strHost, strErr))
@@ -266,6 +373,44 @@ bool BuildIDnsRendezvous(const std::string& strHost, int nPort,
     return true;
 }
 
+bool BuildIDnsService(const std::string& strHost, int nPort, const std::string& strCid,
+                      const std::string& strServicePk, std::string& strValueOut,
+                      std::string& strErr)
+{
+    strValueOut.clear();
+    strErr.clear();
+    if (strHost.size() > IDNS_RENDEZVOUS_MAX_VALUE || strCid.size() > 128 || strServicePk.size() > 64)
+    {
+        strErr = "service descriptor field is too long";
+        return false;
+    }
+    CIDnsRendezvous r;
+    r.nVersion = IDNS_SERVICE_VERSION;
+    r.strHost = ToLower(strHost);
+    r.nPort = strHost.empty() ? 0 : nPort;
+    r.strIpfsCid = strCid;
+    r.strServicePk = ToLower(strServicePk);
+    if (!r.strHost.empty() && !IsIDnsOnionV3Host(r.strHost, strErr))
+        return false;
+    if (!r.strHost.empty() && (nPort < 1 || nPort > 65535))
+    {
+        strErr = "port is out of range";
+        return false;
+    }
+    if (!strCid.empty() && !IsIDnsIpfsCid(strCid))
+    {
+        strErr = "invalid IPFS CID";
+        return false;
+    }
+    strValueOut = r.ToValue();
+    if (strValueOut.empty())
+    {
+        strErr = "failed to encode service descriptor";
+        return false;
+    }
+    return true;
+}
+
 bool GetIDnsRecordValue(const std::string& strDnsName, std::string& strValueOut)
 {
     strValueOut.clear();
@@ -274,10 +419,29 @@ bool GetIDnsRecordValue(const std::string& strDnsName, std::string& strValueOut)
         return false;
     if (!hooks->getNameValue(strDnsName, strValue))
         return false;
+    return ResolveIDnsRecordValue(strDnsName, strValue, strValueOut);
+}
+
+bool ResolveIDnsRecordValue(const std::string& strDnsName, std::string strValue,
+                            std::string& strValueOut)
+{
+    strValueOut.clear();
     // Fail closed on the whole descriptor family, valid or not: an unknown
     // version must not be answered as if it were an address record.
     if (IsIDnsRendezvousFamily(strValue))
         return false;
+    // A record sealed under the name opens with the name the query carries.
+    if (IsIDnsSealedFamily(strValue))
+    {
+        const std::string strBare = strDnsName.compare(0, 4, "dns:") == 0 ? strDnsName : "dns:" + strDnsName;
+        std::string strPlain, strErr;
+        if (IsIDnsSealedToRecipients(strValue) ||
+            !OpenIDnsNameRecord(std::vector<unsigned char>(strBare.begin(), strBare.end()),
+                                strValue, strPlain, strErr) ||
+            IsIDnsRendezvousFamily(strPlain) || IsIDnsSealedFamily(strPlain))
+            return false;
+        strValue = strPlain;
+    }
     strValueOut = strValue;
     return true;
 }
@@ -313,9 +477,15 @@ bool ConnectIDnsRendezvous(const CIDnsRendezvous& rendezvous, SOCKET& hSocketRet
     hSocketRet = INVALID_SOCKET;
     strErr.clear();
 
-    if (rendezvous.nVersion != IDNS_RENDEZVOUS_VERSION)
+    if (rendezvous.nVersion != IDNS_RENDEZVOUS_VERSION &&
+        rendezvous.nVersion != IDNS_SERVICE_VERSION)
     {
         strErr = "unsupported rendezvous descriptor version";
+        return false;
+    }
+    if (rendezvous.strHost.empty())
+    {
+        strErr = "descriptor names no onion service";
         return false;
     }
     if (!IsIDnsOnionV3Host(rendezvous.strHost, strErr))
@@ -360,8 +530,15 @@ Object IDnsValueInfo(const std::string& strName, const std::string& strValue)
         oInfo.push_back(Pair("kind", "rendezvous"));
         oInfo.push_back(Pair("resolvable", true));
         oInfo.push_back(Pair("descriptor_version", rendezvous.nVersion));
-        oInfo.push_back(Pair("host", rendezvous.strHost));
-        oInfo.push_back(Pair("port", rendezvous.nPort));
+        if (!rendezvous.strHost.empty())
+        {
+            oInfo.push_back(Pair("host", rendezvous.strHost));
+            oInfo.push_back(Pair("port", rendezvous.nPort));
+        }
+        if (!rendezvous.strIpfsCid.empty())
+            oInfo.push_back(Pair("ipfs", rendezvous.strIpfsCid));
+        if (!rendezvous.strServicePk.empty())
+            oInfo.push_back(Pair("service_pk", rendezvous.strServicePk));
         break;
     case IDNS_VALUE_UNSUPPORTED:
         oInfo.push_back(Pair("kind", "unsupported"));
