@@ -22,6 +22,7 @@
 #include <QClipboard>
 #include <QPushButton>
 #include <QInputDialog>
+#include <QRegularExpression>
 
 //
 // NameFilterProxyModel
@@ -151,9 +152,19 @@ ManageNamesPage::ManageNamesPage(QWidget *parent) :
             valueRow->addWidget(rvBuild);
             connect(rvBuild, SIGNAL(clicked()), this, SLOT(onBuildRendezvousValue()));
 
+            QPushButton* svBuild = new QPushButton(tr("Onion + IPFS..."), this);
+            svBuild->setToolTip(tr("Build an idnsrv2 value: onion service, IPFS CID and service key"));
+            valueRow->addWidget(svBuild);
+            connect(svBuild, SIGNAL(clicked()), this, SLOT(onBuildServiceValue()));
+
+            QPushButton* seal = new QPushButton(tr("Seal value..."), this);
+            seal->setToolTip(tr("Encrypt the value under the name, or to chosen Nyx recipients"));
+            valueRow->addWidget(seal);
+            connect(seal, SIGNAL(clicked()), this, SLOT(onSealValue()));
+
             QPushButton* rvShow = new QPushButton(tr("Resolve selected"), this);
-            rvShow->setToolTip(tr("Report whether the selected name is a conventional "
-                                  "record or a Tor rendezvous descriptor"));
+            rvShow->setToolTip(tr("Read the selected name, opening a sealed value when this "
+                                  "wallet can"));
             valueRow->addWidget(rvShow);
             connect(rvShow, SIGNAL(clicked()), this, SLOT(onClassifySelectedName()));
         }
@@ -161,6 +172,10 @@ ManageNamesPage::ManageNamesPage(QWidget *parent) :
 
     // connect(ui->tableWidget, SIGNAL(customContextMenuRequested(QPoint)), this, SLOT(contextualMenu(QPoint)));
     // ui->tableWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
+
+    // Commit/reveal registration from the 5.2.0.5 fork.
+    ui->txTypeSelector->addItem("name_commit");
+    ui->txTypeSelector->addItem("name_reveal");
 
     // Reset gui sizes and visibility (for name new)
     ui->registerAddress->setEnabled(true);
@@ -390,6 +405,42 @@ void ManageNamesPage::on_submitNameButton_clicked()
     if (name == "")
     {
         QMessageBox::critical(this, tr("Name is empty"), tr("Enter name please"));
+        return;
+    }
+
+    if (txType == "name_commit" || txType == "name_reveal")
+    {
+        if (txType == "name_reveal" && (vchValue.empty() || days < 1 || days > MAX_RENTAL_DAYS))
+        {
+            QMessageBox::critical(this, tr("Name reveal"),
+                tr("Enter a value and a term of 1 to %1 days.").arg(MAX_RENTAL_DAYS));
+            return;
+        }
+        const std::string strName = name.toStdString();
+        const int64_t nPremium = GetNamePremium(std::vector<unsigned char>(strName.begin(), strName.end()));
+        const QString question = txType == "name_commit"
+            ? tr("Commit to %1 without revealing it? The name is owned by a key derived from your "
+                 "IV5 shielded seed and funded from a fresh isolated output. Reveal it with "
+                 "name_reveal after %2 blocks.").arg(name).arg(GetNameCommitMinDepth())
+            : tr("Reveal and register %1 for %2 days?%3").arg(name).arg(days)
+                  .arg(nPremium ? tr(" Short name premium: %1 INN.").arg(nPremium / (double)COIN, 0, 'f', 0) : QString());
+        if (QMessageBox::Yes != QMessageBox::question(this, tr("Confirm"), question,
+                                                      QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel))
+            return;
+        WalletModel::UnlockContext ctx(walletModel->requestUnlock());
+        if (!ctx.isValid())
+            return;
+        QStringList params;
+        params << name;
+        if (txType == "name_reveal")
+            params << QString::fromStdString(stringFromVch(vchValue)) << QString::number(days);
+        QString result, error;
+        if (!Iv5Rpc::Call(txType, params, result, error))
+        {
+            QMessageBox::warning(this, tr("Name operation failed"), error);
+            return;
+        }
+        QMessageBox::information(this, txType, result);
         return;
     }
 
@@ -676,6 +727,18 @@ void ManageNamesPage::on_txTypeSelector_currentTextChanged(const QString &txType
         ui->registerAddress->setDisabled(true);
         ui->registerValue->setDisabled(true);
     }
+    else if (txType == "name_commit")
+    {
+        ui->registerDays->setDisabled(true);
+        ui->registerAddress->setDisabled(true);
+        ui->registerValue->setDisabled(true);
+    }
+    else if (txType == "name_reveal")
+    {
+        ui->registerDays->setEnabled(true);
+        ui->registerAddress->setDisabled(true);
+        ui->registerValue->setEnabled(true);
+    }
     return;
 }
 
@@ -786,6 +849,82 @@ void ManageNamesPage::onBuildRendezvousValue()
     });
 }
 
+void ManageNamesPage::onBuildServiceValue()
+{
+    bool ok = false;
+    const QString host = QInputDialog::getText(this, tr("Onion + IPFS"),
+        tr("v3 onion hostname (blank for none):"), QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok)
+        return;
+    int port = 0;
+    if (!host.isEmpty())
+    {
+        port = QInputDialog::getInt(this, tr("Onion + IPFS"), tr("Service port:"), 443, 1, 65535, 1, &ok);
+        if (!ok)
+            return;
+    }
+    const QString cid = QInputDialog::getText(this, tr("Onion + IPFS"),
+        tr("IPFS CID (blank for none):"), QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok)
+        return;
+    const QString pk = QInputDialog::getText(this, tr("Onion + IPFS"),
+        tr("Service public key, 64 hex (optional):"), QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok)
+        return;
+    QStringList params;
+    params << host << QString::number(port) << cid;
+    if (!pk.isEmpty())
+        params << pk;
+    Iv5Rpc::CallAsync(this, "name_service_encode", params, [this](const Iv5Rpc::CallReply& r) {
+        QString value;
+        if (!r.fOk || !Iv5Rpc::ReadField(r.result, "value", value))
+        {
+            QMessageBox::critical(this, tr("Onion + IPFS"), r.fOk ? tr("No value returned.") : r.error);
+            return;
+        }
+        ui->registerValue->setEnabled(true);
+        ui->registerValue->setPlainText(value);
+    });
+}
+
+// Replaces the value box with its sealed form, under the name or to Nyx recipients.
+void ManageNamesPage::onSealValue()
+{
+    const QString name = ui->registerName->text();
+    const QString plain = ui->registerValue->toPlainText();
+    if (name.isEmpty() || plain.isEmpty() || !ui->registerValue->isEnabled())
+    {
+        QMessageBox::information(this, tr("Seal value"), tr("Enter the name and a text value first."));
+        return;
+    }
+    bool ok = false;
+    const QString recipients = QInputDialog::getMultiLineText(this, tr("Seal value"),
+        tr("Leave blank to seal under the name: anyone who knows the name can read it.\n"
+           "Or paste up to 8 recipient keys (idnsrk1:..., one per line); a recipient gets "
+           "theirs with name_recipientkey <their Nyx address>."), QString(), &ok).trimmed();
+    if (!ok)
+        return;
+    QStringList params;
+    params << name << plain;
+    if (!recipients.isEmpty())
+    {
+        QStringList keys = recipients.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+        QStringList quoted;
+        for (const QString& k : keys)
+            quoted << "\"" + k + "\"";
+        params << "[" + quoted.join(",") + "]";
+    }
+    Iv5Rpc::CallAsync(this, "name_seal", params, [this](const Iv5Rpc::CallReply& r) {
+        QString value;
+        if (!r.fOk || !Iv5Rpc::ReadField(r.result, "value", value))
+        {
+            QMessageBox::critical(this, tr("Seal value"), r.fOk ? tr("No value returned.") : r.error);
+            return;
+        }
+        ui->registerValue->setPlainText(value);
+    });
+}
+
 // Read a registered name back. The reply never carries an address: a rendezvous
 // is dialled by hostname, so the node has no address to report and says so.
 void ManageNamesPage::onClassifySelectedName()
@@ -803,18 +942,38 @@ void ManageNamesPage::onClassifySelectedName()
 
     QStringList params;
     params << name;
-    Iv5Rpc::CallAsync(this, "name_rendezvous", params, [this, name](const Iv5Rpc::CallReply& r) {
+    Iv5Rpc::CallAsync(this, "name_resolve", params, [this, name](const Iv5Rpc::CallReply& r) {
         if (!r.fOk)
         {
             QMessageBox::critical(this, tr("Rendezvous"), r.error);
             return;
         }
-        QString kind, host, port;
+        QString kind, host, port, value, sealed, ipfs, opened;
         Iv5Rpc::ReadField(r.result, "kind", kind);
+        Iv5Rpc::ReadField(r.result, "value", value);
+        Iv5Rpc::ReadField(r.result, "sealed", sealed);
+        Iv5Rpc::ReadField(r.result, "ipfs", ipfs);
+        const QString sealNote = sealed.isEmpty() ? QString()
+            : tr("Sealed (%1), opened by this wallet.\n\n").arg(sealed);
+        if (kind.startsWith("sealed"))
+        {
+            QMessageBox::information(this, tr("Resolve"),
+                tr("%1 holds a sealed value this wallet cannot open.").arg(name));
+            return;
+        }
         if (kind != "rendezvous")
         {
-            QMessageBox::information(this, tr("Rendezvous"),
-                tr("%1 holds a conventional record, not a rendezvous descriptor.").arg(name));
+            QMessageBox::information(this, tr("Resolve"),
+                sealNote + tr("%1 holds a conventional record:\n\n%2").arg(name, value));
+            return;
+        }
+        if (!ipfs.isEmpty())
+        {
+            Iv5Rpc::ReadField(r.result, "host", host);
+            Iv5Rpc::ReadField(r.result, "port", port);
+            QMessageBox::information(this, tr("Resolve"),
+                sealNote + tr("%1: IPFS %2%3").arg(name, ipfs,
+                    host.isEmpty() ? QString() : tr("\nOnion: %1:%2").arg(host, port)));
             return;
         }
         Iv5Rpc::ReadField(r.result, "host", host);
