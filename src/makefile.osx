@@ -224,6 +224,7 @@ OBJS= \
     obj/nyxidentity.o \
     obj/nyxsession.o \
     obj/nyxsessionwire.o \
+    obj/ipfsattach.o \
     obj/nyxkeyring.o \
     obj/nyxpo.o \
     obj/nyxsafety.o \
@@ -341,6 +342,7 @@ TEST_OBJS= \
     obj/test/nyx_v2_tests.o \
     obj/test/nyx_identity_tests.o \
     obj/test/nyx_session_tests.o \
+    obj/test/ipfs_attach_tests.o \
     obj/test/nyx_pq_kat_tests.o \
     obj/test/base58_tests.o \
     obj/test/bip32_tests.o \

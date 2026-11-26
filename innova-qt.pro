@@ -616,6 +616,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/nyxidentity.cpp \
     src/nyxsession.cpp \
     src/nyxsessionwire.cpp \
+    src/ipfsattach.cpp \
     src/nyxkeyring.cpp \
     src/nyxpo.cpp \
     src/nyxsafety.cpp \

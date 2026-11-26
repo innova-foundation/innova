@@ -550,6 +550,7 @@ set(INNOVA_CXX_SOURCES
     src/nyxidentity.cpp
     src/nyxsession.cpp
     src/nyxsessionwire.cpp
+    src/ipfsattach.cpp
     src/nyxkeyring.cpp
     src/nyxparts.cpp
     src/nyxpo.cpp

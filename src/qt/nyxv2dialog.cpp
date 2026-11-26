@@ -1,9 +1,18 @@
 #include "nyxv2dialog.h"
 
 #include "innovarpc.h"
+#include "ipfsattach.h"
+#include "nyxidentity.h"
+#include <ipfs/http/transport-curl.h>
 #include "json/json_spirit_writer_template.h"
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QProgressDialog>
+#include <QThread>
+#include <QUrl>
 #include <QComboBox>
 #include <QDateTime>
 #include <QFormLayout>
@@ -23,6 +32,9 @@
 #include <QTextBrowser>
 #include <QTextEdit>
 #include <QVBoxLayout>
+#include <atomic>
+#include <functional>
+#include <thread>
 
 using namespace json_spirit;
 
@@ -275,7 +287,10 @@ NyxV2Dialog::NyxV2Dialog(QWidget *parent) : QDialog(parent)
         composer = new QLineEdit();
         composer->setPlaceholderText(tr("Message"));
         QPushButton* send = new QPushButton(tr("Send"));
+        attachButton = new QPushButton(tr("Attach file..."));
+        attachButton->setToolTip(tr("Encrypt a file, store the ciphertext on IPFS and send the key in this chat"));
         c->addWidget(composer, 1);
+        c->addWidget(attachButton);
         c->addWidget(send);
         rl->addLayout(c);
         split->addWidget(right);
@@ -285,6 +300,12 @@ NyxV2Dialog::NyxV2Dialog(QWidget *parent) : QDialog(parent)
         connect(threadList, SIGNAL(itemSelectionChanged()), this, SLOT(onThreadSelected()));
         connect(refresh, SIGNAL(clicked()), this, SLOT(refreshThreads()));
         connect(send, SIGNAL(clicked()), this, SLOT(onSend()));
+        connect(attachButton, SIGNAL(clicked()), this, SLOT(onAttach()));
+        threadView->setOpenLinks(false);
+        connect(threadView, &QTextBrowser::anchorClicked, this, [this](const QUrl& u) {
+            if (u.scheme() == "nyxfile")
+                onDownload(u.path());
+        });
         connect(composer, SIGNAL(returnPressed()), this, SLOT(onSend()));
         connect(newGroup, SIGNAL(clicked()), this, SLOT(onGroupCreate()));
         connect(newDirect, &QPushButton::clicked, this, [this]() {
@@ -654,6 +675,14 @@ void NyxV2Dialog::onThreadSelected()
         const QString tag = Str(m, "mode") == "pq" ? tr("PQ") : tr("classical");
         if (fGroup && !kind.isEmpty() && kind != "msg")
             html += QString("<p><i>%1 %2: %3</i></p>").arg(Esc(when), Esc(who), Esc(kind));
+        else if (m.type() == obj_type && find_value(m.get_obj(), "attachment").type() == obj_type)
+        {
+            const Value& a = find_value(m.get_obj(), "attachment");
+            html += QString("<p><b>%1</b> <small>%2 [%3]</small><br>%4 <a href=\"nyxfile:%5\">%6</a> "
+                            "<small>(%7 bytes)</small></p>")
+                        .arg(Esc(who), Esc(when), Esc(tag), Esc(Str(a, "name")), Esc(Str(m, "logical_id")),
+                             tr("Download"), QString::number(Int(a, "size")));
+        }
         else
             html += QString("<p><b>%1</b> <small>%2 [%3]</small><br>%4</p>")
                         .arg(Esc(who), Esc(when), Esc(tag), Esc(Str(m, "text")).replace("\n", "<br>"));
@@ -675,6 +704,90 @@ void NyxV2Dialog::onSend()
     composer->clear();
     showResult(v);
     onThreadSelected();
+}
+
+bool NyxV2Dialog::transfer(const QString& label,
+                           const std::function<bool(ipfs::http::TransferControl*, Object&, std::string&)>& job,
+                           Object& out, QString& err)
+{
+    ipfs::http::TransferControl ctrl;
+    std::atomic<bool> fDone(false);
+    bool fOk = false;
+    std::string sError;
+    std::thread t([&]() {
+        fOk = job(&ctrl, out, sError);
+        fDone = true;
+    });
+    QProgressDialog dlg(label, tr("Cancel"), 0, 1000, this);
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setMinimumDuration(0);
+    dlg.setAutoClose(false);
+    dlg.setAutoReset(false);
+    while (!fDone)
+    {
+        if (dlg.wasCanceled() && !ctrl.cancel)
+        {
+            ctrl.cancel = true;
+            dlg.setLabelText(tr("Cancelling..."));
+        }
+        const uint64_t total = ctrl.total, done = ctrl.done;
+        dlg.setValue(total ? (int)(done * 1000 / total) : 0);
+        QApplication::processEvents(QEventLoop::AllEvents, 100);
+        QThread::msleep(50);
+    }
+    t.join();
+    dlg.close();
+    err = QString::fromStdString(sError);
+    return fOk;
+}
+
+void NyxV2Dialog::onAttach()
+{
+    QListWidgetItem* it = threadList->currentItem();
+    if (!it || it->data(Qt::UserRole).toString() == "group")
+    {
+        QMessageBox::information(this, tr("Attach file"), tr("Select a direct chat first. Group attachments are not supported yet."));
+        return;
+    }
+    const QString path = QFileDialog::getOpenFileName(this, tr("Attach file"));
+    if (path.isEmpty())
+        return;
+    const std::string from = self().toStdString(), to = it->data(Qt::UserRole + 1).toString().toStdString(),
+                      file = path.toStdString();
+    Object o;
+    QString err;
+    if (!transfer(tr("Encrypting and uploading %1...").arg(QFileInfo(path).fileName()),
+                  [&](ipfs::http::TransferControl* c, Object& out, std::string& e) {
+                      return NyxFileSend(from, to, file, "", c, out, e);
+                  },
+                  o, err))
+    {
+        QMessageBox::warning(this, tr("Attach file"), err);
+        return;
+    }
+    showResult(o);
+    onThreadSelected();
+}
+
+void NyxV2Dialog::onDownload(const QString& logicalId)
+{
+    const QString dir = QFileDialog::getExistingDirectory(this, tr("Save attachment to"));
+    if (dir.isEmpty())
+        return;
+    const std::string addr = self().toStdString(), id = logicalId.toStdString(), dest = dir.toStdString();
+    Object o;
+    QString err;
+    if (!transfer(tr("Downloading and verifying..."),
+                  [&](ipfs::http::TransferControl* c, Object& out, std::string& e) {
+                      return NyxFileFetch(addr, id, dest, c, out, e);
+                  },
+                  o, err))
+    {
+        QMessageBox::warning(this, tr("Download"), err);
+        return;
+    }
+    QMessageBox::information(this, tr("Download"),
+                             tr("Saved and verified: %1").arg(QString::fromStdString(find_value(o, "path").get_str())));
 }
 
 void NyxV2Dialog::onGroupCreate()

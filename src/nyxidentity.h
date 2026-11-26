@@ -11,6 +11,8 @@
 #include <string>
 
 class CCryptoKeyStore;
+struct IpfsAttachRecord;
+namespace ipfs { namespace http { struct TransferControl; } }
 
 /** Resolves the messenger storage key from its record ("" when absent), wrapping it under the
  *  wallet master key when the wallet is encrypted; newRec is set when the record must be written. */
@@ -50,6 +52,18 @@ bool NyxIdAcceptReset(const std::string& addr, const std::string& resetHashHex, 
 void NyxSessOnPrivate(const std::string& addrTo, const std::vector<uint8_t>& body);
 bool NyxSessSend(const std::string& from, const std::string& to, const std::string& text, json_spirit::Object& out,
                  std::string& sError);
+/** Sends an IPFS attachment record (envelope flag NYX_ENV_FILE). */
+bool NyxSessSendAttachment(const std::string& from, const std::string& to, const IpfsAttachRecord& r,
+                           json_spirit::Object& out, std::string& sError);
+/** Record of the session message logicalIdHex (sent or received) for addr. */
+bool NyxSessAttachment(const std::string& addr, const std::string& logicalIdHex, IpfsAttachRecord& r,
+                       std::string& sError);
+/** Encrypts path, uploads the ciphertext to IPFS and sends the record to to; ctrl may be NULL. */
+bool NyxFileSend(const std::string& from, const std::string& to, const std::string& path, const std::string& mime,
+                 ipfs::http::TransferControl* ctrl, json_spirit::Object& out, std::string& sError);
+/** Fetches, verifies and decrypts the attachment of a session message to dest (file or directory). */
+bool NyxFileFetch(const std::string& addr, const std::string& logicalIdHex, const std::string& dest,
+                  ipfs::http::TransferControl* ctrl, json_spirit::Object& out, std::string& sError);
 bool NyxSessList(const std::string& addr, json_spirit::Array& out, std::string& sError);
 bool NyxSessMessages(const std::string& addr, const std::string& peer, json_spirit::Array& out, std::string& sError);
 /** Session, seen-handshake and OPK commits are synced before anything is sent. */
