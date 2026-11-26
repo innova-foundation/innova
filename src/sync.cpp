@@ -18,6 +18,41 @@
 #endif
 #endif
 
+int LockOrderRank(const std::string& strName)
+{
+    std::string n = strName;
+    size_t pos = n.find_last_of(".>");
+    if (pos != std::string::npos)
+        n = n.substr(pos + 1);
+    if (n == "cs_main") return 10;
+    if (n == "cs_wallet") return 20;
+    if (n == "cs_shielded") return 30;
+    if (n == "cs_smsg") return 40;
+    if (n == "cs_vNodes") return 50;
+    if (n == "cs_vSend") return 60;
+    return 0;
+}
+
+bool LockOrderViolation(const std::vector<std::string>& vHeld, const std::string& strNext, std::string* pstrWhy)
+{
+    int nNext = LockOrderRank(strNext);
+    if (nNext == 0)
+        return false;
+    for (size_t i = 0; i < vHeld.size(); i++)
+    {
+        int nHeld = LockOrderRank(vHeld[i]);
+        if (nHeld == LockOrderRank("cs_vSend"))
+            continue;
+        if (nHeld > nNext)
+        {
+            if (pstrWhy)
+                *pstrWhy = strNext + " taken while holding " + vHeld[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 #ifdef DEBUG_LOCKCONTENTION
 void PrintLockContention(const char* pszName, const char* pszFile, int nLine)
 {
@@ -224,6 +259,17 @@ static void push_lock(void* c, const CLockLocation& locklocation, bool fTry)
 
     std::string strReport;
     if (!fTry) {
+        bool fRelock = false;
+        std::vector<std::string> vHeld;
+        for (size_t i = 0; i + 1 < (*lockstack).size(); i++)
+        {
+            if ((*lockstack)[i].first == c)
+                fRelock = true;
+            vHeld.push_back((*lockstack)[i].second.MutexName());
+        }
+        std::string strWhy;
+        if (!fRelock && LockOrderViolation(vHeld, locklocation.MutexName(), &strWhy))
+            strReport = "LOCK ORDER VIOLATION: " + strWhy + " at " + locklocation.ToString() + "\n";
         BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)& i, (*lockstack)) {
             if (i.first == c) break;
 
@@ -235,7 +281,7 @@ static void push_lock(void* c, const CLockLocation& locklocation, bool fTry)
             std::pair<void*, void*> p2 = std::make_pair(c, i.first);
             if (lockorders.count(p2))
             {
-                strReport = potential_deadlock_detected(p1, lockorders[p2], lockorders[p1]);
+                strReport += potential_deadlock_detected(p1, lockorders[p2], lockorders[p1]);
                 break;
             }
         }
@@ -308,6 +354,23 @@ void AssertLockHeldInternal(const char *pszName, const char* pszFile, int nLine,
             pszName, pszFile, nLine, LocksHeld().c_str());
     if (GetBoolArg("-lockassertfatal", false))
         abort();
+}
+
+void AssertLockNotHeldInternal(const char *pszName, const char* pszFile, int nLine, void *cs)
+{
+    if (lockstack.get() == NULL)
+        return;
+    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, *lockstack)
+    {
+        if (i.first != cs)
+            continue;
+        printf("LOCKASSERT: lock %s held in %s:%i; locks held:\n%s\n",
+               pszName, pszFile, nLine, LocksHeld().c_str());
+        fprintf(stderr, "LOCKASSERT: lock %s held in %s:%i\n", pszName, pszFile, nLine);
+        if (GetBoolArg("-lockassertfatal", false))
+            abort();
+        return;
+    }
 }
 
 #endif /* DEBUG_LOCKORDER */

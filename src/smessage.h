@@ -415,6 +415,7 @@ std::string fsReadable(uint64_t nBytes);
 
 
 int SecureMsgBuildBucketSet();
+void SecureMsgBucketTick(int64_t now);
 int SecureMsgAddWalletAddresses();
 
 int SecureMsgReadIni();
