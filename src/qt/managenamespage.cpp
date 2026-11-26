@@ -742,24 +742,6 @@ void ManageNamesPage::on_txTypeSelector_currentTextChanged(const QString &txType
     return;
 }
 
-void ManageNamesPage::on_cbMyNames_stateChanged(int arg1)
-{
-    model->fMyNames = true;
-    model->update(true);
-}
-
-void ManageNamesPage::on_cbOtherNames_stateChanged(int arg1)
-{
-    model->fOtherNames = true;
-    model->update(true);
-}
-
-void ManageNamesPage::on_cbExpired_stateChanged(int arg1)
-{
-    model->fExpired = true;
-    model->update(true);
-}
-
 void ManageNamesPage::on_importValueButton_clicked()
 {
     if (ui->registerValue->isEnabled() == false)
