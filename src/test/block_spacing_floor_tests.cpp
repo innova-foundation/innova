@@ -8,6 +8,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <stdio.h>
 #include <string>
@@ -118,21 +119,43 @@ bool GrindHeader(CBlock* pblock)
     return true;
 }
 
-// Mine nBlocks, advancing the mock clock nStep seconds before each, so timestamps
-// strictly increase and the median leg does not decide the arms below.
+// The highest timestamp in the median window ending at pindex.
+int64_t MaxTimeInMedianWindow(const CBlockIndex* pindex)
+{
+    int64_t nMax = 0;
+    const CBlockIndex* p = pindex;
+    for (int i = 0; i < CBlockIndex::nMedianTimeSpan && p != NULL; i++, p = p->pprev)
+        if (p->GetBlockTime() > nMax)
+            nMax = p->GetBlockTime();
+    return nMax;
+}
+
+// Mine nBlocks nStep seconds apart, starting above both the clock and every
+// timestamp in the tip's median window, so the median leg does not decide the
+// arms below whatever earlier suites left on the shared chain. Keep nStep small:
+// the tip must stay inside the merge-set future drift for the suites after this.
 bool MineSpacedBlocks(int nBlocks, int nStep)
 {
+    CBlockIndex* pindexTip = BestIndex();
+    if (pindexTip == NULL)
+        return false;
+    int64_t nWhen = std::max(GetTime(), MaxTimeInMedianWindow(pindexTip));
     unsigned int nExtraNonce = 0;
     for (int i = 0; i < nBlocks; i++)
     {
-        SetMockTime(GetTime() + nStep);
+        nWhen += nStep;
+        SetMockTime(nWhen);
         CBlockIndex* pindexPrev = BestIndex();
         if (pindexPrev == NULL)
             return false;
         std::unique_ptr<CBlock> pblock(CreateNewBlock(pwalletMain));
         if (pblock.get() == NULL)
             return false;
+        pblock->nTime = (unsigned int)nWhen;
+        pblock->vtx[0].nTime = pblock->nTime;
         IncrementExtraNonce(pblock.get(), pindexPrev, nExtraNonce);
+        if ((int64_t)pblock->nTime != nWhen)
+            return false;
         if (!GrindHeader(pblock.get()))
             return false;
         if (!ProcessBlock(NULL, pblock.get()))
@@ -189,17 +212,6 @@ Offer OfferBlockAt(int64_t nWhen)
     return r;
 }
 
-// The highest timestamp in the median window ending at pindex.
-int64_t MaxTimeInMedianWindow(const CBlockIndex* pindex)
-{
-    int64_t nMax = 0;
-    const CBlockIndex* p = pindex;
-    for (int i = 0; i < CBlockIndex::nMedianTimeSpan && p != NULL; i++, p = p->pprev)
-        if (p->GetBlockTime() > nMax)
-            nMax = p->GetBlockTime();
-    return nMax;
-}
-
 } // namespace
 
 // No monotonicity rule: a block carrying exactly its parent's timestamp is valid.
@@ -213,7 +225,7 @@ BOOST_AUTO_TEST_CASE(a_block_may_carry_its_parents_timestamp)
 
     // Strictly increasing timestamps, so the parent's median-time-past is well
     // below its own time and cannot be what decides either arm.
-    BOOST_REQUIRE_MESSAGE(MineSpacedBlocks(CBlockIndex::nMedianTimeSpan + 1, 10),
+    BOOST_REQUIRE_MESSAGE(MineSpacedBlocks(CBlockIndex::nMedianTimeSpan + 1, 1),
                           "could not build the spaced fixture");
 
     const CBlockIndex* pindexParent = BestIndex();
@@ -253,7 +265,7 @@ BOOST_AUTO_TEST_CASE(six_blocks_may_share_a_timestamp_and_the_seventh_may_not)
     DetachedWalletGuard walletGuard;
     MockClockGuard clockGuard;
 
-    BOOST_REQUIRE_MESSAGE(MineSpacedBlocks(CBlockIndex::nMedianTimeSpan + 1, 10),
+    BOOST_REQUIRE_MESSAGE(MineSpacedBlocks(CBlockIndex::nMedianTimeSpan + 1, 1),
                           "could not build the spaced fixture");
 
     // One second past everything the median window can see, so the run starts
