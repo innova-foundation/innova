@@ -581,6 +581,7 @@ set(INNOVA_CXX_SOURCES
     src/qt/clientmodel.cpp
     src/qt/guiutil.cpp
     src/qt/uriutil.cpp
+    src/qt/safetext.cpp
     src/qt/stakinguipolicy.cpp
     src/qt/privacyuipolicy.cpp
     src/qt/transactionrecord.cpp
@@ -888,6 +889,7 @@ set(INNOVA_HEADERS
     src/qt/plugins/mrichtexteditor/mrichtextedit.h
     src/qt/qvalidatedtextedit.h
     src/qt/uriutil.h
+    src/qt/safetext.h
     src/qt/stakinguipolicy.h
     src/qt/privacyuipolicy.h
     src/qt/qrcodedialog.h

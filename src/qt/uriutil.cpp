@@ -1,12 +1,15 @@
 #include "uriutil.h"
 
 #include "bitcoinunits.h"
+#include "safetext.h"
 
 #include <QUrl>
 #include <QUrlQuery>
 
 namespace URIUtil
 {
+
+static const int MAX_LABEL_CHARS = 256;
 
 bool Parse(const QUrl& uri, Recipient* out)
 {
@@ -17,7 +20,7 @@ bool Parse(const QUrl& uri, Recipient* out)
     recipient.address = uri.path();
 
     const QUrlQuery query(uri);
-    const QList<QPair<QString, QString> > items = query.queryItems();
+    const QList<QPair<QString, QString> > items = query.queryItems(QUrl::FullyDecoded);
     for (const QPair<QString, QString>& item : items)
     {
         QString key = item.first;
@@ -30,7 +33,9 @@ bool Parse(const QUrl& uri, Recipient* out)
 
         if (key == QStringLiteral("label"))
         {
-            recipient.label = item.second;
+            if (item.second.size() > MAX_LABEL_CHARS)
+                return false;
+            recipient.label = SafeText::OneLine(item.second);
             required = false;
         }
         else if (key == QStringLiteral("amount"))
@@ -38,6 +43,8 @@ bool Parse(const QUrl& uri, Recipient* out)
             if (!item.second.isEmpty() &&
                 !BitcoinUnits::parse(BitcoinUnits::BTC, item.second,
                                      &recipient.amount))
+                return false;
+            if (recipient.amount < 0)
                 return false;
             required = false;
         }

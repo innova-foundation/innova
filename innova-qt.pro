@@ -558,6 +558,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/qt/plugins/mrichtexteditor/mrichtextedit.h \
     src/qt/qvalidatedtextedit.h \
     src/qt/uriutil.h \
+    src/qt/safetext.h \
     src/qt/stakinguipolicy.h \
     src/qt/privacyuipolicy.h
 
@@ -647,6 +648,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/qt/clientmodel.cpp \
     src/qt/guiutil.cpp \
     src/qt/uriutil.cpp \
+    src/qt/safetext.cpp \
     src/qt/stakinguipolicy.cpp \
     src/qt/privacyuipolicy.cpp \
     src/qt/transactionrecord.cpp \

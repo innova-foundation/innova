@@ -1,4 +1,5 @@
 #include "privacypage.h"
+#include "guiutil.h"
 
 #include "bitcoinunits.h"
 #include "disclosuremaskwidget.h"
@@ -461,8 +462,8 @@ void PrivacyPage::onSendClicked()
     }
 
     const int nMask = maskWidget->mask();
-    const QMessageBox::StandardButton reply = QMessageBox::question(
-        this, tr("Confirm payment"),
+    const QMessageBox::StandardButton reply = GUIUtil::plainMessage(
+        this, QMessageBox::Question, tr("Confirm payment"),
         tr("Send %1 INN to %2?\n\n%3")
             .arg(amount)
             .arg(to)

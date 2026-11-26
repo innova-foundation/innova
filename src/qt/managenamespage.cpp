@@ -13,6 +13,8 @@
 #include "ui_interface.h"
 #include "iv5rpcbridge.h"
 
+#include <boost/filesystem.hpp>
+
 #include <QSortFilterProxyModel>
 #include <QMessageBox>
 #include <QMenu>
@@ -253,13 +255,26 @@ void ManageNamesPage::updateNames()
     int nexpire = 0;
 
     vector<unsigned char> vchNameUniq;
-    CNameDB dbName("r");
     int nMax = 500;
     NameTxInfo nti;
     vector<pair<vector<unsigned char>, pair<CNameIndex,int> > > nameScan;
 
-    if (!dbName.ScanNames(vchNameUniq, nMax, nameScan))
-        throw JSONRPCError(RPC_WALLET_ERROR, "scan failed");
+    // A fresh datadir has no name index until the first name tx connects.
+    bool fScanned = false;
+    if (boost::filesystem::exists(GetDataDir() / "innovanamesindex.dat"))
+    {
+        try {
+            CNameDB dbName("r");
+            fScanned = dbName.ScanNames(vchNameUniq, nMax, nameScan);
+        } catch (const std::exception&) {}
+    }
+    if (!fScanned)
+    {
+        ui->tableWidget->setUpdatesEnabled(true);
+        ui->tableWidget->setSortingEnabled(true);
+        ui->countLabel->setText(tr("No names"));
+        return;
+    }
 
     pair<vector<unsigned char>, pair<CNameIndex,int> > pairScan;
 
@@ -742,24 +757,6 @@ void ManageNamesPage::on_txTypeSelector_currentTextChanged(const QString &txType
     return;
 }
 
-void ManageNamesPage::on_cbMyNames_stateChanged(int arg1)
-{
-    model->fMyNames = true;
-    model->update(true);
-}
-
-void ManageNamesPage::on_cbOtherNames_stateChanged(int arg1)
-{
-    model->fOtherNames = true;
-    model->update(true);
-}
-
-void ManageNamesPage::on_cbExpired_stateChanged(int arg1)
-{
-    model->fExpired = true;
-    model->update(true);
-}
-
 void ManageNamesPage::on_importValueButton_clicked()
 {
     if (ui->registerValue->isEnabled() == false)
@@ -945,7 +942,7 @@ void ManageNamesPage::onClassifySelectedName()
     Iv5Rpc::CallAsync(this, "name_resolve", params, [this, name](const Iv5Rpc::CallReply& r) {
         if (!r.fOk)
         {
-            QMessageBox::critical(this, tr("Rendezvous"), r.error);
+            GUIUtil::plainMessage(this, QMessageBox::Critical, tr("Rendezvous"), r.error);
             return;
         }
         QString kind, host, port, value, sealed, ipfs, opened;
@@ -957,13 +954,13 @@ void ManageNamesPage::onClassifySelectedName()
             : tr("Sealed (%1), opened by this wallet.\n\n").arg(sealed);
         if (kind.startsWith("sealed"))
         {
-            QMessageBox::information(this, tr("Resolve"),
+            GUIUtil::plainMessage(this, QMessageBox::Information, tr("Resolve"),
                 tr("%1 holds a sealed value this wallet cannot open.").arg(name));
             return;
         }
         if (kind != "rendezvous")
         {
-            QMessageBox::information(this, tr("Resolve"),
+            GUIUtil::plainMessage(this, QMessageBox::Information, tr("Resolve"),
                 sealNote + tr("%1 holds a conventional record:\n\n%2").arg(name, value));
             return;
         }
@@ -971,14 +968,14 @@ void ManageNamesPage::onClassifySelectedName()
         {
             Iv5Rpc::ReadField(r.result, "host", host);
             Iv5Rpc::ReadField(r.result, "port", port);
-            QMessageBox::information(this, tr("Resolve"),
+            GUIUtil::plainMessage(this, QMessageBox::Information, tr("Resolve"),
                 sealNote + tr("%1: IPFS %2%3").arg(name, ipfs,
                     host.isEmpty() ? QString() : tr("\nOnion: %1:%2").arg(host, port)));
             return;
         }
         Iv5Rpc::ReadField(r.result, "host", host);
         Iv5Rpc::ReadField(r.result, "port", port);
-        QMessageBox::information(this, tr("Rendezvous"),
+        GUIUtil::plainMessage(this, QMessageBox::Information, tr("Rendezvous"),
             tr("%1 resolves to a Tor rendezvous service.\n\nHost: %2\nPort: %3\n\n"
                "No address is reported: the service is reached by hostname, so this "
                "node never learns one.").arg(name, host, port));

@@ -45,4 +45,13 @@ BOOST_AUTO_TEST_CASE(grouping)
     BOOST_CHECK(!NyxGroupsWith("", 1000, 1, "", 1000, 1));
 }
 
+BOOST_AUTO_TEST_CASE(strip_bidi)
+{
+    BOOST_CHECK_EQUAL(NyxStripBidi("invoice\xE2\x80\xAEgpj.exe"), "invoicegpj.exe");
+    BOOST_CHECK_EQUAL(NyxStripBidi("a\xE2\x81\xA6" "b\xE2\x81\xA9" "c\xE2\x80\x8F" "d\xD8\x9C"), "abcd");
+    BOOST_CHECK_EQUAL(NyxStripBidi("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xC3\xA9 \xE2\x80\xA6"),
+                      "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xC3\xA9 \xE2\x80\xA6");
+    BOOST_CHECK_EQUAL(NyxStripBidi("\xE2\x80"), "\xE2\x80");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

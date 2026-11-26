@@ -50,6 +50,7 @@
 #include "stakingpage.h"
 #include "privacypage.h"
 #include "chatwidget.h"
+#include "nyxv2dialog.h"
 #include "managenamespage.h"
 #include "init.h"
 #include "bootstrap.h"
@@ -69,6 +70,7 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QToolBar>
+#include <QPainter>
 #include <QStatusBar>
 #include <QLabel>
 #include <QLineEdit>
@@ -90,6 +92,10 @@
 #include <QStyle>
 #include <QStyleFactory>
 #include <QTextStream>
+#include <QDir>
+#include <QFile>
+#include <QElapsedTimer>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QTextDocument>
 #include <QGraphicsScene>
@@ -160,6 +166,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     aboutQtAction(0),
     blockingDialog(0),
     mainToolbar(0),
+    secondaryToolbar(0),
     mainIconAction(0),
     trayIcon(0),
     notificator(0),
@@ -383,10 +390,16 @@ BitcoinGUI::~BitcoinGUI()
 #endif
 }
 
+static bool fLightStatus = false;
+
 void BitcoinGUI::applyTheme()
 {
     QSettings settings;
-    bool fDark = settings.value("fDarkTheme", true).toBool();
+    applyTheme(settings.value("fDarkTheme", true).toBool());
+}
+
+void BitcoinGUI::applyTheme(bool fDark)
+{
     // Fusion base style so the modern QSS renders consistently across platforms.
     QApplication::setStyle(QStyleFactory::create("Fusion"));
     // Match the palette to the QSS so widgets styled with palette() follow the theme.
@@ -407,6 +420,70 @@ void BitcoinGUI::applyTheme()
     pal.setColor(QPalette::Dark, QColor(fDark ? "#8b929e" : "#8a919c"));
     qApp->setPalette(pal);
     qApp->setStyleSheet(QString::fromUtf8(fDark ? MODERN_DARK_QSS : MODERN_LIGHT_QSS));
+    fLightStatus = !fDark;
+    tintSidebarIcons(fDark);
+    if (clientModel)
+    {
+        setNumConnections(clientModel->getNumConnections());
+        setNumBlocks(clientModel->getNumBlocks(), clientModel->getNumBlocksOfPeers());
+    }
+}
+
+static bool iconIsLight(const QIcon& icon)
+{
+    QImage img = icon.pixmap(32, 32).toImage().convertToFormat(QImage::Format_ARGB32);
+    qint64 sum = 0, n = 0;
+    for (int y = 0; y < img.height(); ++y)
+        for (int x = 0; x < img.width(); ++x) {
+            QRgb c = img.pixel(x, y);
+            if (qAlpha(c) < 128) continue;
+            sum += qGray(c);
+            ++n;
+        }
+    return n > 0 && sum / n > 190;
+}
+
+// Light status icons are darkened on the light theme.
+static QPixmap StatusPixmap(const QIcon& icon)
+{
+    QPixmap pm = icon.pixmap(STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE);
+    if (!fLightStatus || !iconIsLight(icon))
+        return pm;
+    QPainter p(&pm);
+    p.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    p.fillRect(pm.rect(), QColor("#4a5260"));
+    p.end();
+    return pm;
+}
+
+// Toolbar icons drawn light for the dark theme are darkened on light.
+void BitcoinGUI::tintSidebarIcons(bool fDark)
+{
+    if (!mainToolbar || !secondaryToolbar)
+        return;
+    QList<QAction*> acts = mainToolbar->actions() + secondaryToolbar->actions();
+    foreach (QAction *a, acts) {
+        if (a == mainIconAction)
+            continue;
+        QVariant orig = a->property("baseIcon");
+        if (!orig.isValid()) {
+            if (a->icon().isNull() || !iconIsLight(a->icon()))
+                continue;
+            a->setProperty("baseIcon", QVariant::fromValue(a->icon()));
+            orig = a->property("baseIcon");
+        }
+        QIcon base = orig.value<QIcon>();
+        if (fDark) {
+            a->setIcon(base);
+            continue;
+        }
+        QPixmap pm = base.pixmap(64, 64);
+        QPainter p(&pm);
+        p.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        p.fillRect(pm.rect(), QColor("#4a5260"));
+        p.end();
+        a->setIcon(QIcon(pm));
+    }
 }
 
 void BitcoinGUI::toggleTheme()
@@ -777,6 +854,7 @@ void BitcoinGUI::createToolBars()
     removeToolBar(secondaryToolbar);
     addToolBar(Qt::BottomToolBarArea, secondaryToolbar);
     secondaryToolbar->show();
+    tintSidebarIcons(QSettings().value("fDarkTheme", true).toBool());
 
     connect(mainToolbar,      SIGNAL(orientationChanged(Qt::Orientation)), this, SLOT(mainToolbarOrientation(Qt::Orientation)));
     connect(secondaryToolbar, SIGNAL(orientationChanged(Qt::Orientation)), this, SLOT(secondaryToolbarOrientation(Qt::Orientation)));
@@ -795,6 +873,9 @@ void BitcoinGUI::checkTOU()
     }
 
     // A stop that arrives before the dialog opens must not open it.
+    // Automated runs only; never skipped by default.
+    if (GetBoolArg("-guiskipterms", false) || mapArgs.count("-guirender"))
+        return;
     if(!agreed_to_tou && !ShutdownRequested()){
         printf("First run: showing the terms-of-use dialog\n");
         TermsOfUse dlg(this);
@@ -983,12 +1064,12 @@ void BitcoinGUI::setNumConnections(int count)
     case 7: case 8: case 9: icon = ":/icons/connect_3"; break;
     default: icon = ":/icons/connect_4"; break;
     }
-    labelConnectionsIcon->setPixmap(QIcon(icon).pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+    labelConnectionsIcon->setPixmap(StatusPixmap(QIcon(icon)));
     labelConnectionsIcon->setToolTip(tr("%n active connection(s) to Innova network", "", count));
 
     if(fNativeTor)
     {
-        labelConnectTypeIcon->setPixmap(QIcon(":/icons/tor").pixmap(STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE));
+        labelConnectTypeIcon->setPixmap(StatusPixmap(QIcon(":/icons/tor")));
 
         string automatic_onion;
         fs::path const hostname_path = GetOnionHostnameFile();
@@ -1002,11 +1083,11 @@ void BitcoinGUI::setNumConnections(int count)
         onionauto = tr("Connected via the Tor Network - ") + QString::fromStdString(automatic_onion);
         labelConnectTypeIcon->setToolTip(onionauto);
     } else {
-        labelConnectTypeIcon->setPixmap(QIcon(":/icons/toroff").pixmap(STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE));
+        labelConnectTypeIcon->setPixmap(StatusPixmap(QIcon(":/icons/toroff")));
         labelConnectTypeIcon->setToolTip(tr("Not Connected via the Tor Network, Start Innova with the flag nativetor=1"));
     }
     if (fCNLock == true) {
-        labelCNLockIcon->setPixmap(QIcon(":/icons/cn").pixmap(STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE));
+        labelCNLockIcon->setPixmap(StatusPixmap(QIcon(":/icons/cn")));
     }
 }
 
@@ -1124,7 +1205,7 @@ void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
         tooltip = tr("Catching up...") + QString("<br>") + tooltip;
 
         if (GetTimeMicros() > nLastUpdateTime + 27000) { // 27ms per spinner frame = 1 sec per 'spin'
-            labelBlocksIcon->setPixmap(QIcon(QString(":/movies/res/movies/spinner-%1.png").arg(spinnerFrame, 3, 10, QChar('0'))).pixmap(STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE));
+            labelBlocksIcon->setPixmap(StatusPixmap(QIcon(QString(":/movies/res/movies/spinner-%1.png").arg(spinnerFrame, 3, 10, QChar('0')))));
             spinnerFrame = (spinnerFrame + 1) % 36;
             nLastUpdateTime = GetTimeMicros();
         }
@@ -1139,7 +1220,7 @@ void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
             progressBarLabel->setVisible(false);
 
             tooltip = tr("Up to date") + QString(".<br>") + tooltip;
-            labelBlocksIcon->setPixmap(QIcon(":/icons/synced").pixmap(STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE));
+            labelBlocksIcon->setPixmap(StatusPixmap(QIcon(":/icons/synced")));
             overviewPage->showOutOfSyncWarning(false);
             progressBar->setVisible(false);
             tooltip = tr("Downloaded %1 blocks of transaction history.").arg(count);
@@ -1716,12 +1797,12 @@ void BitcoinGUI::setEncryptionStatus(int status)
 		if (fWalletUnlockStakingOnly)
         {
 			labelEncryptionIcon->show();
-            labelEncryptionIcon->setPixmap(QIcon(":/icons/lock_staking").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+            labelEncryptionIcon->setPixmap(StatusPixmap(QIcon(":/icons/lock_staking")));
 			labelEncryptionIcon->setToolTip(tr("Wallet is <b>encrypted</b> and currently <b>unlocked for staking only</b>"));
         } else
         {
 			labelEncryptionIcon->show();
-			labelEncryptionIcon->setPixmap(QIcon(":/icons/lock_open").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+			labelEncryptionIcon->setPixmap(StatusPixmap(QIcon(":/icons/lock_open")));
 			labelEncryptionIcon->setToolTip(tr("Wallet is <b>encrypted</b> and currently <b>unlocked</b>"));
         };
 
@@ -1736,7 +1817,7 @@ void BitcoinGUI::setEncryptionStatus(int status)
         disconnect(labelEncryptionIcon, SIGNAL(clicked()),   lockWalletAction, SLOT(trigger()));
         connect   (labelEncryptionIcon, SIGNAL(clicked()), unlockWalletAction, SLOT(trigger()));
         labelEncryptionIcon->show();
-        labelEncryptionIcon->setPixmap(QIcon(":/icons/lock_closed").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+        labelEncryptionIcon->setPixmap(StatusPixmap(QIcon(":/icons/lock_closed")));
         labelEncryptionIcon->setToolTip(tr("Wallet is <b>encrypted</b> and currently <b>locked</b>"));
         encryptWalletAction->setChecked(true);
         changePassphraseAction->setEnabled(true);
@@ -2018,12 +2099,12 @@ void BitcoinGUI::updateStakingIcon()
                                       : tr("Waiting for the next epoch boundary to vote.");
         if (nEligible > 0)
         {
-            labelStakingIcon->setPixmap(QIcon(":/icons/staking_on").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+            labelStakingIcon->setPixmap(StatusPixmap(QIcon(":/icons/staking_on")));
             labelStakingIcon->setToolTip(tr("Voting on finality with a designated note (%1 eligible).<br>%2").arg(nEligible).arg(strVote));
         }
         else
         {
-            labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+            labelStakingIcon->setPixmap(StatusPixmap(QIcon(":/icons/staking_off")));
             if (nDesignated > 0 && nDelay > 0)
                 labelStakingIcon->setToolTip(tr("Not voting yet: voting note delay, %1 blocks remaining.").arg(nDelay));
             else
@@ -2058,7 +2139,7 @@ void BitcoinGUI::updateStakingIcon()
             text = tr("more than a year");
         }
 
-        labelStakingIcon->setPixmap(QIcon(":/icons/staking_on").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+        labelStakingIcon->setPixmap(StatusPixmap(QIcon(":/icons/staking_on")));
         if (nBestHeight >= FORK_HEIGHT_DAG)
         {
             const int nEpoch = GetEpochForHeight(nBestHeight);
@@ -2073,7 +2154,7 @@ void BitcoinGUI::updateStakingIcon()
     }
     else
     {
-        labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+        labelStakingIcon->setPixmap(StatusPixmap(QIcon(":/icons/staking_off")));
         if (!GetBoolArg("-staking", true))
             labelStakingIcon->setToolTip(tr("Not staking because staking is disabled"));
         else if (pwalletMain && pwalletMain->IsLocked())
@@ -2087,4 +2168,108 @@ void BitcoinGUI::updateStakingIcon()
         else
             labelStakingIcon->setToolTip(tr("Not staking"));
     }
+}
+
+namespace {
+void RenderSettle(int ms)
+{
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+}
+
+QString RenderSlug(QString s)
+{
+    s = s.toLower();
+    s.replace(QRegularExpression("[^a-z0-9]+"), "-");
+    return s.remove(QRegularExpression("^-+|-+$"));
+}
+}
+
+void BitcoinGUI::renderAll(const QString& dir)
+{
+    QDir().mkpath(dir);
+    QFile manifest(QDir(dir).filePath("manifest.txt"));
+    if (!manifest.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        return;
+    QTextStream out(&manifest);
+    int nShot = 0;
+    QString theme;
+    auto save = [&](QWidget* w, const QString& name) {
+        RenderSettle(250);
+        QString file = QString("%1-%2-%3.png").arg(nShot++, 3, 10, QChar('0')).arg(theme).arg(RenderSlug(name));
+        bool fOk = w->grab().save(QDir(dir).filePath(file));
+        out << file << "\t" << theme << "\t" << name << (fOk ? "" : "\tFAILED") << "\n";
+        out.flush();
+    };
+    auto tabs = [&](QWidget* root, QWidget* shot, const QString& base) {
+        for (QTabWidget* tw : root->findChildren<QTabWidget*>())
+        {
+            int nCur = tw->currentIndex();
+            for (int i = 0; i < tw->count(); ++i)
+            {
+                tw->setCurrentIndex(i);
+                save(shot, base + " / " + tw->tabText(i).remove('&'));
+            }
+            tw->setCurrentIndex(nCur);
+        }
+    };
+    auto dialog = [&](QDialog* d, const QString& name) {
+        d->setAttribute(Qt::WA_DontShowOnScreen, true);
+        d->show();
+        save(d, name);
+        tabs(d, d, name);
+        d->hide();
+    };
+
+    resize(1280, 800);
+    for (bool fDark : {false, true})
+    {
+        theme = fDark ? "dark" : "light";
+        applyTheme(fDark);
+        for (int i = 0; i < centralWidget->count(); ++i)
+        {
+            QWidget* page = centralWidget->widget(i);
+            centralWidget->setCurrentIndex(i);
+            QString name = page == transactionsPage ? "History" : page == mintingPage ? "Minting"
+                         : page == addressBookPage ? "Address book" : page == receiveCoinsPage ? "Receive"
+                         : page->objectName().isEmpty() ? page->metaObject()->className() : page->objectName();
+            if (page == chatWidget)
+            {
+                chatWidget->applyMessagingState(false);
+                save(this, "Nyx messenger off");
+                chatWidget->applyMessagingState(true);
+                save(this, "Nyx messenger on");
+                chatWidget->refreshMessagingEnabled();
+                continue;
+            }
+            save(this, name);
+            tabs(page, this, name);
+        }
+        centralWidget->setCurrentWidget(overviewPage);
+
+        { OptionsDialog d(this); if (clientModel) d.setModel(clientModel->getOptionsModel()); dialog(&d, "Settings"); }
+        { AboutDialog d(this); d.setModel(clientModel); dialog(&d, "About"); }
+        { NyxV2Dialog d(this); dialog(&d, "Nyx v2 sessions"); }
+        // No wallet model: the secret dialogs never load a phrase or key here.
+        { AskPassphraseDialog d(AskPassphraseDialog::Encrypt, this); dialog(&d, "Encrypt wallet"); }
+        { AskPassphraseDialog d(AskPassphraseDialog::Unlock, this); dialog(&d, "Unlock wallet"); }
+        { AskPassphraseDialog d(AskPassphraseDialog::ChangePass, this); dialog(&d, "Change passphrase"); }
+        { RecoveryPhraseDialog d(RecoveryPhraseDialog::ShowPhrase, this); dialog(&d, "Recovery phrase"); }
+        { RecoveryPhraseDialog d(RecoveryPhraseDialog::RestoreFromPhrase, this); dialog(&d, "Restore from phrase"); }
+        { Iv5SeedDialog d(this); dialog(&d, "Private wallet seed"); }
+        if (rpcConsole)
+        {
+            rpcConsole->setAttribute(Qt::WA_DontShowOnScreen, true);
+            rpcConsole->show();
+            save(rpcConsole, "Console");
+            tabs(rpcConsole, rpcConsole, "Console");
+            rpcConsole->hide();
+        }
+        if (signVerifyMessageDialog)
+            dialog(signVerifyMessageDialog, "Sign verify message");
+    }
+    applyTheme();
+    out << "# " << nShot << " images\n";
 }

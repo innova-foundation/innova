@@ -1,6 +1,7 @@
 #include "nametablemodel.h"
 
 #include "guiutil.h"
+#include "safetext.h"
 #include "walletmodel.h"
 #include "guiconstants.h"
 #include "iv5rpcbridge.h"
@@ -290,9 +291,9 @@ QVariant NameTableModel::data(const QModelIndex &index, int role) const
         switch (index.column())
         {
         case Name:
-            return rec->name;
+            return role == Qt::DisplayRole ? SafeText::OneLine(rec->name) : rec->name;
         case Value:
-            return rec->value;
+            return role == Qt::DisplayRole ? SafeText::OneLine(rec->value) : rec->value;
         case Address:
             return rec->address;
         case ExpiresIn:
