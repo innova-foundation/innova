@@ -680,6 +680,7 @@ public:
      *  ones once from the current colouring and persists them in one batch. */
     bool LoadAnchorRecords(CTxDB& txdb);
     bool MigrateAnchorRecords(CTxDB& txdb);
+    bool FlushUnwrittenAnchorRecords(CTxDB& txdb);
     bool GetAnchorRecord(const uint256& hash, CDAGAnchorRecord& recOut) const;
     // Selected parent from the anchor record or, before the record is written, the anchor state.
     bool GetAnchorSelectedParent(const uint256& hash, uint256& hashOut) const;
@@ -745,6 +746,8 @@ private:
 
     // Immutable per-anchor colouring results; the cache above is rebuilt from these.
     mutable std::map<uint256, CDAGAnchorRecord> mapAnchorRecords;
+    // Records built for an ancestor after its own links were written; flushed by the next write.
+    mutable std::set<uint256> setUnwrittenAnchorRecords;
     // Frontier seeding is only for the one-time record build and anchors below the floor.
     bool fAllowFrontierSeed;
 
@@ -809,7 +812,7 @@ private:
         const uint256& hashAnchor,
         const CDAGKnightAnchorState& state) const;
     bool LoadAnchorState(const uint256& hashAnchor, CDAGKnightAnchorState& stateOut,
-                         std::string& strError) const;
+                         std::string& strError, uint256* pMissing = NULL) const;
     void RecordFromState(const uint256& hashAnchor, const CDAGKnightAnchorState& state,
                          int nHeight, CDAGAnchorRecord& recOut) const;
     int GetAnchorStateFloor() const;
