@@ -1647,12 +1647,29 @@ public:
         sigdata_type k(hash, vchSig, pubKey);
         setValid.insert(k);
     }
+
+    void Clear()
+    {
+        boost::unique_lock<boost::shared_mutex> lock(cs_sigcache);
+        setValid.clear();
+    }
 };
+
+static CSignatureCache& SignatureCache()
+{
+    static CSignatureCache signatureCache;
+    return signatureCache;
+}
+
+void ClearSignatureCache()
+{
+    SignatureCache().Clear();
+}
 
 bool CheckSig(vector<unsigned char> vchSig, const vector<unsigned char> &vchPubKey, const CScript &scriptCode,
               const CTransaction& txTo, unsigned int nIn, int nHashType, int flags)
 {
-    static CSignatureCache signatureCache;
+    CSignatureCache& signatureCache = SignatureCache();
 
     CPubKey pubkey(vchPubKey);
     if (!pubkey.IsValid())
@@ -1694,10 +1711,9 @@ bool CheckSig(vector<unsigned char> vchSig, const vector<unsigned char> &vchPubK
 //
 bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, vector<vector<unsigned char> >& vSolutionsRet)
 {
-    // Templates
-    static multimap<txnouttype, CScript> mTemplates;
-    if (mTemplates.empty())
-    {
+    // Built once; callers run concurrently.
+    static const multimap<txnouttype, CScript> mTemplates = []() {
+        multimap<txnouttype, CScript> mTemplates;
         // Standard tx, sender provides pubkey, receiver adds signature
         mTemplates.insert(make_pair(TX_PUBKEY, CScript() << OP_PUBKEY << OP_CHECKSIG));
 
@@ -1711,7 +1727,8 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, vector<vector<unsi
         mTemplates.insert(make_pair(TX_NULL_DATA, CScript() << OP_RETURN));
         mTemplates.insert(make_pair(TX_NULL_DATA, CScript() << OP_RETURN << OP_SMALLDATA));
         mTemplates.insert(make_pair(TX_NULL_DATA, CScript() << OP_RETURN << OP_SMALLDATA << OP_RETURN << OP_SMALLDATA));
-    }
+        return mTemplates;
+    }();
 
     // Shortcut for pay-to-script-hash, which are more constrained than the other types:
     // it is always OP_HASH160 20 [20 byte hash] OP_EQUAL
