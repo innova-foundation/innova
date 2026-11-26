@@ -5,6 +5,7 @@
 #ifndef BITCOIN_NET_H
 #define BITCOIN_NET_H
 
+#include <atomic>
 #include <deque>
 #include <boost/array.hpp>
 #include <boost/foreach.hpp>
@@ -469,6 +470,8 @@ public:
     std::vector<uint256> getBlocksHash;
     uint256 hashLastGetBlocksEnd;
     int64_t nLastGetBlocksTime;
+    int64_t nLastOrphanGetBlocksTime;
+    int64_t nLastStallRecovery;
     int nChainHeight;
     int nBestKnownHeight;
     uint256 hashBestKnownBlock;
@@ -510,6 +513,9 @@ public:
 
     std::set<uint256> setBlocksInFlight;
     std::map<uint256, int64_t> mapBlockInFlightSince;
+    // Summary of the two request maps, written by the owning thread and read without its lock.
+    std::atomic<int64_t> nInFlightNewest{0};
+    std::atomic<bool> fAskForPending{false};
 
     // Header-linked run from an indexed block toward this peer's orphan gap,
     // oldest first, and the next entry to request. Requested one in-flight
@@ -616,6 +622,8 @@ public:
         pindexLastGetBlocksBegin = 0;
         hashLastGetBlocksEnd = 0;
         nLastGetBlocksTime = 0;
+        nLastOrphanGetBlocksTime = 0;
+        nLastStallRecovery = 0;
         nChainHeight = -1;
         nBestKnownHeight = -1;
         hashBestKnownBlock = 0;
@@ -826,6 +834,24 @@ public:
             nRequestTime = std::max(nRequestTime + 10 * 1000000, nNow);
         }
         mapAskFor.insert(std::make_pair(nRequestTime, inv));
+        PublishRequestState();
+    }
+
+    void PublishRequestState()
+    {
+        int64_t nNewest = 0;
+        for (std::map<uint256, int64_t>::const_iterator it = mapBlockInFlightSince.begin(); it != mapBlockInFlightSince.end(); ++it)
+            nNewest = std::max(nNewest, it->second);
+        nInFlightNewest.store(nNewest, std::memory_order_relaxed);
+        fAskForPending.store(!mapAskFor.empty(), std::memory_order_relaxed);
+    }
+
+    // Safe from any thread: reads only the published summary.
+    bool HasPublishedLiveRequest(int64_t nNow) const
+    {
+        const int64_t nNewest = nInFlightNewest.load(std::memory_order_relaxed);
+        return (nNewest > 0 && nNow - nNewest <= BlockInFlightTimeout()) ||
+               fAskForPending.load(std::memory_order_relaxed);
     }
 
 
@@ -1097,6 +1123,7 @@ template<typename T1, typename T2, typename T3, typename T4, typename T5, typena
     }
 
     void PushGetBlocks(CBlockIndex* pindexBegin, uint256 hashEnd);
+    void PushGetBlocksForOrphan(CBlockIndex* pindexBegin, uint256 hashEnd);
 
     void UpdateBestKnownBlock(int nHeight, const uint256& hashBlock)
     {
@@ -1160,12 +1187,14 @@ template<typename T1, typename T2, typename T3, typename T4, typename T5, typena
         ExpireBlockInFlight();
         setBlocksInFlight.insert(hashBlock);
         mapBlockInFlightSince[hashBlock] = GetTime();
+        PublishRequestState();
     }
 
     void ClearBlockInFlight(const uint256& hashBlock)
     {
         setBlocksInFlight.erase(hashBlock);
         mapBlockInFlightSince.erase(hashBlock);
+        PublishRequestState();
     }
 
     bool HeaderFetchActive() const
