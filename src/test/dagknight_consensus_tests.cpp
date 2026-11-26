@@ -15,6 +15,8 @@
 #include "../txdb.h"
 
 #include <algorithm>
+#include <chrono>
+#include <map>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -1856,6 +1858,33 @@ BOOST_AUTO_TEST_CASE(stale_tip_pruning_keeps_the_best_chain)
 }
 
 namespace {
+static const double DK_COST_REF_MS = 27;
+// Wall-clock bounds are set on a reference machine; a slower one gets proportionally more time.
+double MachineScale()
+{
+    static double s = 0;
+    if (s > 0)
+        return s;
+    double best = 1e18;
+    for (int k = 0; k < 5; k++)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::map<uint64_t, uint64_t> m;
+        uint64_t x = 88172645463325252ULL, acc = 0;
+        for (int i = 0; i < 200000; i++)
+        {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            m[x % 1000003] += i;
+        }
+        for (const auto& e : m) acc += e.second;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        best = std::min(best, ms + (acc == 1 ? 1 : 0));
+    }
+    s = std::max(1.0, best / DK_COST_REF_MS);
+    BOOST_TEST_MESSAGE("machine scale " << s << " (reference workload " << best << " ms)");
+    return s;
+}
+
 struct CostRow
 {
     double dCold = 0, dWarm = 0, dBlock = 0;
@@ -1878,6 +1907,11 @@ CostRow Cost(const CBlockIndex* pWant, F grow, int nGrow)
     }
     return r;
 }
+bool CostWithin(const CostRow& r)
+{
+    const double k = MachineScale();
+    return r.dBlock < 100 * k && r.dCold < 2000 * k;
+}
 } // namespace
 
 // Cost per block is bounded independently of the stale-leaf count: one-block stale leaves on the winning chain,
@@ -1893,7 +1927,7 @@ BOOST_AUTO_TEST_CASE(cost_stale_leaves_on_the_winning_chain)
         BOOST_TEST_MESSAGE("cost stale-on-winner " << n << ": cold " << r.dCold << " warm " << r.dWarm << " per block " << r.dBlock
                            << " ms, deep " << st.nDeepContests << " leaves " << st.nLeaves);
         BOOST_CHECK_EQUAL(st.nLeaves, n + 1);
-        BOOST_CHECK(r.dBlock < 100 && r.dCold < 2000);
+        BOOST_CHECK(CostWithin(r));
     }
 }
 
@@ -1937,7 +1971,7 @@ BOOST_AUTO_TEST_CASE(cost_stale_leaves_behind_a_thin_tall_side)
         const CDKVirtualStats st = GetDAGKnightVirtualStats();
         BOOST_TEST_MESSAGE("cost thin-tall " << n << ": cold " << r.dCold << " warm " << r.dWarm << " per block " << r.dBlock
                            << " ms, deep " << st.nDeepContests << " side work " << st.nSideWork);
-        BOOST_CHECK(r.dBlock < 100 && r.dCold < 2000);
+        BOOST_CHECK(CostWithin(r));
     }
 }
 
@@ -1957,7 +1991,7 @@ BOOST_AUTO_TEST_CASE(cost_stale_leaves_window_deep)
         const CDKVirtualStats st = GetDAGKnightVirtualStats();
         BOOST_TEST_MESSAGE("cost window-deep " << n << ": cold " << r.dCold << " warm " << r.dWarm << " per block " << r.dBlock
                            << " ms, deep " << st.nDeepContests << " cache " << DAGKnightSideWorkCacheSize());
-        BOOST_CHECK(r.dBlock < 100 && r.dCold < 2000);
+        BOOST_CHECK(CostWithin(r));
     }
 }
 
@@ -1980,7 +2014,7 @@ BOOST_AUTO_TEST_CASE(cost_many_long_sides)
         const CostRow r = Cost(d.vBlocks[tips[0]], [&]() { tips[0] = d.Add(tips[0], 92); d.Record(tips[0], {}); return d.vBlocks[tips[0]]; }, 4);
         BOOST_TEST_MESSAGE("cost long sides " << nSides << ": cold " << r.dCold << " warm " << r.dWarm << " per block " << r.dBlock
                            << " ms, cache " << DAGKnightSideWorkCacheSize());
-        BOOST_CHECK(r.dBlock < 100 && r.dCold < 2000);
+        BOOST_CHECK(CostWithin(r));
         BOOST_CHECK(DAGKnightSideWorkCacheSize() <= 2 * ((size_t)1 << 18));
     }
 }
