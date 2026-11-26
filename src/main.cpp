@@ -8640,7 +8640,7 @@ bool ScanPeersForCatchup(const std::vector<CNode*>& vPeers, int64_t nNow, int nH
         if (pnode->nLastBlockRecv > nFreshPeerLastBlockRecv)
             nFreshPeerLastBlockRecv = pnode->nLastBlockRecv;
         // A peer at the tip stops raising its height, so busy peers count without a fresh height.
-        if (pnode->HasLiveBlockInFlight(nNow) || !pnode->mapAskFor.empty())
+        if (pnode->HasPublishedLiveRequest(nNow))
             vBusy.push_back(pnode->nBestKnownHeight);
     }
     nFreshPeerHeight = LowerMedianPeerHeight(vFresh);
@@ -8649,6 +8649,31 @@ bool ScanPeersForCatchup(const std::vector<CNode*>& vPeers, int64_t nNow, int nH
         if (std::min(nBusyHeight, nKnownMedian) > nHeight + 2)
             return true;
     return false;
+}
+
+// Keyed on the sender's height alone, so a node near the tip parks a relayed block whatever
+// the initial-download flag reads.
+bool RelayedOrphanFromBehind(int nPeerHeight, int nHeight)
+{
+    return nPeerHeight > nHeight + (int)MAX_BLOCKS_IN_FLIGHT_PER_PEER;
+}
+
+bool IBDPeerDecision(bool fLatchedOut, int nHeight, int nFreshPeerHeight, int nLagTolerance,
+                     int nLatchLag, bool fActiveCatchup, bool fStale)
+{
+    // Out of initial download, only a large lag behind fresh peers puts the node back in.
+    if (fLatchedOut)
+        return nFreshPeerHeight > nHeight + nLatchLag;
+    return nFreshPeerHeight > nHeight + nLagTolerance || fActiveCatchup || fStale;
+}
+
+static std::atomic<bool> fIBDLatchedOut{false};
+static std::atomic<bool> fIBDLastAnswer{true};
+
+void ResetIBDLatch()
+{
+    fIBDLatchedOut = false;
+    fIBDLastAnswer = true;
 }
 
 bool IsInitialBlockDownload()
@@ -8667,27 +8692,27 @@ bool IsInitialBlockDownload()
     bool fActiveCatchup = false;
     {
         TRY_LOCK(cs_vNodes, lockNodes);
-        if (lockNodes)
-            fActiveCatchup = ScanPeersForCatchup(vNodes, nNow, nBestHeight, nFreshPeerHeight, nFreshPeerLastBlockRecv);
+        if (!lockNodes)
+            return fIBDLastAnswer;
+        fActiveCatchup = ScanPeersForCatchup(vNodes, nNow, nBestHeight, nFreshPeerHeight, nFreshPeerLastBlockRecv);
     }
 
     unsigned int nTargetSpacing = GetTargetSpacingForHeight(nBestHeight + 1);
     int nLagTolerance = (nTargetSpacing <= 1) ? (int)GetArg("-ibdheightlag", 8) : nCoinbaseMaturity * 2;
-    if (nFreshPeerHeight > nBestHeight + nLagTolerance)
-        return true;
-
-    if (fActiveCatchup)
-        return true;
+    int nLatchLag = std::max(nLagTolerance, (nTargetSpacing <= 1) ? (int)GetArg("-ibdlatchlag", 600) : nCoinbaseMaturity * 2);
 
     int64_t nLocalLastBlockRecv = nTimeBestReceived > 0 ? nTimeBestReceived : pindexBest->GetBlockTime();
     int64_t nStaleSeconds = (nTargetSpacing <= 1) ? GetArg("-ibdstaleseconds", 30) : 300;
-    if (nFreshPeerHeight > nBestHeight &&
-        nFreshPeerLastBlockRecv > nLocalLastBlockRecv + 2 &&
-        nNow - nLocalLastBlockRecv > nStaleSeconds)
-        return true;
+    const bool fStale = nFreshPeerHeight > nBestHeight &&
+                        nFreshPeerLastBlockRecv > nLocalLastBlockRecv + 2 &&
+                        nNow - nLocalLastBlockRecv > nStaleSeconds;
 
-    return false;
-
+    const bool fIBD = IBDPeerDecision(fIBDLatchedOut, nBestHeight, nFreshPeerHeight, nLagTolerance,
+                                      nLatchLag, fActiveCatchup, fStale);
+    // No fresh peer height yet is no evidence of being at the tip.
+    fIBDLatchedOut = !fIBD && (fIBDLatchedOut || nFreshPeerHeight >= 0);
+    fIBDLastAnswer = fIBD;
+    return fIBD;
 }
 
 void static InvalidChainFound(CBlockIndex* pindexNew)
@@ -20244,8 +20269,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         if (pfrom)
         {
             const int nPeerHeight = pfrom->nBestKnownHeight >= 0 ? pfrom->nBestKnownHeight : pfrom->nChainHeight;
-            const bool fBehind = IsInitialBlockDownload() ||
-                                 nPeerHeight > nBestHeight + (int)MAX_BLOCKS_IN_FLIGHT_PER_PEER;
+            const bool fBehind = RelayedOrphanFromBehind(nPeerHeight, nBestHeight);
             bool fAhead = false;
             // A gap block was asked for by hash and parks; its parent becomes the next gap.
             if (fBehind && !mapOrphanBlocks.count(pblock->hashPrevBlock) &&
@@ -20317,7 +20341,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
             // Ancestor requests go out even though the block is not held (see the DAG park site).
             if (pfrom)
             {
-                pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(pblock));
+                pfrom->PushGetBlocksForOrphan(pindexBest, GetOrphanRoot(pblock));
                 pfrom->AskFor(CInv(MSG_BLOCK, WantedByOrphan(pblock)));
             }
             ReAskForRefusedOrphan(pfrom, hash, nFootprint, owner,
@@ -20338,7 +20362,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         // Ask this guy to fill in what we're missing
         if (pfrom)
         {
-            pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(pblock2));
+            pfrom->PushGetBlocksForOrphan(pindexBest, GetOrphanRoot(pblock2));
 			//PushGetBlocks(pfrom, pindexBest, GetOrphanRoot(pblock2));
             // ppcoin: getblocks may not obtain the ancestor block rejected
             // earlier by duplicate-stake check so we ask for it again directly
@@ -22031,7 +22055,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (!fAlreadyHave)
                 pfrom->AskFor(inv);
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
-                pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash].pblock));
+                pfrom->PushGetBlocksForOrphan(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash].pblock));
 				//PushGetBlocks(pfrom, pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
             } else if (nInv == nLastBlock && !pfrom->HeaderFetchActive()) {
                 // In case we are on a very long side-chain, it is possible that we already have
@@ -23302,14 +23326,12 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         const bool fStalled = IsSyncStalled(fPeerAhead, fStaleBlockInFlight, nTimeSinceBlock,
                                             nNow - nTimeBestReceived);
 
-        static std::map<std::string, int64_t> mapLastStallRecovery;
-        bool fThrottle = (mapLastStallRecovery.count(pto->addrName) &&
-                          nNow - mapLastStallRecovery[pto->addrName] < 15);
+        bool fThrottle = pto->nLastStallRecovery > 0 && nNow - pto->nLastStallRecovery < 15;
 
         if (!fImporting && !fReindex && (fStalled || fWeAhead) &&
             nTimeSinceBlock > SYNC_STALL_WAIT && !fThrottle)
         {
-            mapLastStallRecovery[pto->addrName] = nNow;
+            pto->nLastStallRecovery = nNow;
             pto->nLastBlockRecv = nNow;
             // Only this peer's stale requests are released, and handed to another peer that is
             // ahead; other peers keep theirs. Records past the in-flight timeout belong to no
@@ -23371,7 +23393,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         {
             // Equal height on a different chain: ask for headers from this node's locator, with
             // the same throttle and in-flight gate as above.
-            mapLastStallRecovery[pto->addrName] = nNow;
+            pto->nLastStallRecovery = nNow;
             pto->PushGetHeaders(CBlockLocator(pBest), uint256(0));
             if (fDebug)
                 printf("Sync stall recovery: peer=%s ch=%d our=%d stall=%ds reason=peer-off-chain in_flight=0\n",
@@ -23572,6 +23594,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         // in-flight and notfound hashes are held off. Pool suppression and refusal deferral
         // still apply.
         const int64_t nTimeNow = GetTime();
+        std::unique_ptr<CTxDB> ptxdbPass;
         if (fGapGated)
         {
             for (unsigned int i = 0;
@@ -23587,11 +23610,12 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 bool fHave = false;
                 {
                     TRY_LOCK(cs_main, lockMain);
-                    if (lockMain)
-                    {
-                        CTxDB txdb("r");
-                        fHave = AlreadyHave(txdb, inv);
-                    }
+                    // Unchecked, a held block would be asked again; the next pass asks.
+                    if (!lockMain)
+                        break;
+                    if (!ptxdbPass)
+                        ptxdbPass.reset(new CTxDB("r"));
+                    fHave = AlreadyHave(*ptxdbPass, inv);
                 }
                 if (fHave)
                     continue;
@@ -23650,6 +23674,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         // resume next pass.
         size_t nDeferrals = 0;
         bool fScanCapped = false;
+        bool fLockMissed = false;
         const int64_t nScanFrom = fGapGated ? pto->nAskForScanFrom : 0;
         if (!fGapGated)
             pto->nAskForScanFrom = 0;
@@ -23693,11 +23718,15 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             }
             {
                 TRY_LOCK(cs_main, lockMain);
-                if (lockMain)
+                // The entry stays queued for the next pass rather than go out unchecked.
+                if (!lockMain)
                 {
-                    CTxDB txdb("r");
-                    fSkip = AlreadyHave(txdb, inv);
+                    fLockMissed = true;
+                    break;
                 }
+                if (!ptxdbPass)
+                    ptxdbPass.reset(new CTxDB("r"));
+                fSkip = AlreadyHave(*ptxdbPass, inv);
             }
             if (!fSkip)
             {
@@ -23718,7 +23747,11 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             }
             pto->mapAskFor.erase(itAsk++);
         }
-        if (fScanCapped)
+        if (fLockMissed)
+        {
+            pto->nAskForScanFrom = nScanFrom;
+        }
+        else if (fScanCapped)
         {
             // Resume at the first entry not reached; the cursor only moves forward.
             const int64_t nResume =

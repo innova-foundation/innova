@@ -95,6 +95,7 @@ void ReleaseRPCConnectionSlot();
 int RPCConnectionsOpen();
 
 void ThreadRPCServer(void* parg);
+void InterruptRPCConnections();
 int CommandLineRPC(int argc, char *argv[]);
 
 /** Convert parameter values for RPC call from strings to command-specific JSON objects. */

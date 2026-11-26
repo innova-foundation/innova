@@ -25,6 +25,7 @@
 #include <boost/filesystem/fstream.hpp>
 #include <boost/shared_ptr.hpp>
 #include <boost/version.hpp>
+#include <atomic>
 #include <list>
 #include <deque>
 #include <limits>
@@ -949,7 +950,22 @@ public:
     virtual std::iostream& stream() = 0;
     virtual std::string peer_address_to_string() const = 0;
     virtual void close() = 0;
+    // Callable from another thread: wakes a handler blocked reading this connection.
+    virtual void interrupt() = 0;
+    // Set while the handler waits for a request, so a reply in progress is not cut.
+    std::atomic<bool> fAwaitingRequest{false};
 };
+
+static CCriticalSection cs_rpcConnections;
+static std::set<AcceptedConnection*> setRPCConnections;
+
+void InterruptRPCConnections()
+{
+    LOCK(cs_rpcConnections);
+    for (AcceptedConnection* conn : setRPCConnections)
+        if (conn->fAwaitingRequest)
+            conn->interrupt();
+}
 
 template <typename Protocol>
 class AcceptedConnectionImpl : public AcceptedConnection
@@ -978,6 +994,11 @@ public:
     virtual void close()
     {
         _stream.close();
+    }
+
+    virtual void interrupt()
+    {
+        ::shutdown(sslStream.lowest_layer().native_handle(), 2);
     }
 
     typename Protocol::endpoint peer;
@@ -1382,12 +1403,20 @@ void ThreadRPCServer3(void* parg)
         vnThreadsRunning[THREAD_RPCHANDLER]++;
     }
     AcceptedConnection *conn = (AcceptedConnection *) parg;
+    {
+        LOCK(cs_rpcConnections);
+        setRPCConnections.insert(conn);
+    }
 
     bool fRun = true;
     while (true)
     {
         if (fShutdown || !fRun)
         {
+            {
+                LOCK(cs_rpcConnections);
+                setRPCConnections.erase(conn);
+            }
             conn->close();
             delete conn;
             {
@@ -1399,7 +1428,18 @@ void ThreadRPCServer3(void* parg)
         map<string, string> mapHeaders;
         string strRequest;
 
-        ReadHTTP(conn->stream(), mapHeaders, strRequest);
+        {
+            LOCK(cs_rpcConnections);
+            conn->fAwaitingRequest = true;
+        }
+        if (!fShutdown)
+            ReadHTTP(conn->stream(), mapHeaders, strRequest);
+        {
+            LOCK(cs_rpcConnections);
+            conn->fAwaitingRequest = false;
+        }
+        if (fShutdown)
+            continue;
 
         // Check authorization
         if (mapHeaders.count("authorization") == 0)
@@ -1541,6 +1581,10 @@ void ThreadRPCServer3(void* parg)
         }
     }
 
+    {
+        LOCK(cs_rpcConnections);
+        setRPCConnections.erase(conn);
+    }
     delete conn;
     {
         LOCK(cs_THREAD_RPCHANDLER);

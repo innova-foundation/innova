@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <thread>
 
 #ifndef WIN32
@@ -68,6 +69,7 @@ BOOST_AUTO_TEST_CASE(a_live_request_to_a_peer_ahead_is_catchup)
     const uint256 hash((uint64_t)0x1bd0002ull);
     peer.node.setBlocksInFlight.insert(hash);
     peer.node.mapBlockInFlightSince[hash] = nNow;
+    peer.node.PublishRequestState();
 
     std::vector<CNode*> vPeers(1, &peer.node);
     int nFresh = -1;
@@ -1174,5 +1176,177 @@ BOOST_FIXTURE_TEST_CASE(getdata_disk_read_releases_main_and_survives_index_remov
     BOOST_CHECK_EQUAL(ServingPayload<CInv>(peer.node, "notfound").size(), 1U);
 }
 #endif
+
+namespace {
+struct TipPeers
+{
+    std::vector<CNode*> vPeers;
+    bool fRegTestSaved, fTestNetSaved;
+    TipPeers() : fRegTestSaved(fRegTest), fTestNetSaved(fTestNet)
+    {
+        fRegTest = false;
+        fTestNet = true;
+        ResetIBDLatch();
+    }
+    CNode* Add(int nPort, int nHeight)
+    {
+        CNode* pnode = new CNode(INVALID_SOCKET, CAddress(CService("203.0.113.77", nPort)), "", false);
+        pnode->nVersion = PROTOCOL_VERSION;
+        pnode->nChainHeight = nHeight;
+        pnode->UpdateBestKnownBlock(nHeight, uint256(0));
+        vPeers.push_back(pnode);
+        LOCK(cs_vNodes);
+        vNodes.push_back(pnode);
+        return pnode;
+    }
+    ~TipPeers()
+    {
+        {
+            LOCK(cs_vNodes);
+            for (CNode* pnode : vPeers)
+            {
+                vNodes.erase(std::remove(vNodes.begin(), vNodes.end(), pnode), vNodes.end());
+                delete pnode;
+            }
+        }
+        fRegTest = fRegTestSaved;
+        fTestNet = fTestNetSaved;
+        ResetIBDLatch();
+    }
+};
+}
+
+BOOST_AUTO_TEST_CASE(the_peer_scan_reads_only_the_published_request_state)
+{
+    const int64_t nNow = GetTime();
+    Peer peer;
+    peer.node.nBestKnownHeight = 1000;
+    const uint256 hash((uint64_t)0x1bd0101ull);
+    peer.node.MarkBlockInFlight(hash);
+    BOOST_CHECK(peer.node.HasPublishedLiveRequest(nNow));
+
+    // A map edit the owner has not published yet is not seen.
+    peer.node.setBlocksInFlight.clear();
+    peer.node.mapBlockInFlightSince.clear();
+    std::vector<CNode*> vPeers(1, &peer.node);
+    int nFresh = -1;
+    int64_t nLastRecv = 0;
+    BOOST_CHECK(ScanPeersForCatchup(vPeers, nNow, 10, nFresh, nLastRecv));
+    peer.node.PublishRequestState();
+    BOOST_CHECK(!ScanPeersForCatchup(vPeers, nNow, 10, nFresh, nLastRecv));
+
+    peer.node.AskFor(CInv(MSG_TX, uint256((uint64_t)0x1bd0102ull)));
+    BOOST_CHECK(ScanPeersForCatchup(vPeers, nNow, 10, nFresh, nLastRecv));
+}
+
+BOOST_AUTO_TEST_CASE(the_ibd_flag_reads_peers_while_their_requests_change)
+{
+    TipPeers peers;
+    CNode* pnode = peers.Add(19701, nBestHeight + 1000000);
+    std::atomic<bool> fStop{false};
+    std::thread owner([&]() {
+        unsigned int n = 0;
+        while (!fStop)
+        {
+            const uint256 hash((uint64_t)(0x1bd0200ull + (n++ % 512)));
+            pnode->MarkBlockInFlight(hash);
+            if (n % 3 == 0)
+                pnode->ClearBlockInFlight(hash);
+        }
+    });
+    unsigned int nTrue = 0;
+    for (int i = 0; i < 20000; i++)
+        nTrue += IsInitialBlockDownload() ? 1 : 0;
+    fStop = true;
+    owner.join();
+    BOOST_CHECK_EQUAL(nTrue, 20000U);
+}
+
+BOOST_AUTO_TEST_CASE(the_ibd_decision_latches_out_and_needs_a_large_lag_to_return)
+{
+    // Not latched: the narrow tolerance, catch-up and staleness all count.
+    BOOST_CHECK(IBDPeerDecision(false, 100, 109, 8, 600, false, false));
+    BOOST_CHECK(IBDPeerDecision(false, 100, 100, 8, 600, true, false));
+    BOOST_CHECK(IBDPeerDecision(false, 100, 101, 8, 600, false, true));
+    BOOST_CHECK(!IBDPeerDecision(false, 100, 108, 8, 600, false, false));
+    // Latched out: only a lag past the latch bound returns.
+    BOOST_CHECK(!IBDPeerDecision(true, 100, 109, 8, 600, false, false));
+    BOOST_CHECK(!IBDPeerDecision(true, 100, 105, 8, 600, true, true));
+    BOOST_CHECK(!IBDPeerDecision(true, 100, 700, 8, 600, true, true));
+    BOOST_CHECK(IBDPeerDecision(true, 100, 701, 8, 600, false, false));
+}
+
+BOOST_AUTO_TEST_CASE(a_node_at_the_tip_stays_out_of_ibd_and_parks_relayed_blocks)
+{
+    BOOST_REQUIRE(pindexBest != NULL);
+    TipPeers peers;
+    // Heights count above zero only; one block ahead is at the tip.
+    CNode* pA = peers.Add(19711, nBestHeight + 1);
+    CNode* pB = peers.Add(19712, nBestHeight + 1);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+
+    // Peers a few blocks ahead with live requests: active catch-up before the latch.
+    pA->UpdateBestKnownBlock(nBestHeight + 3, uint256(0));
+    pB->UpdateBestKnownBlock(nBestHeight + 3, uint256(0));
+    pA->MarkBlockInFlight(uint256((uint64_t)0x1bd0301ull));
+    pB->MarkBlockInFlight(uint256((uint64_t)0x1bd0302ull));
+    for (int i = 0; i < 10; i++)
+        BOOST_CHECK_MESSAGE(!IsInitialBlockDownload(), "a node at the tip re-entered initial download");
+
+    // A block relayed by those peers parks instead of being dropped.
+    BOOST_CHECK(!RelayedOrphanFromBehind(nBestHeight + 3, nBestHeight));
+    BOOST_CHECK(!RelayedOrphanFromBehind(nBestHeight + (int)MAX_BLOCKS_IN_FLIGHT_PER_PEER, nBestHeight));
+    BOOST_CHECK(RelayedOrphanFromBehind(nBestHeight + (int)MAX_BLOCKS_IN_FLIGHT_PER_PEER + 1, nBestHeight));
+
+    // A large lag still returns the node to initial download.
+    pA->UpdateBestKnownBlock(nBestHeight + 1000000, uint256(0));
+    pB->UpdateBestKnownBlock(nBestHeight + 1000000, uint256(0));
+    BOOST_CHECK(IsInitialBlockDownload());
+}
+
+BOOST_AUTO_TEST_CASE(a_cs_vnodes_miss_repeats_the_last_answer)
+{
+    BOOST_REQUIRE(pindexBest != NULL);
+    TipPeers peers;
+    peers.Add(19721, nBestHeight + 1000000);
+    peers.Add(19722, nBestHeight + 1000000);
+    BOOST_REQUIRE(IsInitialBlockDownload());
+
+    std::atomic<bool> fHeld{false}, fRelease{false};
+    std::thread holder([&]() {
+        LOCK(cs_vNodes);
+        fHeld = true;
+        while (!fRelease)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    while (!fHeld)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool fMiss = IsInitialBlockDownload();
+    fRelease = true;
+    holder.join();
+    BOOST_CHECK_MESSAGE(fMiss, "a lock miss read as being at the tip");
+}
+
+BOOST_AUTO_TEST_CASE(orphan_getblocks_are_throttled_per_peer)
+{
+    Peer peer;
+    peer.node.PushGetBlocksForOrphan(pindexBest, uint256((uint64_t)0x1bd0401ull));
+    peer.node.PushGetBlocksForOrphan(pindexBest, uint256((uint64_t)0x1bd0402ull));
+    peer.node.PushGetBlocksForOrphan(pindexBest, uint256((uint64_t)0x1bd0403ull));
+    BOOST_CHECK_EQUAL(peer.node.getBlocksIndex.size(), 1U);
+
+    // A pair already queued is not queued again, even past the pair throttle.
+    Peer other;
+    other.node.PushGetBlocks(pindexBest, uint256((uint64_t)0x1bd0404ull));
+    other.node.nLastGetBlocksTime -= 10;
+    other.node.PushGetBlocks(pindexBest, uint256((uint64_t)0x1bd0404ull));
+    BOOST_CHECK_EQUAL(other.node.getBlocksIndex.size(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(stall_recovery_throttle_lives_on_the_peer)
+{
+    Peer peer;
+    BOOST_CHECK_EQUAL(peer.node.nLastStallRecovery, 0);
+}
 
 BOOST_AUTO_TEST_SUITE_END()

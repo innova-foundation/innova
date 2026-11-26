@@ -1631,6 +1631,10 @@ inline int PoWRewardHeight(int nHeight)
 bool CheckedTxBlockSeen(const uint256& hash);
 void RecordCheckedTxBlock(const uint256& hash);
 bool IsInitialBlockDownload();
+bool IBDPeerDecision(bool fLatchedOut, int nHeight, int nFreshPeerHeight, int nLagTolerance,
+                     int nLatchLag, bool fActiveCatchup, bool fStale);
+void ResetIBDLatch();
+bool RelayedOrphanFromBehind(int nPeerHeight, int nHeight);
 bool CollectSideBranchHeaders(const std::set<uint256>& setHave, CBlockIndex* pindexMainFork,
                               CBlockIndex* pindexStop, unsigned int nLimit, std::vector<CBlockIndex*>& vOut);
 int OrphanCountTowardCap(NodeId id, int nHeld, int64_t nNow);

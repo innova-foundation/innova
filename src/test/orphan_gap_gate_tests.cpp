@@ -7,7 +7,10 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <map>
+#include <thread>
 #include <memory>
 #include <set>
 #include <string>
@@ -1367,6 +1370,60 @@ BOOST_AUTO_TEST_CASE(a_drained_run_asks_for_the_next_range_from_its_last_block)
     BOOST_CHECK(SendMessages(&peer.node, false));
     BOOST_CHECK_MESSAGE(GetHeadersStops(peer.node).size() == 1U,
                         "the continuation was sent again on the next pass");
+}
+
+// Holds cs_main on another thread until released or the bound passes.
+class CMainHolder
+{
+    std::atomic<bool> fHeld{false};
+    std::atomic<bool> fRelease{false};
+    std::thread thread;
+
+public:
+    CMainHolder()
+        : thread([this]() {
+              LOCK(cs_main);
+              fHeld = true;
+              const int64_t nStart = GetTimeMillis();
+              while (!fRelease && GetTimeMillis() - nStart < 30000)
+                  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          })
+    {
+        while (!fHeld)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ~CMainHolder() { Release(); }
+    void Release()
+    {
+        fRelease = true;
+        if (thread.joinable())
+            thread.join();
+    }
+};
+
+BOOST_AUTO_TEST_CASE(a_cs_main_miss_leaves_the_queued_request_for_the_next_pass)
+{
+    CScopedGapState state;
+    BOOST_REQUIRE(pindexBest != NULL);
+    TestPeer peer(19471);
+    const uint256 hash((uint64_t)0x9b710001ull);
+    QueueBlockRequest(peer.node, (GetTime() - 30) * 1000000, hash);
+
+    {
+        CMainHolder holder;
+        const int64_t nStart = GetTimeMillis();
+        BOOST_CHECK(SendMessages(&peer.node, false));
+        BOOST_REQUIRE_MESSAGE(GetTimeMillis() - nStart < 20000, "the pass waited on cs_main");
+        BOOST_CHECK_MESSAGE(peer.node.setBlocksInFlight.count(hash) == 0,
+                            "the block was asked for without checking it is held");
+        BOOST_CHECK_MESSAGE(QueuedBlockHashes(peer.node).count(hash) == 1,
+                            "the request was dropped from the queue on a lock miss");
+        BOOST_CHECK_EQUAL(CountCommand(peer.node, "getdata"), 0U);
+    }
+
+    BOOST_CHECK(SendMessages(&peer.node, false));
+    BOOST_CHECK_EQUAL(peer.node.setBlocksInFlight.count(hash), 1U);
+    BOOST_CHECK(QueuedBlockHashes(peer.node).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

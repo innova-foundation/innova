@@ -138,6 +138,8 @@ unsigned short GetListenPort()
 }
 
 
+void InterruptRPCConnections();
+
 void CNode::PushGetBlocks(CBlockIndex* pindexBegin, uint256 hashEnd)
 {
     int64_t nNow = GetTime();
@@ -151,10 +153,21 @@ void CNode::PushGetBlocks(CBlockIndex* pindexBegin, uint256 hashEnd)
     hashLastGetBlocksEnd = hashEnd;
     nLastGetBlocksTime = nNow;
 
+    for (size_t i = 0; i < getBlocksIndex.size(); i++)
+        if (getBlocksIndex[i] == pindexBegin && getBlocksHash[i] == hashEnd)
+            return;
     getBlocksIndex.push_back(pindexBegin);
     getBlocksHash.push_back(hashEnd);
+}
 
-    //PushMessage("getblocks", CBlockLocator(pindexBegin), hashEnd);
+// Each orphan names its own root, so the pair throttle above never matches: one per second.
+void CNode::PushGetBlocksForOrphan(CBlockIndex* pindexBegin, uint256 hashEnd)
+{
+    const int64_t nNow = GetTime();
+    if (nLastOrphanGetBlocksTime > 0 && nNow - nLastOrphanGetBlocksTime < 1)
+        return;
+    nLastOrphanGetBlocksTime = nNow;
+    PushGetBlocks(pindexBegin, hashEnd);
 }
 
 
@@ -2794,6 +2807,7 @@ void ThreadMessageHandler2(void* parg)
                 if (lockSend)
                     SendMessages(pnode, pnode == pnodeTrickle);
             }
+            pnode->PublishRequestState();
             if (fShutdown)
                 return;
         }
@@ -3266,6 +3280,8 @@ bool StopNodeThreads()
 
     printf("StopNode()\n");
     fShutdown = true;
+    // An idle RPC client otherwise holds its handler in a blocking read for the full wait.
+    InterruptRPCConnections();
     // Out of its wait now rather than at the 100 ms cap: the wait's mutex is a static, and a
     // handler still inside it when statics are destroyed at exit would touch a dead mutex.
     WakeMessageHandler();
