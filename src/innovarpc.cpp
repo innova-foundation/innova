@@ -763,6 +763,36 @@ int ReadHTTP(std::basic_istream<char>& stream, map<string, string>& mapHeadersRe
     return nStatus;
 }
 
+static CCriticalSection cs_authAttempts;
+static std::map<std::string, std::pair<int, int64_t> > mapFailedAuth;
+
+int RecordRPCAuthFailure(const std::string& strPeer, int64_t nNow, int& nAttemptOut)
+{
+    static const int64_t AUTH_FAIL_WINDOW = 600;
+    static const int AUTH_DELAY_MS = 2000;
+    LOCK(cs_authAttempts);
+    for (std::map<std::string, std::pair<int, int64_t> >::iterator it = mapFailedAuth.begin(); it != mapFailedAuth.end(); )
+    {
+        if (nNow - it->second.second > AUTH_FAIL_WINDOW)
+            mapFailedAuth.erase(it++);
+        else
+            ++it;
+    }
+    std::pair<int, int64_t>& info = mapFailedAuth[strPeer];
+    info.first++;
+    info.second = nNow;
+    nAttemptOut = info.first;
+    if (info.first > 3)
+        return std::min(AUTH_DELAY_MS * (1 << std::min(info.first - 3, 5)), 60000);
+    return AUTH_DELAY_MS;
+}
+
+size_t RPCAuthFailureEntries()
+{
+    LOCK(cs_authAttempts);
+    return mapFailedAuth.size();
+}
+
 bool HTTPAuthorized(map<string, string>& mapHeaders)
 {
     string strAuth = mapHeaders["authorization"];
@@ -1449,21 +1479,10 @@ void ThreadRPCServer3(void* parg)
         }
         if (!HTTPAuthorized(mapHeaders))
         {
-            static CCriticalSection cs_authAttempts;
-            static std::map<std::string, std::pair<int, int64_t>> mapFailedAttempts;
-            LOCK(cs_authAttempts);
-            std::string strPeer = conn->peer_address_to_string();
-            int64_t nNow = GetTime();
-            auto& attemptInfo = mapFailedAttempts[strPeer];
-            if (nNow - attemptInfo.second > 600)
-                attemptInfo.first = 0;
-            attemptInfo.first++;
-            attemptInfo.second = nNow;
-            printf("ThreadRPCServer incorrect password attempt %d from %s\n", attemptInfo.first, strPeer.c_str());
-            static const int CONSTANT_AUTH_DELAY_MS = 2000;
-            int nDelay = CONSTANT_AUTH_DELAY_MS;
-            if (attemptInfo.first > 3)
-                nDelay = std::min(CONSTANT_AUTH_DELAY_MS * (1 << std::min(attemptInfo.first - 3, 5)), 60000);
+            const std::string strPeer = conn->peer_address_to_string();
+            int nAttempt = 0;
+            const int nDelay = RecordRPCAuthFailure(strPeer, GetTime(), nAttempt);
+            printf("ThreadRPCServer incorrect password attempt %d from %s\n", nAttempt, strPeer.c_str());
             MilliSleep(nDelay);
             conn->stream() << HTTPReply(HTTP_UNAUTHORIZED, "", false) << std::flush;
             break;
