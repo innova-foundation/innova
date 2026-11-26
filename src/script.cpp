@@ -642,7 +642,7 @@ bool EvalScript(vector<vector<unsigned char> >& stack, const CScript& script, co
 
                         if (txTo.vout[i].scriptPubKey == inputScript)
                         {
-                            if (txTo.vout[i].nValue < 0 || nP2CSOutputValue + txTo.vout[i].nValue < nP2CSOutputValue)
+                            if (txTo.vout[i].nValue < 0 || txTo.vout[i].nValue > INT64_MAX - nP2CSOutputValue)
                                 return false;
                             nP2CSOutputValue += txTo.vout[i].nValue;
                             continue;

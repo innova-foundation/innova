@@ -219,4 +219,23 @@ BOOST_AUTO_TEST_CASE(connect_inputs_sets_the_flag_by_the_carrying_block_height)
     }
 }
 
+BOOST_AUTO_TEST_CASE(a_wrapping_p2cs_output_sum_fails_the_script)
+{
+    CScript scriptBare;
+    scriptBare << OP_CHECKCOLDSTAKEVERIFY << OP_TRUE;
+    const CTransaction txFrom = FundingTx(scriptBare, 10 * COIN);
+
+    CTransaction txOk = CoinstakeSpend(txFrom, scriptBare, 5 * COIN);
+    txOk.vout.push_back(CTxOut(5 * COIN, scriptBare));
+    BOOST_CHECK(VerifySignature(txFrom, txOk, 0, SCRIPT_VERIFY_COLDSTAKE, 0));
+
+    // Two INT64_MAX outputs wrap to -2; a third of 3 would bring the sum back to 1.
+    const int64_t nMax = std::numeric_limits<int64_t>::max();
+    CTransaction txWrap = CoinstakeSpend(txFrom, scriptBare, nMax);
+    txWrap.vout.push_back(CTxOut(nMax, scriptBare));
+    txWrap.vout.push_back(CTxOut(3, scriptBare));
+    BOOST_REQUIRE(txWrap.IsCoinStake());
+    BOOST_CHECK(!VerifySignature(txFrom, txWrap, 0, SCRIPT_VERIFY_COLDSTAKE, 0));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
