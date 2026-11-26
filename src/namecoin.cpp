@@ -2154,7 +2154,7 @@ Value name_commit(const Array& params, bool fHelp)
         LOCK2(cs_main, pwalletMain->cs_wallet);
         nHeight = pindexBest ? pindexBest->nHeight + 1 : 0;
         if (!IsIDNSCommitActive(nHeight))
-            throw JSONRPCError(RPC_MISC_ERROR, "name commits are not active yet; use name_new");
+            throw JSONRPCError(RPC_MISC_ERROR, "IDNS commit/reveal is not active at this height (activation height unset or not reached); use name_new");
         if (NameActive(vchName))
             throw JSONRPCError(RPC_WALLET_ERROR, "name is active");
 
@@ -2228,7 +2228,7 @@ Value name_reveal(const Array& params, bool fHelp)
         LOCK2(cs_main, pwalletMain->cs_wallet);
         const int nHeight = pindexBest ? pindexBest->nHeight + 1 : 0;
         if (!IsIDNSCommitActive(nHeight))
-            throw JSONRPCError(RPC_MISC_ERROR, "name commits are not active yet; use name_new");
+            throw JSONRPCError(RPC_MISC_ERROR, "IDNS commit/reveal is not active at this height (activation height unset or not reached); use name_new");
         if (NameActive(vchName))
             throw JSONRPCError(RPC_WALLET_ERROR, "name_new on an unexpired name");
         if (mapNamePending.count(vchName) && mapNamePending[vchName].size())

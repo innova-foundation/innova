@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# IDNS across the commit/reveal fork: legacy names, isolated funding, front-run, owner,
+# IDNS across its own commit/reveal activation height (-regtestidnscommit): legacy names, isolated funding, front-run, owner,
 # short-name premium, sealed records, and a second node indexing the same state.
 set -euo pipefail
 
@@ -122,7 +122,8 @@ test "$(rpc 0 getrawtransaction "$FUND" 1 | python3 -c 'import json,sys; print(l
 ok "name_new spends one isolated funding output"
 
 expect_err "not active" rpc 0 name_commit dns:early.inn false
-ok "commit refused before F"
+expect_err "not active" rpc 0 name_reveal dns:early.inn A=198.51.100.9 30
+ok "commit and reveal refused before activation"
 
 mine_to 0 "$FORK"
 sync_pair 0 1

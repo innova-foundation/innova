@@ -7,6 +7,8 @@
 #include "main.h"
 #include "namecoin.h"
 
+#include <limits>
+
 extern bool fRegTest;
 extern bool fTestNet;
 extern CHooks* hooks;
@@ -264,13 +266,28 @@ BOOST_AUTO_TEST_CASE(before_the_fork_nothing_changes)
     commit.vout.push_back(CTxOut(MIN_TXOUT_AMOUNT, CommitScript(uint256(5), Owner(1))));
     BOOST_CHECK(!Hooks()->CheckNameTxShape(commit, 200, strReason));
     BOOST_CHECK(Hooks()->CheckNameTxShape(commit, 10000, strReason));
-    // Mainnet F is the 5.2.0.5 fork height.
+    // Mainnet has its own height, not the 5.2.0.5 fork height.
     fRegTest = false;
-    BOOST_CHECK_EQUAL(GetForkHeightIDNSCommit(), MAINNET_FORK_5205_HEIGHT);
-    BOOST_CHECK(!IsIDNSCommitActive(MAINNET_FORK_5205_HEIGHT - 1));
-    BOOST_CHECK(IsIDNSCommitActive(MAINNET_FORK_5205_HEIGHT));
+    BOOST_CHECK_EQUAL(GetForkHeightIDNSCommit(), MAINNET_IDNS_COMMIT_HEIGHT);
     fTestNet = true;
     BOOST_CHECK(!IsIDNSCommitActive(MAINNET_FORK_5205_HEIGHT));
+}
+
+BOOST_AUTO_TEST_CASE(name_commit_mainnet_inactive_while_unset)
+{
+    CRegtestF f(PRIVACY_VNEXT_HEIGHT_UNSET);
+    fRegTest = false;
+    fTestNet = false;
+    BOOST_REQUIRE_EQUAL(MAINNET_IDNS_COMMIT_HEIGHT, PRIVACY_VNEXT_HEIGHT_UNSET);
+    BOOST_CHECK_EQUAL(GetForkHeightIDNSCommit(), PRIVACY_VNEXT_HEIGHT_UNSET);
+    BOOST_CHECK(!IsIDNSCommitActive(0));
+    BOOST_CHECK(!IsIDNSCommitActive(MAINNET_FORK_5205_HEIGHT));
+    BOOST_CHECK(!IsIDNSCommitActive(std::numeric_limits<int>::max()));
+    std::string strReason;
+    CTransaction commit;
+    commit.nVersion = NAMECOIN_TX_VERSION;
+    commit.vout.push_back(CTxOut(MIN_TXOUT_AMOUNT, CommitScript(uint256(5), Owner(1))));
+    BOOST_CHECK(!Hooks()->CheckNameTxShape(commit, MAINNET_FORK_5205_HEIGHT + 100000, strReason));
 }
 
 BOOST_AUTO_TEST_CASE(name_sealed_record_round_trips)
