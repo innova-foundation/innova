@@ -1304,6 +1304,30 @@ BOOST_AUTO_TEST_CASE(a_node_at_the_tip_stays_out_of_ibd_and_parks_relayed_blocks
     BOOST_CHECK(IsInitialBlockDownload());
 }
 
+BOOST_AUTO_TEST_CASE(mining_pauses_past_a_small_lag_while_the_ibd_latch_holds)
+{
+    BOOST_CHECK(!MiningLagDecision(100, 108, 8));
+    BOOST_CHECK(MiningLagDecision(100, 109, 8));
+    BOOST_CHECK(!MiningLagDecision(100, -1, 8));
+
+    BOOST_REQUIRE(pindexBest != NULL);
+    TipPeers peers;
+    BOOST_REQUIRE(GetTargetSpacingForHeight(nBestHeight + 1) <= 1);
+    CNode* pA = peers.Add(19731, nBestHeight + 1);
+    CNode* pB = peers.Add(19732, nBestHeight + 1);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    BOOST_CHECK(!IsBehindForMining());
+
+    pA->UpdateBestKnownBlock(nBestHeight + 8, uint256(0));
+    pB->UpdateBestKnownBlock(nBestHeight + 8, uint256(0));
+    BOOST_CHECK(!IsBehindForMining());
+
+    pA->UpdateBestKnownBlock(nBestHeight + 38, uint256(0));
+    pB->UpdateBestKnownBlock(nBestHeight + 38, uint256(0));
+    BOOST_CHECK(!IsInitialBlockDownload());
+    BOOST_CHECK_MESSAGE(IsBehindForMining(), "a node 38 blocks behind kept mining");
+}
+
 BOOST_AUTO_TEST_CASE(an_import_sets_the_node_import_flags_and_syncs_on_exit)
 {
     BOOST_REQUIRE(pindexBest != NULL);

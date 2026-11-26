@@ -8726,6 +8726,31 @@ bool IsInitialBlockDownload()
     return fIBD;
 }
 
+bool MiningLagDecision(int nHeight, int nFreshPeerHeight, int nLagTolerance)
+{
+    return nFreshPeerHeight > nHeight + nLagTolerance;
+}
+
+// Independent of the IBD latch, which only re-enters past a large lag.
+bool IsBehindForMining()
+{
+    if (IsInitialBlockDownload())
+        return true;
+    if (fRegTest)
+        return false;
+    int nFreshPeerHeight = -1;
+    int64_t nLastRecv = 0;
+    {
+        TRY_LOCK(cs_vNodes, lockNodes);
+        if (!lockNodes)
+            return false;
+        ScanPeersForCatchup(vNodes, GetTime(), nBestHeight, nFreshPeerHeight, nLastRecv);
+    }
+    const unsigned int nTargetSpacing = GetTargetSpacingForHeight(nBestHeight + 1);
+    const int nLag = (nTargetSpacing <= 1) ? (int)GetArg("-mininglag", 8) : nCoinbaseMaturity * 2;
+    return MiningLagDecision(nBestHeight, nFreshPeerHeight, nLag);
+}
+
 void static InvalidChainFound(CBlockIndex* pindexNew)
 {
     if (pindexNew->nChainTrust > nBestInvalidTrust)

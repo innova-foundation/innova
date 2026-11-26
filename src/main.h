@@ -1639,6 +1639,9 @@ inline int PoWRewardHeight(int nHeight)
 bool CheckedTxBlockSeen(const uint256& hash);
 void RecordCheckedTxBlock(const uint256& hash);
 bool IsInitialBlockDownload();
+// Mining and work templates pause past this many blocks behind fresh peers.
+bool IsBehindForMining();
+bool MiningLagDecision(int nHeight, int nFreshPeerHeight, int nLagTolerance);
 bool IBDPeerDecision(bool fLatchedOut, int nHeight, int nFreshPeerHeight, int nLagTolerance,
                      int nLatchLag, bool fActiveCatchup, bool fStale);
 void ResetIBDLatch();

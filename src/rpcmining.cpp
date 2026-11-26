@@ -443,7 +443,7 @@ Value getworkex(const Array& params, bool fHelp)
     if (vNodes.empty())
         throw JSONRPCError(-9, "Innova is not connected!");
 
-    if (IsInitialBlockDownload())
+    if (IsBehindForMining())
         throw JSONRPCError(-10, "Innova is downloading blocks...");
 
     LOCK(cs_getwork);
@@ -586,7 +586,7 @@ Value getwork(const Array& params, bool fHelp)
     if (vNodes.empty())
         throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED, "Innova is not connected!");
 
-    if (IsInitialBlockDownload())
+    if (IsBehindForMining())
         throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, "Innova is downloading blocks...");
 
     LOCK(cs_getwork);
@@ -850,7 +850,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
     if (vNodes.empty())
         throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED, "Innova is not connected!");
 
-    if (IsInitialBlockDownload())
+    if (IsBehindForMining())
         throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, "Innova is downloading blocks...");
 
     static CReserveKey reservekey(pwalletMain);
