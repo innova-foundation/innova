@@ -2394,7 +2394,7 @@ void StakeMiner(CWallet *pwallet)
         bool fWaitForSync;
         {
             LOCK(cs_vNodes);
-            fWaitForSync = (!fRegTest && vNodes.empty()) || (!fRegTest && IsInitialBlockDownload() && !fHybridSPV);
+            fWaitForSync = (!fRegTest && vNodes.empty()) || (!fRegTest && IsBehindForMining() && !fHybridSPV);
         }
         while (fWaitForSync)
         {
@@ -2407,7 +2407,7 @@ void StakeMiner(CWallet *pwallet)
                 return;
             {
                 LOCK(cs_vNodes);
-                fWaitForSync = vNodes.empty() || (IsInitialBlockDownload() && !fHybridSPV);
+                fWaitForSync = vNodes.empty() || (IsBehindForMining() && !fHybridSPV);
             }
         }
 
@@ -2656,7 +2656,7 @@ void CPUMiner(CWallet* pwallet, uint64_t nGeneration)
             // Regtest may mine an isolated branch at any height, testnet only at low
             // height; mainnet never bypasses the peer/IBD guard.
             bool fSkipBootstrap = fRegTest || (fTestNet && nBestHeight <= 10);
-            if (!fSkipBootstrap && (fNoNodes || IsInitialBlockDownload()))
+            if (!fSkipBootstrap && (fNoNodes || IsBehindForMining()))
             {
                 MilliSleep(1000);
                 continue;

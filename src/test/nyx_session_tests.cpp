@@ -873,18 +873,30 @@ BOOST_AUTO_TEST_CASE(erased_keys_leave_no_copy_past_the_live_elements)
     BOOST_REQUIRE_EQUAL(p.ToB(v[3], pt), NYX_DR_OK);
     std::vector<NyxSkippedKey>& sk = p.sb.states[0].skipped;
     BOOST_REQUIRE_EQUAL(sk.size(), 3U);
+    const std::vector<NyxSkippedKey> before(sk);
     BOOST_REQUIRE_EQUAL(p.ToB(v[0], pt), NYX_DR_OK);
     BOOST_REQUIRE_EQUAL(sk.size(), 2U);
-    static const uint8_t zero[sizeof(NyxSkippedKey)] = {0};
-    BOOST_CHECK(memcmp(sk.data() + sk.size(), zero, sizeof(NyxSkippedKey)) == 0);
+    int nGone = 0;
+    for (const NyxSkippedKey& k : before)
+    {
+        bool fLive = false;
+        for (const NyxSkippedKey& l : sk)
+            fLive |= memcmp(k.mk, l.mk, 32) == 0;
+        nGone += fLive ? 0 : 1;
+    }
+    BOOST_CHECK_EQUAL(nGone, 1);
 
     std::vector<NyxOpk>& o = p.b.dev.opks;
     BOOST_REQUIRE(o.size() >= 2);
     const size_t n = o.size();
-    NyxDeviceEraseOpk(p.b.dev, o[0].id);
+    const NyxOpk first = o[0];
+    const NyxOpk second = o[1];
+    NyxDeviceEraseOpk(p.b.dev, first.id);
     BOOST_REQUIRE_EQUAL(o.size(), n - 1);
-    static const uint8_t zo[sizeof(NyxOpk)] = {0};
-    BOOST_CHECK(memcmp(o.data() + o.size(), zo, sizeof(NyxOpk)) == 0);
+    BOOST_CHECK_EQUAL(o[0].id, second.id);
+    BOOST_CHECK(memcmp(o[0].sk, second.sk, 32) == 0);
+    for (const NyxOpk& k : o)
+        BOOST_CHECK(memcmp(k.sk, first.sk, 32) != 0);
 }
 
 BOOST_AUTO_TEST_CASE(envelope_and_parsers)

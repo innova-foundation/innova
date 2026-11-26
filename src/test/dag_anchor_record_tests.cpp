@@ -35,8 +35,9 @@ struct Dag
     int                       nOldWork;
     int                       nOldMergeset;
     int                       nOldPruned;
+    int                       nBase;
 
-    Dag()
+    Dag() : nBase(-1)
     {
         fOldRegTest = fRegTest;
         fOldTestNet = fTestNet;
@@ -94,7 +95,7 @@ struct Dag
 
         const uint256 hash = block.GetHash();
         CBlockIndex* pindex = new CBlockIndex(0, 0, block);
-        pindex->nHeight = pprev ? pprev->nHeight + 1 : BaseHeight();
+        pindex->nHeight = pprev ? pprev->nHeight + 1 : (nBase >= 0 ? nBase : BaseHeight());
         pindex->pprev = pprev;
         std::pair<std::map<uint256, CBlockIndex*>::iterator, bool> ins =
             mapBlockIndex.insert(std::make_pair(hash, pindex));
@@ -399,6 +400,95 @@ BOOST_AUTO_TEST_CASE(restart_across_the_fork_restores_arrival_trust)
     // A block mined after the restart extends the restored state.
     CBlockIndex* next = dag.On(tip);
     BOOST_CHECK(next->nChainTrust == tip->nChainTrust + next->GetDAGBlockWork());
+}
+
+// A restart inside the walk window after DAGKNIGHT reloads every record the fork choice
+// reads, including pre-fork ancestors whose records were built after their links were written.
+static void RestartAfterActivation(int nOffset, bool fDropPreFork)
+{
+    Dag dag;
+    dag.nBase = FORK_HEIGHT_DAG;
+    CBlockIndex* tip = dag.Add(std::vector<uint256>());
+    std::vector<CBlockIndex*> vBurst;
+    CTxDB txdb;
+    BOOST_REQUIRE(txdb.TxnBegin());
+    BOOST_REQUIRE(g_dagManager.WriteDAGLinks(txdb, tip->GetBlockHash()));
+    while (tip->nHeight < FORK_HEIGHT_DAGKNIGHT - 1 + nOffset)
+    {
+        if (tip->nHeight == FORK_HEIGHT_DAGKNIGHT + 2 && vBurst.empty())
+            vBurst = dag.Burst(tip, 3);
+        if (!vBurst.empty() && tip->nHeight == FORK_HEIGHT_DAGKNIGHT + 4)
+            tip = dag.MergeBurst(tip, vBurst, 3);
+        else
+            tip = dag.On(tip);
+        BOOST_REQUIRE(g_dagManager.WriteDAGLinks(txdb, tip->GetBlockHash()));
+        if (tip->pprev)
+            BOOST_REQUIRE(g_dagManager.WriteDAGLinks(txdb, tip->pprev->GetBlockHash()));
+    }
+    for (size_t i = 0; i < vBurst.size(); i++)
+        BOOST_REQUIRE(g_dagManager.WriteDAGLinks(txdb, vBurst[i]->GetBlockHash()));
+    BOOST_REQUIRE(txdb.TxnCommit());
+
+    std::vector<bool> vHave;
+    std::vector<CDAGAnchorRecord> vBefore;
+    for (size_t i = 0; i < dag.vHashes.size(); i++)
+    {
+        CDAGAnchorRecord rec;
+        vHave.push_back(g_dagManager.GetAnchorRecord(dag.vHashes[i], rec));
+        vBefore.push_back(rec);
+    }
+    if (!fDropPreFork)
+    {
+        std::map<uint256, CDAGAnchorRecord> mapWritten;
+        BOOST_REQUIRE(txdb.IterateDAGAnchorRecords(mapWritten));
+        for (size_t i = 0; i < dag.vHashes.size(); i++)
+            BOOST_CHECK_MESSAGE(!vHave[i] || (mapWritten.count(dag.vHashes[i]) &&
+                                              mapWritten[dag.vHashes[i]] == vBefore[i]),
+                                "unwritten: offset " << nOffset << " height " << dag.vBlocks[i]->nHeight);
+    }
+    if (fDropPreFork)
+    {
+        // A datadir written before the flush: pre-fork ancestor records never reached disk.
+        BOOST_REQUIRE(txdb.TxnBegin());
+        for (size_t i = 0; i < dag.vBlocks.size(); i++)
+            if (dag.vBlocks[i]->nHeight < FORK_HEIGHT_DAGKNIGHT && dag.vBlocks[i]->nHeight > FORK_HEIGHT_DAG)
+                BOOST_REQUIRE(txdb.EraseDAGAnchorRecord(dag.vHashes[i]));
+        BOOST_REQUIRE(txdb.TxnCommit());
+    }
+
+    BOOST_REQUIRE(g_dagManager.LoadAnchorRecords(txdb));
+    BOOST_REQUIRE(g_dagManager.MigrateAnchorRecords(txdb));
+    g_dagManager.TestSetAllowFrontierSeed(false);
+    for (size_t i = 0; i < dag.vHashes.size(); i++)
+    {
+        CDAGAnchorRecord rec;
+        BOOST_CHECK_MESSAGE(g_dagManager.GetAnchorRecord(dag.vHashes[i], rec) == vHave[i],
+                            "offset " << nOffset << " height " << dag.vBlocks[i]->nHeight);
+        BOOST_CHECK_MESSAGE(!vHave[i] || rec == vBefore[i],
+                            "offset " << nOffset << " height " << dag.vBlocks[i]->nHeight);
+    }
+    std::map<uint256, CDAGAnchorRecord> mapDisk;
+    BOOST_REQUIRE(txdb.IterateDAGAnchorRecords(mapDisk));
+    for (size_t i = 0; i < dag.vHashes.size(); i++)
+        BOOST_CHECK(!vHave[i] || (mapDisk.count(dag.vHashes[i]) && mapDisk[dag.vHashes[i]] == vBefore[i]));
+    // New blocks extend the reloaded chain.
+    tip = dag.Chain(tip, 3);
+    BOOST_CHECK(g_dagManager.TestEnsureAnchorState(tip->GetBlockHash()));
+
+    BOOST_REQUIRE(txdb.TxnBegin());
+    for (size_t i = 0; i < dag.vHashes.size(); i++)
+        BOOST_CHECK(txdb.EraseDAGLinks(dag.vHashes[i]) && txdb.EraseDAGAnchorRecord(dag.vHashes[i]));
+    BOOST_REQUIRE(txdb.TxnCommit());
+}
+
+BOOST_AUTO_TEST_CASE(restart_after_activation_reloads_every_record)
+{
+    const int vOffsets[] = {1, 5, 50, 200, 250};
+    for (size_t i = 0; i < sizeof(vOffsets) / sizeof(vOffsets[0]); i++)
+    {
+        RestartAfterActivation(vOffsets[i], false);
+        RestartAfterActivation(vOffsets[i], true);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

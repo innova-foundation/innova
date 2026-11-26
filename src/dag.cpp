@@ -1416,9 +1416,30 @@ bool CDAGManager::WriteDAGLinks(CTxDB& txdb, const uint256& hash)
             IsDAGWorkActiveAtHeight(mi->second->nHeight))
             return error("WriteDAGLinks: coloured vertex %s has no anchor record",
                          hash.ToString().substr(0,20).c_str());
-        return true;
+        return FlushUnwrittenAnchorRecords(txdb);
     }
-    return txdb.WriteDAGAnchorRecord(hash, rit->second);
+    if (!txdb.WriteDAGAnchorRecord(hash, rit->second))
+        return false;
+    setUnwrittenAnchorRecords.erase(hash);
+    return FlushUnwrittenAnchorRecords(txdb);
+}
+
+bool CDAGManager::FlushUnwrittenAnchorRecords(CTxDB& txdb)
+{
+    std::set<uint256> setPending;
+    setPending.swap(setUnwrittenAnchorRecords);
+    for (std::set<uint256>::const_iterator it = setPending.begin(); it != setPending.end(); ++it)
+    {
+        std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(*it);
+        if (rit == mapAnchorRecords.end() || !mapDAGData.count(*it))
+            continue;
+        if (!txdb.WriteDAGAnchorRecord(*it, rit->second))
+        {
+            setUnwrittenAnchorRecords.insert(setPending.begin(), setPending.end());
+            return false;
+        }
+    }
+    return true;
 }
 
 // A V3 vertex binds to the immutable block-index parent chain: its primary parent is
@@ -5104,7 +5125,10 @@ bool CDAGManager::EnsureDAGKnightAnchorState(
         {
             std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(*it);
             if (mi != mapBlockIndex.end() && mi->second)
+            {
                 RecordFromState(*it, state, mi->second->nHeight, mapAnchorRecords[*it]);
+                setUnwrittenAnchorRecords.insert(*it);
+            }
         }
     }
     return mapDAGKnightAnchorCache.count(hashAnchor) != 0;
@@ -5137,7 +5161,7 @@ int CDAGManager::GetAnchorStateFloor() const
 // DAGKNIGHT_K_SAMPLE_DEPTH sample bytes down the same chain. From the work fork, a
 // pre-fork merged block survives only in the window of the anchor that merged it.
 bool CDAGManager::LoadAnchorState(const uint256& hashAnchor, CDAGKnightAnchorState& stateOut,
-                                  std::string& strError) const
+                                  std::string& strError, uint256* pMissing) const
 {
     stateOut = CDAGKnightAnchorState();
     std::map<uint256, CDAGAnchorRecord>::const_iterator rit = mapAnchorRecords.find(hashAnchor);
@@ -5206,6 +5230,8 @@ bool CDAGManager::LoadAnchorState(const uint256& hashAnchor, CDAGKnightAnchorSta
             // A retained vertex without a record cannot be reconstructed; never reseed.
             strError = "anchor record missing for retained ancestor " +
                        hashNext.ToString().substr(0,20);
+            if (pMissing)
+                *pMissing = hashNext;
             return false;
         }
         hash = hashNext;
@@ -5224,6 +5250,7 @@ bool CDAGManager::LoadAnchorRecords(CTxDB& txdb)
     if (!txdb.IterateDAGAnchorRecords(mapLoaded))
         return false;
     mapAnchorRecords.clear();
+    setUnwrittenAnchorRecords.clear();
     for (std::map<uint256, CDAGAnchorRecord>::const_iterator it = mapLoaded.begin();
          it != mapLoaded.end(); ++it)
         if (mapDAGData.count(it->first))
@@ -5264,6 +5291,32 @@ bool CDAGManager::MigrateAnchorRecords(CTxDB& txdb)
         if (cit != mapDAGKnightAnchorCache.end() && cit->second.nScore != 0)
             RecordFromState(hash, cit->second, vByHeight[i].first, mapAnchorRecords[hash]);
     }
+    // A pre-fork ancestor's record may never have been written; rebuild any the walk reads.
+    std::set<uint256> setRepaired;
+    for (size_t i = 0; i < vByHeight.size(); ++i)
+    {
+        for (int nTry = 0; nTry < DAG_ANCHOR_RECORD_MARGIN + DAGKNIGHT_K_SAMPLE_DEPTH + 4; ++nTry)
+        {
+            CDAGKnightAnchorState state;
+            std::string strError;
+            uint256 hashMissing = 0;
+            if (!mapAnchorRecords.count(vByHeight[i].second) ||
+                LoadAnchorState(vByHeight[i].second, state, strError, &hashMissing) ||
+                hashMissing == 0 || !setRepaired.insert(hashMissing).second)
+                break;
+            std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashMissing);
+            if (mi == mapBlockIndex.end() || !mi->second ||
+                !EnsureDAGKnightAnchorState(hashMissing))
+                break;
+            std::map<uint256, CDAGKnightAnchorState>::const_iterator cit =
+                mapDAGKnightAnchorCache.find(hashMissing);
+            if (cit == mapDAGKnightAnchorCache.end() || cit->second.nScore == 0)
+                break;
+            if (!mapAnchorRecords.count(hashMissing))
+                RecordFromState(hashMissing, cit->second, mi->second->nHeight, mapAnchorRecords[hashMissing]);
+            vByHeight.push_back(std::make_pair(mi->second->nHeight, hashMissing));
+        }
+    }
     int nWritten = 0;
     if (!txdb.TxnBegin())
         return false;
@@ -5289,6 +5342,7 @@ bool CDAGManager::MigrateAnchorRecords(CTxDB& txdb)
         return false;
     }
     fAllowFrontierSeed = false;
+    setUnwrittenAnchorRecords.clear();
     // Every later state comes from records, never from a seeded cache entry.
     mapDAGKnightAnchorCache.clear();
     printf("MigrateAnchorRecords: wrote %d anchor records\n", nWritten);

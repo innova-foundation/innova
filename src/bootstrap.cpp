@@ -7,9 +7,7 @@
 #include "ui_interface.h"
 #include "main.h"
 #include "version.h"
-#include "key.h"
 #include "checkpoints.h"
-#include "hash.h"
 
 #include <leveldb/db.h>
 #include <set>
@@ -221,44 +219,6 @@ bool IsOfficialReleaseUrl(const std::string& url)
     return rest.compare(0, 9, "download/") == 0 || rest.compare(0, 16, "latest/download/") == 0;
 }
 
-bool ResolveManifestKey(bool fMainnet, const std::string& strOverride, std::string& strKey, std::string& strErr)
-{
-    strErr.clear();
-    if (!fMainnet) {
-        strKey = strOverride.empty() ? BOOTSTRAP_MANIFEST_PUBKEY : strOverride;
-        return true;
-    }
-    strKey = BOOTSTRAP_MANIFEST_PUBKEY;
-    if (strKey.empty()) {
-        strErr = "this build has no release signing key, so mainnet bootstrap is disabled; "
-                 "sync from the network or use a release build. -bootstrapmanifestpubkey does not apply on mainnet";
-        return false;
-    }
-    return true;
-}
-
-bool VerifyManifestSignature(const std::string& manifest, const std::string& strSig, const std::string& strPubKeyHex)
-{
-    if (strPubKeyHex.empty() || !IsHex(strPubKeyHex))
-        return false;
-    CPubKey pinned(ParseHex(strPubKeyHex));
-    if (!pinned.IsValid())
-        return false;
-    std::string sig = strSig;
-    boost::trim(sig);
-    bool fInvalid = false;
-    std::vector<unsigned char> vchSig = DecodeBase64(sig.c_str(), &fInvalid);
-    if (fInvalid || vchSig.size() != 65)
-        return false;
-    CDataStream ss(SER_GETHASH, 0);
-    ss << strMessageMagic;
-    ss << manifest;
-    CPubKey recovered;
-    if (!recovered.RecoverCompact(Hash(ss.begin(), ss.end()), vchSig))
-        return false;
-    return recovered.GetID() == pinned.GetID();
-}
-
 std::string ParseManifestTip(const std::string& manifest)
 {
     std::vector<std::string> vLines;
@@ -285,14 +245,31 @@ static bool ReadDiskIndex(leveldb::DB* db, const uint256& hash, CDiskBlockIndex&
         return false;
     CDataStream ssValue(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
     ssValue >> diskindex;
+    // The stored header must hash to its key
+    CBlock header;
+    header.nVersion = diskindex.nVersion;
+    header.hashPrevBlock = diskindex.hashPrev;
+    header.hashMerkleRoot = diskindex.hashMerkleRoot;
+    header.nTime = diskindex.nTime;
+    header.nBits = diskindex.nBits;
+    header.nNonce = diskindex.nNonce;
+    if (header.GetHash() != hash) {
+        printf("Bootstrap: staged index entry %s does not hash to its key\n", hash.ToString().c_str());
+        return false;
+    }
     return true;
 }
 
-bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
-                      const std::string& strTipHash)
+bool AllowUncheckpointedTip()
 {
-    if (strTipHash.size() != 64 || !IsHex(strTipHash)) {
-        printf("Bootstrap: the manifest names no chain tip\n");
+    return (fTestNet || fRegTest) && GetBoolArg("-bootstrapallowuncheckpointed", false);
+}
+
+bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
+                      const std::string& strTipHash, bool fAnyTip)
+{
+    if (!strTipHash.empty() && (strTipHash.size() != 64 || !IsHex(strTipHash))) {
+        printf("Bootstrap: the manifest tip is malformed\n");
         return false;
     }
     leveldb::Options options;
@@ -313,19 +290,24 @@ bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int
         uint256 hashBest;
         CDataStream ssHash(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
         ssHash >> hashBest;
-        if (hashBest != uint256(strTipHash)) {
-            printf("Bootstrap: staged tip %s is not the signed tip %s\n", hashBest.ToString().c_str(), strTipHash.c_str());
+        if (!strTipHash.empty() && hashBest != uint256(strTipHash)) {
+            printf("Bootstrap: staged tip %s is not the manifest tip %s\n", hashBest.ToString().c_str(), strTipHash.c_str());
             return false;
         }
         CDiskBlockIndex tip;
         if (!ReadDiskIndex(db, hashBest, tip))
             return false;
+        std::map<int, uint256>::const_iterator at = checkpoints.find(tip.nHeight);
+        if (!fAnyTip && (at == checkpoints.end() || at->second != hashBest)) {
+            printf("Bootstrap: staged tip %s at %d is not a checkpoint\n", hashBest.ToString().c_str(), tip.nHeight);
+            return false;
+        }
         // The highest checkpoint at or below the tip must be on the tip's ancestry.
         std::map<int, uint256>::const_reverse_iterator top = checkpoints.rbegin();
         while (top != checkpoints.rend() && top->first > tip.nHeight)
             ++top;
-        if (top == checkpoints.rend() || top != checkpoints.rbegin()) {
-            printf("Bootstrap: staged tip %d is below the last checkpoint\n", tip.nHeight);
+        if (top == checkpoints.rend()) {
+            printf("Bootstrap: staged tip %d is below every checkpoint\n", tip.nHeight);
             return false;
         }
         uint256 hash = hashBest;
@@ -343,7 +325,7 @@ bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int
             return false;
         }
         // Lower checkpoints must be indexed at their heights.
-        for (std::map<int, uint256>::const_iterator it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+        for (std::map<int, uint256>::const_iterator it = checkpoints.begin(); it != checkpoints.end() && it->first <= tip.nHeight; ++it) {
             CDiskBlockIndex di;
             if (!ReadDiskIndex(db, it->second, di) || di.nHeight != it->first) {
                 printf("Bootstrap: staged chain lacks the checkpoint at %d\n", it->first);
@@ -535,9 +517,18 @@ static size_t WriteStringCallbackLimited(void* ptr, size_t size, size_t nmemb, v
     return totalSize;
 }
 
+static FetchHook fetchHook;
+
+void SetFetchHook(FetchHook hook)
+{
+    fetchHook = hook;
+}
+
 static bool FetchString(const std::string& url, std::string& response, bool fGitHubApi, long nTimeoutSecs = 30)
 {
     response.clear();
+    if (fetchHook)
+        return fetchHook(url, response);
     CURL* curl = NewHandle(url, nTimeoutSecs);
     if (!curl)
         return false;
@@ -578,10 +569,14 @@ std::vector<std::string> FetchManifestUrls()
 
     // Releases come newest first
     const std::string suffix = "/" + BOOTSTRAP_MANIFEST;
+    const std::string first = "/" + BOOTSTRAP_FILENAME + ".001";
     size_t pos = 0;
     while ((pos = response.find("\"browser_download_url\"", pos)) != std::string::npos) {
         std::string url = ExtractJsonString(response.substr(pos, 1024), "browser_download_url");
         pos++;
+        // A release with parts but no manifest is checked against its API digests
+        if (url.size() > first.size() && url.compare(url.size() - first.size(), first.size(), first) == 0)
+            url = url.substr(0, url.size() - first.size()) + suffix;
         if (url.size() > suffix.size() && url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0 &&
             IsOfficialReleaseUrl(url) && std::find(vUrls.begin(), vUrls.end(), url) == vUrls.end()) {
             printf("Bootstrap: Found manifest %s\n", url.c_str());
@@ -1165,7 +1160,7 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
     }
 
     if (result == DL_OK && nCursor == nTotal) {
-        if (FinalHex(ctxZip.get()) != strZipHash) {
+        if (!strZipHash.empty() && FinalHex(ctxZip.get()) != strZipHash) {
             printf("Bootstrap: Checksum mismatch on the joined zip\n");
             result = DL_BADHASH;
         } else {
@@ -1914,10 +1909,11 @@ static bool ExtractStaged(const boost::filesystem::path& zipPath,
     if (fOk) {
         SyncTree(stage);
         printf("Bootstrap: unpacked and synced in %.1fs\n", (GetTimeMillis() - nStart) / 1000.0);
+        const bool fAnyTip = AllowUncheckpointedTip();
         fOk = CheckStaged(stage, dataDir) &&
               CheckStagedChain(stage / "txleveldb",
                                fTestNet ? Checkpoints::mapCheckpointsTestnet : Checkpoints::mapCheckpoints,
-                               strTipHash);
+                               strTipHash, fAnyTip);
     }
     if (fOk && !Stopping()) {
         // Before the swap: a crash after it must still rescan the wallet
@@ -2076,24 +2072,132 @@ bool IsNewerThanLocal(const boost::filesystem::path& dataDir, int nManifestHeigh
     return false;
 }
 
-// Mainnet refuses a manifest without a valid signature by the release key.
-static bool CheckManifestSigned(const std::string& manifestUrl, const std::string& manifest)
+static const std::string RELEASES_PREFIX = "https://github.com/innova-foundation/innova/releases/";
+static const std::string API_TAGS = "https://api.github.com/repos/innova-foundation/innova/releases/tags/";
+
+static bool IsTagName(const std::string& t)
 {
-    const bool fRequired = !fTestNet && !fRegTest;
-    std::string strKey, strErr;
-    if (!ResolveManifestKey(fRequired, GetArg("-bootstrapmanifestpubkey", ""), strKey, strErr)) {
-        printf("Bootstrap: %s\n", strErr.c_str());
+    return !t.empty() && t.size() <= 128 && t.find("..") == std::string::npos &&
+           std::all_of(t.begin(), t.end(), [](char c) { return isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_'; });
+}
+
+bool ParseManifest(const std::string& manifest, ReleaseChecksums& out)
+{
+    out = ReleaseChecksums();
+    out.strTip = ParseManifestTip(manifest);
+    out.nHeight = ParseManifestHeight(manifest);
+    std::vector<std::string> vLines;
+    boost::split(vLines, manifest, boost::is_any_of("\n"));
+    for (std::string line : vLines) {
+        boost::trim(line);
+        if (line.empty() || line[0] == '#')
+            continue;
+        size_t sp = line.find(' ');
+        if (sp != 64 || !IsHex(line.substr(0, 64))) {
+            printf("Bootstrap: Malformed manifest line: %s\n", line.c_str());
+            return false;
+        }
+        std::string name = line.substr(sp);
+        boost::trim_left_if(name, boost::is_any_of(" *"));
+        std::string hash = boost::to_lower_copy(line.substr(0, 64));
+        if (name == BOOTSTRAP_FILENAME && out.strZipHash.empty())
+            out.strZipHash = hash;
+        else if (IsPartName(name) && !out.mapParts.count(name))
+            out.mapParts[name] = hash;
+        else {
+            printf("Bootstrap: Unexpected file in manifest: %s\n", name.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseReleaseDigests(const std::string& json, const std::string& strTag, ReleaseChecksums& out)
+{
+    out = ReleaseChecksums();
+    out.fFromApi = true;
+    static const std::string KEY = "\"browser_download_url\"";
+    const std::string download = RELEASES_PREFIX + "download/";
+    size_t prev = json.find("\"assets\"");
+    if (prev == std::string::npos)
+        return false;
+    std::string tag = strTag;
+    size_t pos;
+    while ((pos = json.find(KEY, prev + 1)) != std::string::npos) {
+        // An asset's fields end with its download URL
+        const std::string seg = json.substr(prev, pos - prev);
+        prev = pos;
+        const std::string url = ExtractJsonString(json.substr(pos, 1024), "browser_download_url");
+        if (!IsOfficialReleaseUrl(url) || boost::to_lower_copy(url.substr(0, download.size())) != download)
+            continue;
+        const std::string rest = url.substr(download.size());
+        const size_t slash = rest.find('/');
+        if (slash == std::string::npos || rest.find('/', slash + 1) != std::string::npos)
+            continue;
+        const std::string t = rest.substr(0, slash), name = rest.substr(slash + 1);
+        if (name != BOOTSTRAP_FILENAME && !IsPartName(name))
+            continue;
+        if (!IsTagName(t) || (!tag.empty() && t != tag))
+            return false;
+        tag = t;
+        const size_t d = seg.rfind("\"digest\"");
+        const std::string dig = d == std::string::npos ? "" : ExtractJsonString(seg.substr(d), "digest");
+        if (dig.size() != 71 || dig.compare(0, 7, "sha256:") != 0 || !IsHex(dig.substr(7))) {
+            printf("Bootstrap: release asset %s has no sha256 digest\n", name.c_str());
+            return false;
+        }
+        const std::string hash = boost::to_lower_copy(dig.substr(7));
+        if (name == BOOTSTRAP_FILENAME)
+            out.strZipHash = hash;
+        else if (!out.mapParts.insert(std::make_pair(name, hash)).second)
+            return false;
+        out.strBase = url.substr(0, url.size() - name.size());
+    }
+    return !out.mapParts.empty();
+}
+
+std::string ReleaseApiUrl(const std::string& manifestUrl, std::string& strTag)
+{
+    strTag.clear();
+    if (!IsManifestUrl(manifestUrl) || !IsOfficialReleaseUrl(manifestUrl))
+        return "";
+    const std::string rest = manifestUrl.substr(RELEASES_PREFIX.size());
+    if (rest == "latest/download/" + BOOTSTRAP_MANIFEST)
+        return GITHUB_API_LATEST;
+    const size_t n = rest.size() - BOOTSTRAP_MANIFEST.size() - 1;
+    if (rest.compare(0, 9, "download/") != 0 || n <= 9)
+        return "";
+    const std::string t = rest.substr(9, n - 9);
+    if (!IsTagName(t))
+        return "";
+    strTag = t;
+    return API_TAGS + t;
+}
+
+bool ResolveChecksums(const std::string& manifestUrl, ReleaseChecksums& out)
+{
+    out = ReleaseChecksums();
+    if (!IsManifestUrl(manifestUrl) || !IsOfficialReleaseUrl(manifestUrl)) {
+        printf("Bootstrap: %s is not an official release manifest\n", manifestUrl.c_str());
         return false;
     }
-    if (strKey.empty())
+    std::string manifest;
+    if (FetchString(manifestUrl, manifest, false)) {
+        if (!ParseManifest(manifest, out))
+            return false;
+        out.strBase = manifestUrl.substr(0, manifestUrl.rfind('/') + 1);
         return true;
-    std::string strSig;
-    if (!FetchString(manifestUrl + BOOTSTRAP_SIGNATURE_SUFFIX, strSig, false) ||
-        !VerifyManifestSignature(manifest, strSig, strKey)) {
-        printf("Bootstrap: the manifest signature is missing or invalid\n");
+    }
+    if (Stopping())
+        return false;
+    std::string strTag, json;
+    const std::string api = ReleaseApiUrl(manifestUrl, strTag);
+    if (api.empty() || !FetchString(api, json, true) || !ParseReleaseDigests(json, strTag, out)) {
+        printf("Bootstrap: no %s and no release asset digests, refusing\n", BOOTSTRAP_MANIFEST.c_str());
+        out = ReleaseChecksums();
         return false;
     }
-    printf("Bootstrap: manifest signature verified\n");
+    printf("Bootstrap: %s absent, checking against the release asset digests\n", BOOTSTRAP_MANIFEST.c_str());
     return true;
 }
 
@@ -2111,48 +2215,21 @@ bool ApplyManifest(const std::string& manifestUrl,
         return false;
     }
 
-    std::string manifest;
-    if (!FetchString(manifestUrl, manifest, false)) {
-        printf("Bootstrap: Could not download the manifest\n");
+    ReleaseChecksums sums;
+    if (!ResolveChecksums(manifestUrl, sums)) {
         fTryOlder = !Stopping();
         return false;
     }
-    if (!CheckManifestSigned(manifestUrl, manifest))
-        return false;
-    const std::string strTipHash = ParseManifestTip(manifest);
+    const std::string strTipHash = sums.strTip;
+    const std::string strZipHash = sums.strZipHash;
+    const std::map<std::string, std::string>& mapParts = sums.mapParts;
 
-    std::map<std::string, std::string> mapParts;
-    std::string strZipHash;
-    std::vector<std::string> vLines;
-    boost::split(vLines, manifest, boost::is_any_of("\n"));
-    for (std::string line : vLines) {
-        boost::trim(line);
-        if (line.empty() || line[0] == '#')
-            continue;
-        size_t sp = line.find(' ');
-        if (sp != 64 || !IsHex(line.substr(0, 64))) {
-            printf("Bootstrap: Malformed manifest line: %s\n", line.c_str());
-            return false;
-        }
-        std::string name = line.substr(sp);
-        boost::trim_left_if(name, boost::is_any_of(" *"));
-        std::string hash = boost::to_lower_copy(line.substr(0, 64));
-        if (name == BOOTSTRAP_FILENAME)
-            strZipHash = hash;
-        else if (IsPartName(name))
-            mapParts[name] = hash;
-        else {
-            printf("Bootstrap: Unexpected file in manifest: %s\n", name.c_str());
-            return false;
-        }
-    }
-
-    if (!IsNewerThanLocal(dataDir, ParseManifestHeight(manifest))) {
+    if (!IsNewerThanLocal(dataDir, sums.nHeight)) {
         fTryOlder = false;
         return false;
     }
 
-    if (mapParts.empty() || strZipHash.empty() || mapParts.size() > 999) {
+    if (mapParts.empty() || (!sums.fFromApi && strZipHash.empty()) || mapParts.size() > 999) {
         printf("Bootstrap: Manifest must list the parts and the joined zip\n");
         return false;
     }
@@ -2164,7 +2241,7 @@ bool ApplyManifest(const std::string& manifestUrl,
         }
     }
 
-    const std::string base = manifestUrl.substr(0, manifestUrl.rfind('/') + 1);
+    const std::string base = sums.strBase;
     const boost::filesystem::path tempZip = dataDir / TEMP_ZIP;
     CleanupTempFiles(dataDir, true);
 

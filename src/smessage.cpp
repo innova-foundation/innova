@@ -188,7 +188,7 @@ namespace
         for (size_t i = 0; i < sizeof(civ); i += sizeof(nonse))
             memcpy(civ + i, &nonse, sizeof(nonse));
 
-        const unsigned char* pHeader = smsg.hash;
+        const unsigned char* pHeader = smsg.Header();
         SecureMsgHMACInput inputs[3] = {
             {pHeader + 4, SMSG_HDR_LEN - 4},
             {pPayload, nPayload},
@@ -628,7 +628,7 @@ bool SecMsgBucket::expand(int64_t nBucketTime)
             token.fileId = fileId;
             errno = 0;
 
-            if (fread(&smsg.hash[0], sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
+            if (fread(smsg.Header(), sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
             {
                 if (errno != 0)
                     printf("SecMsgBucket::expand() - fread header failed: %s\n", strerror(errno));
@@ -643,13 +643,13 @@ bool SecMsgBucket::expand(int64_t nBucketTime)
                 break;
             }
 
-            if (smsg.nPayload > SecureMsgPayloadCap(&smsg.hash[0]))
+            if (smsg.nPayload > SecureMsgPayloadCap(smsg.Header()))
             {
                 printf("SecMsgBucket::expand() - nPayload %u exceeds max %u, file may be corrupted\n",
-                       smsg.nPayload, SecureMsgPayloadCap(&smsg.hash[0]));
+                       smsg.nPayload, SecureMsgPayloadCap(smsg.Header()));
                 break;
             }
-            token.fV2 = SecureMsgIsV2(&smsg.hash[0]) ? 1 : 0;
+            token.fV2 = SecureMsgIsV2(smsg.Header()) ? 1 : 0;
 
             if (fread(token.sample, sizeof(unsigned char), 8, fp) != 8)
             {
@@ -1474,7 +1474,7 @@ int SecureMsgBuildBucketSet()
                 token.offset = ofs;
                 token.fileId = fileId;
                 errno = 0;
-                if (fread(&smsg.hash[0], sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
+                if (fread(smsg.Header(), sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
                 {
                     if (errno != 0)
                     {
@@ -1493,12 +1493,12 @@ int SecureMsgBuildBucketSet()
                     break;
                 }
 
-                if (smsg.nPayload > SecureMsgPayloadCap(&smsg.hash[0]))
+                if (smsg.nPayload > SecureMsgPayloadCap(smsg.Header()))
                 {
                     printf("SecureMsgBuildBucketSet() - nPayload %u too large, file may be corrupted\n", smsg.nPayload);
                     break;
                 }
-                token.fV2 = SecureMsgIsV2(&smsg.hash[0]) ? 1 : 0;
+                token.fV2 = SecureMsgIsV2(smsg.Header()) ? 1 : 0;
 
                 if (fread(token.sample, sizeof(unsigned char), 8, fp) != 8)
                 {
@@ -3957,7 +3957,7 @@ bool SecureMsgScanBuckets()
             for (;;)
             {
                 errno = 0;
-                if (fread(&smsg.hash[0], sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
+                if (fread(smsg.Header(), sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
                 {
                     if (errno != 0)
                     {
@@ -3969,7 +3969,7 @@ bool SecureMsgScanBuckets()
                     break;
                 };
 
-                if (smsg.nPayload > SecureMsgPayloadCap(&smsg.hash[0]))
+                if (smsg.nPayload > SecureMsgPayloadCap(smsg.Header()))
                 {
                     printf("Stored nPayload %u out of range, file may be corrupted\n", smsg.nPayload);
                     break;
@@ -3990,11 +3990,11 @@ bool SecureMsgScanBuckets()
                     break;
                 };
 
-                if (SecureMsgIsV2(&smsg.hash[0]) && !fNyxV2)
+                if (SecureMsgIsV2(smsg.Header()) && !fNyxV2)
                     continue;
 
                 // -- don't report to gui,
-                int rv = SecureMsgScanMessage(&smsg.hash[0], &vchData[0], smsg.nPayload, false);
+                int rv = SecureMsgScanMessage(smsg.Header(), &vchData[0], smsg.nPayload, false);
 
                 if (rv == 0)
                 {
@@ -4116,7 +4116,7 @@ int SecureMsgWalletUnlocked()
             for (;;)
             {
                 errno = 0;
-                if (fread(&smsg.hash[0], sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
+                if (fread(smsg.Header(), sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
                 {
                     if (errno != 0)
                     {
@@ -4128,7 +4128,7 @@ int SecureMsgWalletUnlocked()
                     break;
                 };
 
-                if (smsg.nPayload > SecureMsgPayloadCap(&smsg.hash[0]))
+                if (smsg.nPayload > SecureMsgPayloadCap(smsg.Header()))
                 {
                     printf("Stored nPayload %u out of range, file may be corrupted\n", smsg.nPayload);
                     break;
@@ -4149,11 +4149,11 @@ int SecureMsgWalletUnlocked()
                     break;
                 };
 
-                if (SecureMsgIsV2(&smsg.hash[0]) && !fNyxV2)
+                if (SecureMsgIsV2(smsg.Header()) && !fNyxV2)
                     continue;
 
                 // -- don't report to gui,
-                int rv = SecureMsgScanMessage(&smsg.hash[0], &vchData[0], smsg.nPayload, false);
+                int rv = SecureMsgScanMessage(smsg.Header(), &vchData[0], smsg.nPayload, false);
 
                 if (rv == 0)
                 {
@@ -4578,14 +4578,14 @@ int SecureMsgRetrieve(SecMsgToken &token, std::vector<unsigned char>& vchData)
 
     SecureMessage smsg;
     errno = 0;
-    if (fread(&smsg.hash[0], sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
+    if (fread(smsg.Header(), sizeof(unsigned char), SMSG_HDR_LEN, fp) != (size_t)SMSG_HDR_LEN)
     {
         printf("fread header failed: %s\n", strerror(errno));
         fclose(fp);
         return 1;
     };
 
-    if (smsg.nPayload > SecureMsgPayloadCap(&smsg.hash[0]) || (SecureMsgIsV2(&smsg.hash[0]) && !fNyxV2))
+    if (smsg.nPayload > SecureMsgPayloadCap(smsg.Header()) || (SecureMsgIsV2(smsg.Header()) && !fNyxV2))
     {
         printf("SecureMsgRetrieve(): stored nPayload %u refused\n", smsg.nPayload);
         fclose(fp);
@@ -4599,7 +4599,7 @@ int SecureMsgRetrieve(SecMsgToken &token, std::vector<unsigned char>& vchData)
         return 1;
     };
 
-    memcpy(&vchData[0], &smsg.hash[0], SMSG_HDR_LEN);
+    memcpy(&vchData[0], smsg.Header(), SMSG_HDR_LEN);
     errno = 0;
     if (fread(&vchData[SMSG_HDR_LEN], sizeof(unsigned char), smsg.nPayload, fp) != smsg.nPayload)
     {
@@ -4987,7 +4987,7 @@ int SecureMsgStore(unsigned char *pHeader, unsigned char *pPayload, uint32_t nPa
 
 int SecureMsgStore(SecureMessage& smsg, bool fUpdateBucket)
 {
-    return SecureMsgStore(&smsg.hash[0], smsg.pPayload, smsg.nPayload, fUpdateBucket);
+    return SecureMsgStore(smsg.Header(), smsg.pPayload, smsg.nPayload, fUpdateBucket);
 };
 
 int SecureMsgValidate(unsigned char *pHeader, unsigned char *pPayload, uint32_t nPayload)
@@ -5763,7 +5763,7 @@ int SecureMsgSend(std::string& addressFrom, std::string& addressTo, std::string&
         return 8;
     };
 
-    memcpy(&smsgSQ.vchMessage[0], &smsg.hash[0], SMSG_HDR_LEN);
+    memcpy(&smsgSQ.vchMessage[0], smsg.Header(), SMSG_HDR_LEN);
     memcpy(&smsgSQ.vchMessage[SMSG_HDR_LEN], smsg.pPayload, smsg.nPayload);
 
     {
@@ -5845,7 +5845,7 @@ int SecureMsgSend(std::string& addressFrom, std::string& addressTo, std::string&
                 sError = "Could not allocate memory.";
                 return 8;
             };
-            memcpy(&smsgOutbox.vchMessage[0], &smsgForOutbox.hash[0], SMSG_HDR_LEN);
+            memcpy(&smsgOutbox.vchMessage[0], smsgForOutbox.Header(), SMSG_HDR_LEN);
             memcpy(&smsgOutbox.vchMessage[SMSG_HDR_LEN], smsgForOutbox.pPayload, smsgForOutbox.nPayload);
 
 
@@ -6183,7 +6183,7 @@ int SecureMsgDecrypt(bool fTestOnly, std::string& address, unsigned char *pHeade
 
 int SecureMsgDecrypt(bool fTestOnly, std::string& address, SecureMessage& smsg, MessageData& msg)
 {
-    return SecureMsgDecrypt(fTestOnly, address, &smsg.hash[0], smsg.pPayload, smsg.nPayload, msg);
+    return SecureMsgDecrypt(fTestOnly, address, smsg.Header(), smsg.pPayload, smsg.nPayload, msg);
 };
 
 bool SecureMsgSplitStored(std::vector<unsigned char>& vchMessage,
@@ -6904,9 +6904,9 @@ static void SecureMsgV2HandlePo(CNode* pfrom, std::vector<unsigned char>& vchDat
 
 static int NyxV2Prove(SecureMessage& smsg)
 {
-    if (SecureMsgSetHash(&smsg.hash[0], smsg.pPayload, smsg.nPayload) != 0)
+    if (SecureMsgSetHash(smsg.Header(), smsg.pPayload, smsg.nPayload) != 0)
         return 1;
-    return SecureMsgValidate(&smsg.hash[0], smsg.pPayload, smsg.nPayload) == 0 ? 0 : 1;
+    return SecureMsgValidate(smsg.Header(), smsg.pPayload, smsg.nPayload) == 0 ? 0 : 1;
 }
 
 int SecureMsgV2SendPrivate(const std::string& addressTo, const std::vector<unsigned char>& body,
@@ -6977,7 +6977,7 @@ int SecureMsgV2SendPrivate(const std::string& addressTo, const std::vector<unsig
             return 1;
         }
         if (SecureMsgGetLocalKey(ckidDest, cpkDest) == 0)
-            SecureMsgScanMessage(&smsg.hash[0], smsg.pPayload, smsg.nPayload, true);
+            SecureMsgScanMessage(smsg.Header(), smsg.pPayload, smsg.nPayload, true);
     }
     return 0;
 }
@@ -7027,7 +7027,7 @@ int SecureMsgV2PublishPublic(const std::vector<unsigned char>& body, std::string
             sError = "Could not prove part " + boost::lexical_cast<std::string>(i) + ".";
             return 1;
         }
-        std::vector<unsigned char> raw(&smsg.hash[0], &smsg.hash[0] + SMSG_HDR_LEN);
+        std::vector<unsigned char> raw(smsg.Header(), smsg.Header() + SMSG_HDR_LEN);
         raw.insert(raw.end(), smsg.pPayload, smsg.pPayload + smsg.nPayload);
         vObjects.push_back(raw);
     }

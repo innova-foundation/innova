@@ -1533,7 +1533,15 @@ bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 static const size_t MAX_COMPETING_RELAYED = 4096;
 bool NoteCompetingBlockRelayed(const uint256& hash);
 void ClearCompetingRelayed();   // tests only
-bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly = false, bool* pfComplete = NULL);
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly = false, bool* pfComplete = NULL, int* pnFailed = NULL);
+// Highest block in the index and whether any block is still waiting for its parent.
+int HighestIndexedHeight(bool* pfOrphans = NULL);
+// Sets fImporting (and fReindex) for an import; clears them and syncs the batched index on exit.
+struct CBlockImportScope
+{
+    explicit CBlockImportScope(bool fReindexing);
+    ~CBlockImportScope();
+};
 // Position just past the next frame magic at or after nPos, or -1 at end of file.
 int64_t FindBlockFrameMagic(FILE* file, int64_t nPos);
 
@@ -1631,6 +1639,9 @@ inline int PoWRewardHeight(int nHeight)
 bool CheckedTxBlockSeen(const uint256& hash);
 void RecordCheckedTxBlock(const uint256& hash);
 bool IsInitialBlockDownload();
+// Mining and work templates pause past this many blocks behind fresh peers.
+bool IsBehindForMining();
+bool MiningLagDecision(int nHeight, int nFreshPeerHeight, int nLagTolerance);
 bool IBDPeerDecision(bool fLatchedOut, int nHeight, int nFreshPeerHeight, int nLagTolerance,
                      int nLatchLag, bool fActiveCatchup, bool fStale);
 void ResetIBDLatch();

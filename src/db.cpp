@@ -332,8 +332,14 @@ void CDB::Close()
         nMinutes = 2;
     if (IsChainFile(strFile) && IsInitialBlockDownload())
         nMinutes = 5;
-    if (nMinutes == 0 && bitdb.nLazyCheckpoint > 0)
+    if (nMinutes == 0)
+    {
+        // A synced log makes the commit durable; recovery replays it, so the data
+        // file checkpoint can wait. Flush, backup, rewrite and shutdown still checkpoint.
+        if (bitdb.nLazyCheckpoint == 0 && !bitdb.IsMock())
+            bitdb.dbenv.log_flush(NULL);
         nMinutes = 1;
+    }
 
     bitdb.dbenv.txn_checkpoint(nMinutes ? GetArg("-dblogsize", 100)*1024 : 0, nMinutes, 0);
 
