@@ -87,6 +87,8 @@ public:
     */
     void setMessageModel(MessageModel *messageModel);
     void checkTOU();
+    /** -guirender: grab every page, tab and main dialog to PNG in dir. */
+    void renderAll(const QString& dir);
 
 protected:
     void changeEvent(QEvent *e);
@@ -140,6 +142,7 @@ private:
     QMenuBar *appMenuBar;
     QAction *toggleThemeAction;
     void applyTheme();
+    void applyTheme(bool fDark);
     QAction *overviewAction;
 	  QAction *statisticsAction;
     QAction *idagAction;

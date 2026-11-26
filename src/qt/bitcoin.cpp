@@ -386,6 +386,12 @@ int main(int argc, char *argv[])
 
                 window.checkTOU();
 
+                if (mapArgs.count("-guirender"))
+                {
+                    window.renderAll(QString::fromStdString(mapArgs["-guirender"]));
+                    StartShutdown();
+                }
+
                 // Place this here as guiref has to be defined if we don't want to lose URIs
                 ipcInit(argc, argv);
 

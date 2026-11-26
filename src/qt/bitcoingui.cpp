@@ -50,6 +50,7 @@
 #include "stakingpage.h"
 #include "privacypage.h"
 #include "chatwidget.h"
+#include "nyxv2dialog.h"
 #include "managenamespage.h"
 #include "init.h"
 #include "bootstrap.h"
@@ -90,6 +91,10 @@
 #include <QStyle>
 #include <QStyleFactory>
 #include <QTextStream>
+#include <QDir>
+#include <QFile>
+#include <QElapsedTimer>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QTextDocument>
 #include <QGraphicsScene>
@@ -386,7 +391,11 @@ BitcoinGUI::~BitcoinGUI()
 void BitcoinGUI::applyTheme()
 {
     QSettings settings;
-    bool fDark = settings.value("fDarkTheme", true).toBool();
+    applyTheme(settings.value("fDarkTheme", true).toBool());
+}
+
+void BitcoinGUI::applyTheme(bool fDark)
+{
     // Fusion base style so the modern QSS renders consistently across platforms.
     QApplication::setStyle(QStyleFactory::create("Fusion"));
     // Match the palette to the QSS so widgets styled with palette() follow the theme.
@@ -795,6 +804,9 @@ void BitcoinGUI::checkTOU()
     }
 
     // A stop that arrives before the dialog opens must not open it.
+    // Automated runs only; never skipped by default.
+    if (GetBoolArg("-guiskipterms", false) || mapArgs.count("-guirender"))
+        return;
     if(!agreed_to_tou && !ShutdownRequested()){
         printf("First run: showing the terms-of-use dialog\n");
         TermsOfUse dlg(this);
@@ -2087,4 +2099,101 @@ void BitcoinGUI::updateStakingIcon()
         else
             labelStakingIcon->setToolTip(tr("Not staking"));
     }
+}
+
+namespace {
+void RenderSettle(int ms)
+{
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+}
+
+QString RenderSlug(QString s)
+{
+    s = s.toLower();
+    s.replace(QRegularExpression("[^a-z0-9]+"), "-");
+    return s.remove(QRegularExpression("^-+|-+$"));
+}
+}
+
+void BitcoinGUI::renderAll(const QString& dir)
+{
+    QDir().mkpath(dir);
+    QFile manifest(QDir(dir).filePath("manifest.txt"));
+    if (!manifest.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        return;
+    QTextStream out(&manifest);
+    int nShot = 0;
+    QString theme;
+    auto save = [&](QWidget* w, const QString& name) {
+        RenderSettle(250);
+        QString file = QString("%1-%2-%3.png").arg(nShot++, 3, 10, QChar('0')).arg(theme).arg(RenderSlug(name));
+        bool fOk = w->grab().save(QDir(dir).filePath(file));
+        out << file << "\t" << theme << "\t" << name << (fOk ? "" : "\tFAILED") << "\n";
+        out.flush();
+    };
+    auto tabs = [&](QWidget* root, QWidget* shot, const QString& base) {
+        for (QTabWidget* tw : root->findChildren<QTabWidget*>())
+        {
+            int nCur = tw->currentIndex();
+            for (int i = 0; i < tw->count(); ++i)
+            {
+                tw->setCurrentIndex(i);
+                save(shot, base + " / " + tw->tabText(i).remove('&'));
+            }
+            tw->setCurrentIndex(nCur);
+        }
+    };
+    auto dialog = [&](QDialog* d, const QString& name) {
+        d->setAttribute(Qt::WA_DontShowOnScreen, true);
+        d->show();
+        save(d, name);
+        tabs(d, d, name);
+        d->hide();
+    };
+
+    resize(1280, 800);
+    for (bool fDark : {false, true})
+    {
+        theme = fDark ? "dark" : "light";
+        applyTheme(fDark);
+        for (int i = 0; i < centralWidget->count(); ++i)
+        {
+            QWidget* page = centralWidget->widget(i);
+            centralWidget->setCurrentIndex(i);
+            QString name = page == transactionsPage ? "History" : page == mintingPage ? "Minting"
+                         : page == addressBookPage ? "Address book" : page == receiveCoinsPage ? "Receive"
+                         : page->objectName().isEmpty() ? page->metaObject()->className() : page->objectName();
+            if (page == chatWidget)
+            {
+                chatWidget->applyMessagingState(false);
+                save(this, "Nyx messenger off");
+                chatWidget->applyMessagingState(true);
+                save(this, "Nyx messenger on");
+                chatWidget->refreshMessagingEnabled();
+                continue;
+            }
+            save(this, name);
+            tabs(page, this, name);
+        }
+        centralWidget->setCurrentWidget(overviewPage);
+
+        { OptionsDialog d(this); if (clientModel) d.setModel(clientModel->getOptionsModel()); dialog(&d, "Settings"); }
+        { AboutDialog d(this); d.setModel(clientModel); dialog(&d, "About"); }
+        { NyxV2Dialog d(this); dialog(&d, "Nyx v2 sessions"); }
+        if (rpcConsole)
+        {
+            rpcConsole->setAttribute(Qt::WA_DontShowOnScreen, true);
+            rpcConsole->show();
+            save(rpcConsole, "Console");
+            tabs(rpcConsole, rpcConsole, "Console");
+            rpcConsole->hide();
+        }
+        if (signVerifyMessageDialog)
+            dialog(signVerifyMessageDialog, "Sign verify message");
+    }
+    applyTheme();
+    out << "# " << nShot << " images\n";
 }

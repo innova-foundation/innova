@@ -45,6 +45,7 @@ public:
      *  Called whenever the page is shown so the state is never a stale snapshot
      *  taken before smsgenable/smsgdisable ran. */
     void refreshMessagingEnabled();
+    void applyMessagingState(bool fEnabled);
 
     /** Turn the messaging subsystem on or off now and remember the choice.
      *  -nosmsg on the command line always wins. Returns the resulting state. */

@@ -2021,7 +2021,11 @@ void ChatWidget::deleteMessageRow(int modelRow)
 
 void ChatWidget::refreshMessagingEnabled()
 {
-    const bool fEnabled = fSecMsgEnabled;
+    applyMessagingState(fSecMsgEnabled);
+}
+
+void ChatWidget::applyMessagingState(bool fEnabled)
+{
 
     messagingDisabledBanner->setVisible(!fEnabled);
     enableMessagingButton->setVisible(!GetBoolArg("-nosmsg", false));
