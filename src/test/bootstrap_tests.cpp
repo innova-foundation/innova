@@ -10,7 +10,6 @@
 
 #include "../bootstrap.h"
 #include "../hash.h"
-#include "../key.h"
 #include "../main.h"
 #include "../util.h"
 #include "../version.h"
@@ -701,16 +700,6 @@ BOOST_AUTO_TEST_CASE(staged_chain_checked)
 
 namespace {
 
-std::string SignManifest(const CKey& key, const std::string& manifest)
-{
-    CDataStream ss(SER_GETHASH, 0);
-    ss << strMessageMagic;
-    ss << manifest;
-    std::vector<unsigned char> vchSig;
-    BOOST_REQUIRE(key.SignCompact(Hash(ss.begin(), ss.end()), vchSig));
-    return EncodeBase64(&vchSig[0], vchSig.size());
-}
-
 uint256 PutIndex(leveldb::DB* db, int nHeight, const uint256& hashPrev, int nSalt)
 {
     uint256 hash = Hash(BEGIN(nHeight), END(nHeight), BEGIN(nSalt), END(nSalt));
@@ -749,26 +738,6 @@ std::vector<uint256> WriteChain(const fs::path& dir, int nTip)
 
 }
 
-BOOST_AUTO_TEST_CASE(manifest_signature_checked_against_pinned_key)
-{
-    CKey key, other;
-    key.MakeNewKey(true);
-    other.MakeNewKey(true);
-    const std::string pub = HexStr(key.GetPubKey().Raw());
-    const std::string manifest = "# height 100\n# tip " + std::string(64, 'a') + "\n" + std::string(64, 'b') + "  innovabootstrap.zip\n";
-    const std::string sig = SignManifest(key, manifest);
-    BOOST_CHECK(Bootstrap::VerifyManifestSignature(manifest, sig, pub));
-    BOOST_CHECK(Bootstrap::VerifyManifestSignature(manifest, sig + "\n", pub));
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest + "x", sig, pub));
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, SignManifest(other, manifest), pub));
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, sig, ""));
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, sig, "zz"));
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, "", pub));
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, "!!!", pub));
-    // The shipped key is a placeholder until set, so nothing verifies against it.
-    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, sig, Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY));
-}
-
 BOOST_AUTO_TEST_CASE(manifest_tip_parsed)
 {
     const std::string h(64, 'A');
@@ -799,20 +768,182 @@ BOOST_AUTO_TEST_CASE(staged_chain_gated_on_tip_and_checkpoints)
     std::map<int, uint256> cp;
     cp[0] = v[0];
     cp[4] = v[4];
+    cp[6] = v[6];
+    // Tip equal to a checkpoint, named by the manifest or not
     BOOST_CHECK(Bootstrap::CheckStagedChain(db, cp, tip));
-    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, cp, ""));
+    BOOST_CHECK(Bootstrap::CheckStagedChain(db, cp, ""));
     BOOST_CHECK(!Bootstrap::CheckStagedChain(db, cp, v[5].GetHex()));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, cp, "zz"));
+    // Later checkpoints come from network sync
+    std::map<int, uint256> above = cp;
+    above[9] = uint256(8);
+    BOOST_CHECK(Bootstrap::CheckStagedChain(db, above, tip));
+    // Tip not a checkpoint: refused unless the test override is set
+    std::map<int, uint256> below = cp;
+    below.erase(6);
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, below, tip));
+    BOOST_CHECK(Bootstrap::CheckStagedChain(db, below, tip, true));
+    std::map<int, uint256> other = cp;
+    other[6] = v[5];
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, other, tip));
     std::map<int, uint256> wrong = cp;
     wrong[4] = v[3];
     BOOST_CHECK(!Bootstrap::CheckStagedChain(db, wrong, tip));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, wrong, tip, true));
     std::map<int, uint256> lower = cp;
     lower[2] = uint256(7);
     BOOST_CHECK(!Bootstrap::CheckStagedChain(db, lower, tip));
-    std::map<int, uint256> above = cp;
-    above[9] = uint256(8);
-    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, above, tip));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, lower, tip, true));
     BOOST_CHECK(!Bootstrap::CheckStagedChain(db, std::map<int, uint256>(), tip));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, std::map<int, uint256>(), tip, true));
     BOOST_CHECK(!Bootstrap::CheckStagedChain(d.root / "nochain", cp, tip));
+}
+
+namespace {
+
+const std::string REL = "https://github.com/INNOVA-FOUNDATION/INNOVA/releases/download/v5.2.0.5/";
+const std::string API = "https://api.github.com/repos/innova-foundation/innova/releases/tags/v5.2.0.5";
+
+struct Hook
+{
+    std::map<std::string, std::string> m;
+    std::vector<std::string> vAsked;
+    Hook()
+    {
+        Bootstrap::SetFetchHook([this](const std::string& url, std::string& body) {
+            vAsked.push_back(url);
+            std::map<std::string, std::string>::const_iterator it = m.find(url);
+            if (it == m.end())
+                return false;
+            body = it->second;
+            return true;
+        });
+    }
+    ~Hook() { Bootstrap::SetFetchHook(Bootstrap::FetchHook()); }
+};
+
+std::string Asset(const std::string& name, const std::string& digest)
+{
+    return "{\"url\":\"https://api.github.com/x\",\"name\":\"" + name + "\",\"uploader\":{\"login\":\"a\",\"url\":\"u\"}," +
+           "\"size\":1,\"digest\":\"" + digest + "\",\"browser_download_url\":\"" +
+           "https://github.com/INNOVA-FOUNDATION/INNOVA/releases/download/v5.2.0.5/" + name + "\"}";
+}
+
+}
+
+BOOST_AUTO_TEST_CASE(checksum_file_verifies_parts_and_whole)
+{
+    Parts p({300000, 200001});
+    Hook h;
+    const std::string manifest = "# height 6\n# tip " + std::string(64, 'c') + "\n" +
+        Sha(p.vBody[0]) + "  innovabootstrap.zip.001\n" + Sha(p.vBody[1]) + "  innovabootstrap.zip.002\n" +
+        Sha(p.joined) + "  innovabootstrap.zip\n";
+    h.m[REL + "innovabootstrap.sha256"] = manifest;
+    Bootstrap::ReleaseChecksums sums;
+    BOOST_REQUIRE(Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    BOOST_CHECK(!sums.fFromApi);
+    BOOST_CHECK_EQUAL(sums.strBase, REL);
+    BOOST_CHECK_EQUAL(sums.nHeight, 6);
+    BOOST_CHECK_EQUAL(sums.strTip, std::string(64, 'c'));
+    BOOST_CHECK_EQUAL(h.vAsked.size(), 1u);
+    BOOST_REQUIRE_EQUAL(sums.mapParts.size(), 2u);
+    p.vSpec[0].hash = sums.mapParts["innovabootstrap.zip.001"];
+    p.vSpec[1].hash = sums.mapParts["innovabootstrap.zip.002"];
+    BOOST_CHECK(p.Run(2, 65536, sums.strZipHash) == Bootstrap::DL_OK);
+    fs::remove(p.Zip());
+    fs::remove(p.State());
+    // A part or the joined file differing from the checksum file
+    p.vSpec[1].hash = Sha("x");
+    BOOST_CHECK(p.Run(2, 65536, sums.strZipHash) == Bootstrap::DL_BADHASH);
+    p.vSpec[1].hash = sums.mapParts["innovabootstrap.zip.002"];
+    BOOST_CHECK(p.Run(2, 65536, Sha("y")) == Bootstrap::DL_BADHASH);
+    // Malformed or foreign lines refuse without a fallback
+    h.m[REL + "innovabootstrap.sha256"] = manifest + "zz  innovabootstrap.zip.003\n";
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    h.m[REL + "innovabootstrap.sha256"] = manifest + Sha("z") + "  evil.sh\n";
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    BOOST_CHECK(std::find(h.vAsked.begin(), h.vAsked.end(), API) == h.vAsked.end());
+}
+
+BOOST_AUTO_TEST_CASE(missing_checksum_file_uses_release_digests)
+{
+    Parts p({300000, 200001});
+    Hook h;
+    h.m[API] = "{\"tag_name\":\"v5.2.0.5\",\"assets\":[" +
+        Asset("innova-linux.tar.gz", "sha256:" + Sha("other")) + "," +
+        Asset("innovabootstrap.zip.001", "sha256:" + Sha(p.vBody[0])) + "," +
+        Asset("innovabootstrap.zip.002", "sha256:" + boost::to_upper_copy(Sha(p.vBody[1]))) + "],\"body\":\"notes\"}";
+    Bootstrap::ReleaseChecksums sums;
+    BOOST_REQUIRE(Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    BOOST_CHECK(sums.fFromApi);
+    BOOST_CHECK_EQUAL(sums.strBase, REL);
+    BOOST_CHECK_EQUAL(sums.nHeight, -1);
+    BOOST_CHECK(sums.strTip.empty());
+    BOOST_CHECK(sums.strZipHash.empty());
+    BOOST_REQUIRE_EQUAL(sums.mapParts.size(), 2u);
+    BOOST_CHECK_EQUAL(sums.mapParts["innovabootstrap.zip.002"], Sha(p.vBody[1]));
+    BOOST_REQUIRE_EQUAL(h.vAsked.size(), 2u);
+    BOOST_CHECK_EQUAL(h.vAsked[1], API);
+    p.vSpec[0].hash = sums.mapParts["innovabootstrap.zip.001"];
+    p.vSpec[1].hash = sums.mapParts["innovabootstrap.zip.002"];
+    fs::create_directories(p.Zip().parent_path());
+    BOOST_CHECK(Bootstrap::DownloadParts(p.vSpec, sums.strZipHash, p.Zip(), p.State(), 2, 65536, nullptr, true) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+    fs::remove(p.Zip());
+    fs::remove(p.State());
+    p.vSpec[0].hash = Sha("x");
+    BOOST_CHECK(Bootstrap::DownloadParts(p.vSpec, "", p.Zip(), p.State(), 2, 65536, nullptr, true) == Bootstrap::DL_BADHASH);
+
+    // The latest-release manifest falls back to the latest-release API
+    h.m["https://api.github.com/repos/innova-foundation/innova/releases/latest"] = h.m[API];
+    BOOST_CHECK(Bootstrap::ResolveChecksums("https://github.com/INNOVA-FOUNDATION/INNOVA/releases/latest/download/innovabootstrap.sha256", sums));
+    BOOST_CHECK_EQUAL(sums.strBase, REL);
+}
+
+BOOST_AUTO_TEST_CASE(release_digests_refused_when_unusable)
+{
+    Bootstrap::ReleaseChecksums sums;
+    const std::string part = Asset("innovabootstrap.zip.001", "sha256:" + Sha("a"));
+    BOOST_CHECK(Bootstrap::ParseReleaseDigests("{\"assets\":[" + part + "]}", "v5.2.0.5", sums));
+    // No digest, a non-sha256 digest, another tag, another repository, no parts
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innovabootstrap.zip.001", "") + "]}", "", sums));
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innovabootstrap.zip.001", "sha1:" + std::string(40, 'a')) + "]}", "", sums));
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + part + "]}", "v9", sums));
+    std::string foreign = part;
+    boost::replace_all(foreign, "INNOVA-FOUNDATION/INNOVA", "someone/INNOVA");
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + foreign + "]}", "", sums));
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innova.tar.gz", "sha256:" + Sha("a")) + "]}", "", sums));
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + part + "," + part + "]}", "", sums));
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("", "", sums));
+
+    // Neither the checksum file nor the API answers
+    Hook h;
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    BOOST_CHECK_EQUAL(h.vAsked.size(), 2u);
+    BOOST_CHECK(sums.mapParts.empty());
+    // The API answers without usable digests
+    h.m[API] = "{\"assets\":[" + Asset("innovabootstrap.zip.001", "") + "]}";
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    // Never fetched from outside the official release URLs
+    h.vAsked.clear();
+    BOOST_CHECK(!Bootstrap::ResolveChecksums("https://github.com/someone/INNOVA/releases/download/v1/innovabootstrap.sha256", sums));
+    BOOST_CHECK(!Bootstrap::ResolveChecksums("https://example.com/innovabootstrap.sha256", sums));
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.zip.001", sums));
+    BOOST_CHECK(h.vAsked.empty());
+}
+
+BOOST_AUTO_TEST_CASE(release_api_url_follows_the_manifest)
+{
+    std::string tag;
+    BOOST_CHECK_EQUAL(Bootstrap::ReleaseApiUrl(REL + "innovabootstrap.sha256", tag), API);
+    BOOST_CHECK_EQUAL(tag, "v5.2.0.5");
+    BOOST_CHECK_EQUAL(Bootstrap::ReleaseApiUrl("https://github.com/INNOVA-FOUNDATION/INNOVA/releases/latest/download/innovabootstrap.sha256", tag),
+                      Bootstrap::GITHUB_API_LATEST);
+    BOOST_CHECK(tag.empty());
+    BOOST_CHECK(Bootstrap::IsUrlAllowed(API));
+    BOOST_CHECK_EQUAL(Bootstrap::ReleaseApiUrl("https://github.com/someone/INNOVA/releases/download/v1/innovabootstrap.sha256", tag), "");
+    BOOST_CHECK_EQUAL(Bootstrap::ReleaseApiUrl(REL + "x/innovabootstrap.sha256", tag), "");
+    BOOST_CHECK_EQUAL(Bootstrap::ReleaseApiUrl(REL + "innovabootstrap.zip.001", tag), "");
 }
 
 BOOST_AUTO_TEST_CASE(dump_destination_confined_to_datadir)
@@ -868,31 +999,6 @@ BOOST_AUTO_TEST_CASE(reindex_stages_block_files_and_resumes)
     BOOST_CHECK(fs::exists(d.data / Bootstrap::RESCAN_FILENAME));
     BOOST_CHECK_EQUAL(Bootstrap::ReadReindexState(d.data), "");
     d.CheckKept();
-}
-
-BOOST_AUTO_TEST_CASE(mainnet_manifest_key_is_the_built_in_key_only)
-{
-    CKey key;
-    key.MakeNewKey(true);
-    const std::string other = HexStr(key.GetPubKey().Raw());
-    std::string strKey, strErr;
-    const bool fMain = Bootstrap::ResolveManifestKey(true, other, strKey, strErr);
-    BOOST_CHECK(strKey != other);
-    if (Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY.empty())
-    {
-        BOOST_CHECK(!fMain);
-        BOOST_CHECK(strErr.find("no release signing key") != std::string::npos);
-        BOOST_CHECK(strErr.find("-bootstrapmanifestpubkey does not apply on mainnet") != std::string::npos);
-    }
-    else
-    {
-        BOOST_CHECK(fMain);
-        BOOST_CHECK_EQUAL(strKey, Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY);
-    }
-    BOOST_CHECK(Bootstrap::ResolveManifestKey(false, other, strKey, strErr));
-    BOOST_CHECK_EQUAL(strKey, other);
-    BOOST_CHECK(Bootstrap::ResolveManifestKey(false, "", strKey, strErr));
-    BOOST_CHECK_EQUAL(strKey, Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
