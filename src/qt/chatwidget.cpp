@@ -4,6 +4,7 @@
 #include "walletmodel.h"
 #include "smessage.h"
 #include "guiutil.h"
+#include "safetext.h"
 #include "wallet.h"
 #include "init.h"
 #include "base58.h"
@@ -1679,7 +1680,7 @@ void ChatWidget::addMessageRow(const RowArgs& a)
         fileLabel->setTextFormat(Qt::RichText);
         fileLabel->setText(QString("<span style=\"color: %3; font-weight: bold;\">%1</span><br>"
                                    "<span style=\"font-size: 11px; color: palette(dark);\">%2 | %4</span>")
-                           .arg(a.filename.toHtmlEscaped(), sizeStr, NYX_ACCENT, tr("Encrypted")));
+                           .arg(SafeText::FileName(a.filename).toHtmlEscaped(), sizeStr, NYX_ACCENT, tr("Encrypted")));
         fileLabel->setWordWrap(true);
         fl->addWidget(fileLabel, 1);
         QPushButton *dlButton = new QPushButton(tr("Download"));
@@ -3284,9 +3285,7 @@ void ChatWidget::onFileDownloadClicked(const QString& cid, const QString& encKey
     return;
 #else
     // Sanitize filename from untrusted peer
-    QString safeName = QFileInfo(filename).fileName();
-    safeName.remove(QRegularExpression("[\\[\\]\\n\\r]"));
-    if (safeName.isEmpty()) safeName = "download";
+    QString safeName = SafeText::FileName(filename);
 
     QString savePath = QFileDialog::getSaveFileName(this, tr("Save File As"), safeName);
     if (savePath.isEmpty())

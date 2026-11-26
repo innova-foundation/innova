@@ -1,5 +1,6 @@
 #include "uritests.h"
 #include "../uriutil.h"
+#include "../safetext.h"
 
 #include <QUrl>
 
@@ -61,4 +62,23 @@ void URITests::uriTests()
 
     QVERIFY(!URIUtil::Parse(
         "bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W", &rv));
+
+    QVERIFY(!URIUtil::Parse("innova:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=-1", &rv));
+    QVERIFY(!URIUtil::Parse("innova:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?label=" + QString(257, 'a'), &rv));
+    QVERIFY(URIUtil::Parse("innova:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?label=a%E2%80%AEb%0Ac", &rv));
+    QVERIFY(rv.label == QString("abc"));
+}
+
+void URITests::safeTextTests()
+{
+    QCOMPARE(SafeText::FileName("../../etc/passwd"), QString("passwd"));
+    QCOMPARE(SafeText::FileName("..\\x\\evil.exe"), QString("evil.exe"));
+    QCOMPARE(SafeText::FileName(".bashrc"), QString("bashrc"));
+    QCOMPARE(SafeText::FileName(QString("invoice") + QChar(0x202e) + "fdp.exe"), QString("invoicefdp.exe"));
+    QCOMPARE(SafeText::FileName("a\nb\r.txt"), QString("ab.txt"));
+    QCOMPARE(SafeText::FileName("C:evil.txt"), QString("Cevil.txt"));
+    QCOMPARE(SafeText::FileName(""), QString("download"));
+    QCOMPARE(SafeText::FileName("..."), QString("download"));
+    QCOMPARE(SafeText::FileName(QString(300, 'x') + ".txt").size(), 200);
+    QCOMPARE(SafeText::OneLine(QString("a") + QChar(0x2067) + "b\tc"), QString("abc"));
 }

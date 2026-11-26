@@ -10,6 +10,7 @@ class URITests : public QObject
 
 private slots:
     void uriTests();
+    void safeTextTests();
 };
 
 #endif // URITESTS_H
