@@ -376,7 +376,11 @@ static bool SyncMarkerDirectory()
     const int fd = open(GetDataDir().string().c_str(), O_RDONLY);
     if (fd < 0)
         return false;
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    const bool ok = fcntl(fd, F_FULLFSYNC, 0) == 0 || fsync(fd) == 0;
+#else
     const bool ok = fsync(fd) == 0;
+#endif
     close(fd);
     return ok;
 #else
@@ -4146,6 +4150,25 @@ bool CTxDB::LoadBlockIndex()
     if (fStartupWasUnclean && !fReadOnly && rollbackStatus == TXDB_READ_NOT_FOUND &&
         pindexBest->pprev && !PlanStartupRollback(*this, pindexBest->pprev))
         return false;
+
+    {
+        std::map<unsigned int, uint64_t> mapFileEnd;
+        // Best chain below the recent window; that window is read below and repaired from peers.
+        for (const CBlockIndex* p = pindexBest; p; p = p->pprev)
+        {
+            if (p->nBlockPos == 0 || p->nHeight > nBestHeight - nScanDepth)
+                continue;
+            uint64_t& nEnd = mapFileEnd[p->nFile];
+            nEnd = std::max<uint64_t>(nEnd, (uint64_t)p->nBlockPos + 1);
+        }
+        std::string strMissing;
+        if (!CheckBlockFilesPresent(GetDataDir(), mapFileEnd, strMissing))
+        {
+            strLoadBlockIndexError = strMissing + ". Restore that file, or remove the chain database and block "
+                                     "files (keep wallet.dat) and resync.";
+            return error("LoadBlockIndex() : %s", strLoadBlockIndexError.c_str());
+        }
+    }
 
     printf("Verifying last %i blocks at level %i\n", nCheckDepth, nCheckLevel);
     for (CBlockIndex* pindex = pindexBest;

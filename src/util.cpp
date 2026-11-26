@@ -1562,6 +1562,10 @@ bool FileCommit(FILE *fileout)
         return false;
 #ifdef WIN32
     return _commit(_fileno(fileout)) == 0;
+#elif defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fileno(fileout), F_FULLFSYNC, 0) == 0)
+        return true;
+    return fsync(fileno(fileout)) == 0;
 #else
     return fsync(fileno(fileout)) == 0;
 #endif
