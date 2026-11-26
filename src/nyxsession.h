@@ -36,6 +36,7 @@ static const size_t NYX_HS_FIXED_PQ = 230 + 1088 + 8 + 3309;
 static const size_t NYX_ENV_LEN = 70;                // ctype 1, logicalId 16, convAddr 20, groupId 32, flags 1
 static const uint8_t NYX_CTYPE_MSG = 0;
 static const uint8_t NYX_CTYPE_SENT = 1;             // sent-sync to the sender's own devices
+static const uint8_t NYX_ENV_FILE = 0x01;            // envelope flag: text is an IPFS attachment record
 static const size_t NYX_FANOUT_MAX = 31;             // 16 recipient + 15 own devices
 static const size_t NYX_GROUP_COPIES_MAX = 64;       // copies of one group message, all members and own devices
 

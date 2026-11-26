@@ -4,6 +4,9 @@
 #include <QDialog>
 #include <QStringList>
 
+#include <functional>
+#include <string>
+
 #include "json/json_spirit_value.h"
 
 class QComboBox;
@@ -17,6 +20,7 @@ class QTextBrowser;
 class QTextEdit;
 class QCheckBox;
 class QWidget;
+namespace ipfs { namespace http { struct TransferControl; } }
 
 /** Nyx v2 identity, devices, contact verification and session threads. */
 class NyxV2Dialog : public QDialog
@@ -44,6 +48,7 @@ private slots:
     void refreshThreads();
     void onThreadSelected();
     void onSend();
+    void onAttach();
     void onGroupCreate();
     void onGroupMember(const QString& op);
 
@@ -52,6 +57,11 @@ private:
     QString mode() const;
     bool run(const QStringList& params, json_spirit::Value& out);
     void showResult(const json_spirit::Value& v);
+    void onDownload(const QString& logicalId);
+    /** Runs job on a worker thread behind a progress dialog whose Cancel sets the transfer's cancel flag. */
+    bool transfer(const QString& label,
+                  const std::function<bool(ipfs::http::TransferControl*, json_spirit::Object&, std::string&)>& job,
+                  json_spirit::Object& out, QString& err);
 
     QLineEdit *addrEdit;
     QComboBox *modeBox;
@@ -80,6 +90,7 @@ private:
     QListWidget *threadList;
     QTextBrowser *threadView;
     QLineEdit *composer;
+    QPushButton *attachButton;
     QLabel *threadInfo;
 
     QTextBrowser *resultView;

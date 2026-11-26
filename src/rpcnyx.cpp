@@ -14,6 +14,7 @@
 #include "nyxext.h"
 #include "nyxgroup.h"
 #include "nyxidentity.h"
+#include "pod.h"
 
 #include <boost/lexical_cast.hpp>
 
@@ -1231,6 +1232,9 @@ static Value nyx_session(const Array& params)
         "nyx session list <address>                 Sessions of this node's device for <address>\n"
         "nyx session messages <address> [peer]      Session inbox and sent messages (decrypted once, stored sealed)\n"
         "nyx session delete <address> <peer>        Erase the session state with <peer>\n"
+        "nyx session sendfile <from> <to> <path> [mime]   Encrypt a file, upload the ciphertext to IPFS, send the key\n"
+        "nyx session fetchfile <address> <logical_id> <dest>   Fetch, verify and decrypt a received attachment\n"
+        "  (both need -enablefilerpc=1 and a reachable IPFS API, -ipfsapi; see docs/ipfs.md)\n"
         "nyx session groupcreate <address> <name> <member>...  Group over sessions (max 10 members incl. you)\n"
         "nyx session groupsend <address> <gid> <message>\n"
         "nyx session groupadd|groupremove <address> <gid> <member>   Owner only; a removed member gets no later message\n"
@@ -1244,6 +1248,23 @@ static Value nyx_session(const Array& params)
     {
         Object o;
         if (!NyxSessSend(params[2].get_str(), params[3].get_str(), params[4].get_str(), o, sError))
+            throw JSONRPCError(-13, sError);
+        return o;
+    }
+    if (op == "sendfile" && (params.size() == 5 || params.size() == 6))
+    {
+        PodRequireFileRpc("nyx session sendfile");
+        Object o;
+        if (!NyxFileSend(params[2].get_str(), params[3].get_str(), params[4].get_str(),
+                         params.size() == 6 ? params[5].get_str() : "", NULL, o, sError))
+            throw JSONRPCError(-13, sError);
+        return o;
+    }
+    if (op == "fetchfile" && params.size() == 5)
+    {
+        PodRequireFileRpc("nyx session fetchfile");
+        Object o;
+        if (!NyxFileFetch(params[2].get_str(), params[3].get_str(), params[4].get_str(), NULL, o, sError))
             throw JSONRPCError(-13, sError);
         return o;
     }

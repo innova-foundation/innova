@@ -7,6 +7,7 @@
 
 #include "parallelverify.h"
 #include "init.h"
+#include "ipfsattach.h"
 #include "clientversion.h"
 #include "nullsend_driver.h"
 #include "blockprofile.h"
@@ -845,6 +846,12 @@ std::string HelpMessage()
         "  -mininput=<amt>        " + _("When creating transactions, ignore inputs with value less than this (default: 0.01)") + "\n" +
         "  -enablefilerpc         " + _("Allow the RPC commands that read a file path on this machine (proofofdata, hyperfileupload, hyperfilepod, and podverify's file-target form) and publish what they find. Off by default: an RPC caller could otherwise publish any file this node's user can read (default: 0)") + "\n" +
         "  -hyperfilelocal        " + _("Enable Hyperfile IPFS commands (default: 1)") + "\n" +
+        "  -ipfsapi=<host:port>   " + _("IPFS HTTP API for Nyx file attachments, normally a local kubo node (default: 127.0.0.1:5001)") + "\n" +
+        "  -ipfsfallback=<url>    " + _("IPFS API used when -ipfsapi is unreachable, e.g. a pinning service (default: none)") + "\n" +
+        "  -ipfsproxy=<ip:port>   " + _("SOCKS5 proxy for non-loopback IPFS endpoints (default: -tor, else -proxy, else the bundled tor with -nativetor; 0 = none)") + "\n" +
+        "  -ipfstimeout=<n>       " + _("Total seconds allowed for one IPFS request (default: 600)") + "\n" +
+        "  -ipfsconnecttimeout=<n> " + _("Seconds allowed to connect to an IPFS endpoint (default: 15)") + "\n" +
+        "  -ipfsmaxfile=<n>       " + _("Largest file attachment in MiB (default: 100)") + "\n" +
         "  -hyperfileip=<host:port> " + _("IPFS API endpoint Hyperfile uploads through. Its operator sees the file contents and this node's IP. There is no fallback endpoint (default: ipfs.innova-foundation.com:5001)") + "\n" +
 #ifdef QT_GUI
         "  -server                " + _("Accept command line and JSON-RPC commands") + "\n" +
@@ -1893,6 +1900,7 @@ bool AppInit2()
     SoftSetBoolArg("-hyperfilelocal", true);
     SoftSetArg("-hyperfileip", "ipfs.innova-foundation.com:5001");
     fHyperfileLocal = GetBoolArg("-hyperfilelocal");
+    IpfsApplyArgs();
 
     if (mapArgs.count("-bind"))
     {

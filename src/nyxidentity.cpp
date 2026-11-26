@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "nyxidentity.h"
+#include "ipfsattach.h"
 #include "nyxembed.h"
 #include "nyxgroup.h"
 #include "nyxsession.h"
@@ -2043,8 +2044,8 @@ static bool SealToDevice(const std::string& local, const NyxLocalSide& me, NyxPi
     return true;
 }
 
-bool NyxSessSend(const std::string& sFrom, const std::string& sTo, const std::string& text, Object& out,
-                 std::string& sError)
+static bool SessSend(const std::string& sFrom, const std::string& sTo, const std::string& text, bool fRecord,
+                     Object& out, std::string& sError)
 {
     std::vector<NyxBytes> vBodies, vSync, vPub;
     NyxPin pinCopy;
@@ -2089,6 +2090,7 @@ bool NyxSessSend(const std::string& sFrom, const std::string& sTo, const std::st
         env.ctype = NYX_CTYPE_MSG;
         GetRandBytes(env.logicalId, 16);
         memcpy(env.convAddr, local.data(), 20);
+        env.flags = fRecord ? NYX_ENV_FILE : 0;
         env.text = text;
         NyxBytes pt[2];
         pt[0] = env.Serialize();
@@ -2158,6 +2160,37 @@ bool NyxSessSend(const std::string& sFrom, const std::string& sTo, const std::st
         return false;
     }
     return true;
+}
+
+bool NyxSessSend(const std::string& sFrom, const std::string& sTo, const std::string& text, Object& out,
+                 std::string& sError)
+{
+    if (IpfsAttachIsRecord(text))
+    {
+        sError = "Message text may not start with the attachment tag.";
+        return false;
+    }
+    return SessSend(sFrom, sTo, text, false, out, sError);
+}
+
+bool NyxSessSendAttachment(const std::string& sFrom, const std::string& sTo, const IpfsAttachRecord& r, Object& out,
+                           std::string& sError)
+{
+    std::string text = IpfsAttachEncode(r);
+    const bool fOk = SessSend(sFrom, sTo, text, true, out, sError);
+    OPENSSL_cleanse(&text[0], text.size());
+    return fOk;
+}
+
+static Object AttachmentInfo(const IpfsAttachRecord& r)
+{
+    Object a;
+    a.push_back(Pair("cid", r.cid));
+    a.push_back(Pair("name", r.name));
+    a.push_back(Pair("mime", r.mime));
+    a.push_back(Pair("size", (boost::int64_t)r.size));
+    a.push_back(Pair("sha256", HexStr(r.sha256, r.sha256 + 32)));
+    return a;
 }
 
 static std::string AddrStr(const uint8_t h[20])
@@ -2244,11 +2277,50 @@ bool NyxSessMessages(const std::string& sAddr, const std::string& sPeer, Array& 
         o.push_back(Pair("time", t));
         o.push_back(Pair("logical_id", Hex((const uint8_t*)plain.data() + 45, 16)));
         o.push_back(Pair("mode", plain[61] == NYX_MODE_PQ ? "pq" : "classical"));
-        o.push_back(Pair("text", plain.substr(62)));
+        IpfsAttachRecord rec;
+        std::string body = plain.substr(62);
+        if (IpfsAttachIsRecord(body) && IpfsAttachDecode(body, rec))
+        {
+            o.push_back(Pair("text", "[file] " + rec.name));
+            o.push_back(Pair("attachment", AttachmentInfo(rec)));
+        }
+        else
+            o.push_back(Pair("text", IpfsAttachIsRecord(body) ? std::string("[malformed attachment]") : body));
+        OPENSSL_cleanse(&body[0], body.size());
         out.push_back(o);
         OPENSSL_cleanse(&plain[0], plain.size());
     }
     return true;
+}
+
+bool NyxSessAttachment(const std::string& sAddr, const std::string& sLogicalId, IpfsAttachRecord& r,
+                       std::string& sError)
+{
+    LOCK(cs_nyxid);
+    std::string local;
+    if (!Ready(sError) || !ParseAddr(sAddr, local, NULL, sError))
+        return false;
+    const std::vector<unsigned char> id = ParseHex(sLogicalId);
+    if (id.size() != 16)
+    {
+        sError = "logical_id must be 32 hex characters.";
+        return false;
+    }
+    std::vector<std::pair<std::string, std::string> > v;
+    PrefixScan(NYX_DB_INBOX + local, v);
+    bool fFound = false;
+    for (size_t i = 0; i < v.size() && !fFound; ++i)
+    {
+        std::string plain;
+        if (NyxStoreOpen(skCache, v[i].first, v[i].second, plain) && plain.size() >= 62
+            && memcmp(plain.data() + 45, &id[0], 16) == 0)
+            fFound = IpfsAttachDecode(plain.substr(62), r);
+        if (!plain.empty())
+            OPENSSL_cleanse(&plain[0], plain.size());
+    }
+    if (!fFound)
+        sError = "No attachment with that logical_id in this address's session messages.";
+    return fFound;
 }
 
 bool NyxSessDelete(const std::string& sAddr, const std::string& sPeer, Object& out, std::string& sError)
@@ -2887,6 +2959,11 @@ bool NyxGroupCreate2(const std::string& from, const std::string& name, const std
 bool NyxGroupSend2(const std::string& from, const std::string& gid, const std::string& text, Object& out,
                    std::string& sError)
 {
+    if (IpfsAttachIsRecord(text))
+    {
+        sError = "Message text may not start with the attachment tag.";
+        return false;
+    }
     const bool ok = GroupAction(NYX_G2_SEND, from, gid, text, std::vector<std::string>(), out, sError);
     GroupCatchUp();
     return ok;
@@ -3064,4 +3141,64 @@ static void SessHousekeeping(std::vector<NyxBytes>& vPub)
             SaveDev(it->first);
     }
     RetryHeld(vPub);
+}
+
+static std::string AttachTemp()
+{
+    boost::filesystem::path dir = GetDataDir() / "ipfs-tmp";
+    boost::system::error_code ec;
+    boost::filesystem::create_directories(dir, ec);
+    uint8_t r[16];
+    GetRandBytes(r, 16);
+    return (dir / (HexStr(r, r + 16) + ".enc")).string();
+}
+
+bool NyxFileSend(const std::string& sFrom, const std::string& sTo, const std::string& path, const std::string& mime,
+                 ipfs::http::TransferControl* ctrl, Object& out, std::string& sError)
+{
+    IpfsAttachRecord r;
+    const std::string tmp = AttachTemp();
+    bool fOk = IpfsAttachEncrypt(path, tmp, boost::filesystem::path(path).filename().string(), mime,
+                                 IpfsMaxFileBytes(), r, sError)
+               && IpfsAttachUpload(tmp, r.cid, ctrl, sError);
+    boost::system::error_code ec;
+    boost::filesystem::remove(tmp, ec);
+    if (!fOk)
+        return false;
+    Object o;
+    if (!NyxSessSendAttachment(sFrom, sTo, r, o, sError))
+    {
+        sError = "Uploaded as " + r.cid + " but not sent: " + sError;
+        return false;
+    }
+    out.push_back(Pair("attachment", AttachmentInfo(r)));
+    for (size_t i = 0; i < o.size(); ++i)
+        out.push_back(o[i]);
+    return true;
+}
+
+bool NyxFileFetch(const std::string& sAddr, const std::string& sLogicalId, const std::string& dest,
+                  ipfs::http::TransferControl* ctrl, Object& out, std::string& sError)
+{
+    IpfsAttachRecord r;
+    if (!NyxSessAttachment(sAddr, sLogicalId, r, sError))
+        return false;
+    boost::filesystem::path p(dest);
+    boost::system::error_code ec;
+    if (boost::filesystem::is_directory(p, ec))
+        p /= r.name;
+    if (boost::filesystem::exists(p, ec))
+    {
+        sError = p.string() + " already exists.";
+        return false;
+    }
+    const std::string tmp = AttachTemp();
+    const bool fOk = IpfsAttachDownload(r.cid, IpfsAttachCipherSize(r.size, r.name, r.mime), tmp, ctrl, sError)
+                     && IpfsAttachDecrypt(tmp, p.string(), r, sError);
+    boost::filesystem::remove(tmp, ec);
+    if (!fOk)
+        return false;
+    out.push_back(Pair("path", p.string()));
+    out.push_back(Pair("attachment", AttachmentInfo(r)));
+    return true;
 }

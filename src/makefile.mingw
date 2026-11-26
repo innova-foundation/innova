@@ -186,6 +186,7 @@ OBJS= \
     obj/nyxidentity.o \
     obj/nyxsession.o \
     obj/nyxsessionwire.o \
+    obj/ipfsattach.o \
     obj/nyxkeyring.o \
     obj/nyxpo.o \
     obj/nyxsafety.o \

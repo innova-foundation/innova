@@ -20,6 +20,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #include <curl/curl.h>
 #include <ipfs/http/transport.h>
 
+#include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -27,6 +29,40 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 namespace ipfs {
 
 namespace http {
+
+/** Limits and routing for every request. */
+struct TransportOptions {
+  long connect_timeout_s = 15;
+  long total_timeout_s = 600;
+  uint64_t max_response_bytes = 512ULL * 1024 * 1024;
+  /** SOCKS5 host:port; used for every non-loopback target when set. */
+  std::string proxy;
+};
+
+void SetTransportOptions(const TransportOptions& o);
+TransportOptions GetTransportOptions();
+
+/** True when url names 127.0.0.0/8, ::1 or localhost. */
+bool UrlIsLoopback(const std::string& url);
+
+/** Per-thread progress, cancel and exact response cap for the next requests. */
+struct TransferControl {
+  std::atomic<bool> cancel{false};
+  std::atomic<uint64_t> done{0};
+  std::atomic<uint64_t> total{0};
+  /** 0 = TransportOptions::max_response_bytes. */
+  uint64_t max_response_bytes = 0;
+};
+
+/** Installs c for this thread until destroyed. */
+class ScopedTransferControl {
+ public:
+  explicit ScopedTransferControl(TransferControl* c);
+  ~ScopedTransferControl();
+
+ private:
+  TransferControl* prev_;
+};
 
 /** Convenience class for talking basic HTTP, implemented using CURL. */
 class TransportCurl : public Transport {

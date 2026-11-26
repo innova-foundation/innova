@@ -27,6 +27,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <cctype>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -71,35 +73,74 @@ std::string replace_body;
  * @return true if 2xx */
 inline bool status_is_success(long code) { return code >= 200 && code <= 299; }
 
-/** Hard cap on a single response body. A CID names an object of any size and
- *  is supplied by whoever sent the chat message, so the transport must bound
- *  what it will buffer rather than trusting a check made after the fact. */
-static const uint64_t kMaxResponseBytes = 512ULL * 1024 * 1024;
+static std::mutex g_opts_mutex;
+static TransportOptions g_opts;
+static thread_local TransferControl* t_ctrl = nullptr;
 
-/** CURL callback for writing the result to a stream. */
-static size_t curl_cb_stream(
-    /** [in] Pointer to the result. */
-    char* ptr,
-    /** [in] Size each chunk of the result. */
-    size_t size,
-    /** [in] Number of chunks in the result. */
-    size_t nmemb,
-    /** [out] Response (a pointer to `std::iostream`). */
-    void* response_void) {
+void SetTransportOptions(const TransportOptions& o) {
+  std::lock_guard<std::mutex> l(g_opts_mutex);
+  g_opts = o;
+}
+
+TransportOptions GetTransportOptions() {
+  std::lock_guard<std::mutex> l(g_opts_mutex);
+  return g_opts;
+}
+
+ScopedTransferControl::ScopedTransferControl(TransferControl* c) : prev_(t_ctrl) {
+  t_ctrl = c;
+}
+ScopedTransferControl::~ScopedTransferControl() { t_ctrl = prev_; }
+
+bool UrlIsLoopback(const std::string& url) {
+  std::string h = url;
+  const size_t scheme = h.find("://");
+  if (scheme != std::string::npos) h = h.substr(scheme + 3);
+  h = h.substr(0, h.find('/'));
+  const size_t at = h.rfind('@');
+  if (at != std::string::npos) h = h.substr(at + 1);
+  if (!h.empty() && h[0] == '[') {
+    h = h.substr(1, h.find(']') == std::string::npos ? std::string::npos : h.find(']') - 1);
+  } else {
+    const size_t colon = h.find(':');
+    if (colon != std::string::npos && h.find(':', colon + 1) == std::string::npos)
+      h = h.substr(0, colon);
+  }
+  for (char& c : h) c = (char)tolower((unsigned char)c);
+  if (h == "localhost" || h == "::1") return true;
+  if (h.compare(0, 4, "127.") != 0) return false;
+  for (size_t i = 4; i < h.size(); ++i)
+    if (!isdigit((unsigned char)h[i]) && h[i] != '.') return false;
+  return true;
+}
+
+static uint64_t ResponseCap() {
+  if (t_ctrl && t_ctrl->max_response_bytes) return t_ctrl->max_response_bytes;
+  return GetTransportOptions().max_response_bytes;
+}
+
+static int curl_cb_progress(void*, curl_off_t dltotal, curl_off_t dlnow,
+                            curl_off_t ultotal, curl_off_t ulnow) {
+  if (!t_ctrl) return 0;
+  if (ultotal > 0 && ulnow < ultotal) {
+    t_ctrl->total = (uint64_t)ultotal;
+    t_ctrl->done = (uint64_t)ulnow;
+  } else if (dltotal > 0 || dlnow > 0) {
+    t_ctrl->total = (uint64_t)(dltotal > 0 ? dltotal : 0);
+    t_ctrl->done = (uint64_t)dlnow;
+  }
+  return t_ctrl->cancel ? 1 : 0;
+}
+
+/** CURL write callback; returning short of n aborts with CURLE_WRITE_ERROR. */
+static size_t curl_cb_stream(char* ptr, size_t size, size_t nmemb, void* response_void) {
   std::iostream* response = static_cast<std::iostream*>(response_void);
-
   const size_t n = size * nmemb;
-
-  /* Returning short of n aborts the transfer with CURLE_WRITE_ERROR, which
-   * Perform() turns into an exception. */
   const std::streampos written = response->tellp();
-  if (written < 0 ||
-      static_cast<uint64_t>(written) + n > kMaxResponseBytes) {
+  if (written < 0 || static_cast<uint64_t>(written) + n > ResponseCap()) {
     return 0;
   }
-
   response->write(ptr, n);
-
   return n;
 }
 
@@ -129,8 +170,6 @@ void TransportCurl::Fetch(const std::string& url,
     const std::string name("file" + std::to_string(i));
     static const char* content_type = "application/octet-stream";
 
-    //printf("FILEUPLOAD: %s", file.data.c_str());
-
     switch (file.type) {
       case FileUpload::Type::kFileContents:
         /* https://curl.haxx.se/libcurl/c/curl_formadd.html */
@@ -138,7 +177,7 @@ void TransportCurl::Fetch(const std::string& url,
                      /* name="..."; */
                      CURLFORM_COPYNAME, name.c_str(),
                      /* filename="..."; */
-                     CURLFORM_BUFFER, file.path.c_str(),
+                     CURLFORM_BUFFER, "blob",
                      /* File contents. */
                      CURLFORM_BUFFERPTR, file.data.c_str(),
                      /* File contents length. */
@@ -152,7 +191,7 @@ void TransportCurl::Fetch(const std::string& url,
                      /* name="..."; */
                      CURLFORM_COPYNAME, name.c_str(),
                      /* filename="..."; */
-                     CURLFORM_FILENAME, file.path.c_str(),
+                     CURLFORM_FILENAME, "blob",
                      /* Read the data from this file. */
                      CURLFORM_FILE, file.data.c_str(),
                      /* Content-Type: */
@@ -255,17 +294,11 @@ void TransportCurl::HandleSetup() {
    * an arbitrary third host. */
   curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, 0);
 
-  /* Bound the transfer in time as well as size. A stalled connection would
-   * otherwise hold the calling thread -- and, on the RPC path, cs_main -- open
-   * indefinitely. */
-  curl_easy_setopt(curl_, CURLOPT_CONNECTTIMEOUT, 30L);
   curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_LIMIT, 1L);
   curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_TIME, 120L);
-
-  /* Reject early when the server declares an oversized body. The write
-   * callback still enforces the cap when no length is declared. */
-  curl_easy_setopt(curl_, CURLOPT_MAXFILESIZE_LARGE,
-                   (curl_off_t)kMaxResponseBytes);
+  curl_easy_setopt(curl_, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl_, CURLOPT_XFERINFOFUNCTION, curl_cb_progress);
+  curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
 
   curl_is_setup_ = true;
 }
@@ -279,6 +312,15 @@ void TransportCurl::Perform(const std::string& url, std::iostream* response) {
 
   /* https://curl.haxx.se/libcurl/c/CURLOPT_WRITEDATA.html */
   curl_easy_setopt(curl_, CURLOPT_WRITEDATA, response);
+
+  const TransportOptions o = GetTransportOptions();
+  curl_easy_setopt(curl_, CURLOPT_CONNECTTIMEOUT, o.connect_timeout_s);
+  curl_easy_setopt(curl_, CURLOPT_TIMEOUT, o.total_timeout_s);
+  curl_easy_setopt(curl_, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)ResponseCap());
+  /* Empty proxy also ignores *_proxy environment variables. */
+  const bool fProxy = !o.proxy.empty() && !UrlIsLoopback(url);
+  const std::string proxy = fProxy ? "socks5h://" + o.proxy : "";
+  curl_easy_setopt(curl_, CURLOPT_PROXY, proxy.c_str());
 
   curl_error_[0] = '\0';
 
