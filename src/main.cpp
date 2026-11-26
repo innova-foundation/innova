@@ -22474,67 +22474,70 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
         pfrom->ClearBlockInFlight(hashBlock);
 
-        LOCK(cs_main);
-        bool fAccepted = ProcessBlock(pfrom, &block);
-        if (fAccepted)
         {
-            pfrom->nLastBlockRecv = GetTime();
-            pfrom->nLastBlockDelivered = pfrom->nLastBlockRecv;
-            std::map<uint256, CBlockIndex*>::iterator miAccepted = mapBlockIndex.find(hashBlock);
-            if (miAccepted != mapBlockIndex.end())
-                pfrom->UpdateBestKnownBlock(miAccepted->second->nHeight, hashBlock);
-            if (pfrom->nBestKnownHeight > pfrom->nChainHeight)
-                pfrom->nChainHeight = pfrom->nBestKnownHeight;
-            LOCK(cs_mapAlreadyAskedFor);
-            mapAlreadyAskedFor.erase(inv);
-        }
-
-        if (block.nDoS)
-            pfrom->Misbehaving(block.nDoS, "block validation DoS score");
-
-        // Chain sync forward after accepting a new block, bounded so duplicate
-        // orphan/header churn cannot amplify getblocks/getheaders loops.
-        // The header queue extends itself; otherwise headers are asked, getblocks only when
-        // the last getheaders went unanswered.
-        if (fAccepted && !pfrom->HeaderFetchActive() && pfrom->ShouldRequestBlockCatchup())
-        {
-            const int64_t nCatchupNow = GetTime();
-            if (HeadersRequestUnanswered(pfrom->fGetHeadersOutstanding, pfrom->nGetHeadersFirstSent, nCatchupNow))
-                pfrom->PushGetBlocks(pindexBest, uint256(0));
-            else if (!HeadersRequestOpen(pfrom->fGetHeadersOutstanding, pfrom->nGetHeadersSent, nCatchupNow))
-                pfrom->PushGetHeaders(CBlockLocator(pindexBest), uint256(0));
-        }
-
-        if (fSecMsgEnabled)
-            SecureMsgScanBlock(block);
-
-        if (IsInitialBlockDownload() && pfrom->nExpectedBatchSize > 0 && !pfrom->HeaderFetchActive())
-        {
-            pfrom->nBlocksReceivedInBatch++;
-
-            int nPrefetchThreshold = (pfrom->nExpectedBatchSize * 3) / 4;
-
-            if (!pfrom->fPrefetchSent && pfrom->nBlocksReceivedInBatch >= nPrefetchThreshold)
+            LOCK(cs_main);
+            bool fAccepted = ProcessBlock(pfrom, &block);
+            if (fAccepted)
             {
-                if (pfrom->hashLastBlockInBatch != 0 && mapBlockIndex.count(pfrom->hashLastBlockInBatch))
-                {
-                    CBlockIndex* pindexLast = mapBlockIndex[pfrom->hashLastBlockInBatch];
-                    pfrom->PushGetBlocks(pindexLast, uint256(0));
-                    pfrom->fPrefetchSent = true;
-                    if (fDebug)
-                        printf("Prefetch: Requesting next batch at %d/%d blocks (from height %d)\n",
-                               pfrom->nBlocksReceivedInBatch, pfrom->nExpectedBatchSize, pindexLast->nHeight);
-                }
-                else if (pindexBest)
-                {
+                pfrom->nLastBlockRecv = GetTime();
+                pfrom->nLastBlockDelivered = pfrom->nLastBlockRecv;
+                std::map<uint256, CBlockIndex*>::iterator miAccepted = mapBlockIndex.find(hashBlock);
+                if (miAccepted != mapBlockIndex.end())
+                    pfrom->UpdateBestKnownBlock(miAccepted->second->nHeight, hashBlock);
+                if (pfrom->nBestKnownHeight > pfrom->nChainHeight)
+                    pfrom->nChainHeight = pfrom->nBestKnownHeight;
+                LOCK(cs_mapAlreadyAskedFor);
+                mapAlreadyAskedFor.erase(inv);
+            }
+
+            if (block.nDoS)
+                pfrom->Misbehaving(block.nDoS, "block validation DoS score");
+
+            // Chain sync forward after accepting a new block, bounded so duplicate
+            // orphan/header churn cannot amplify getblocks/getheaders loops.
+            // The header queue extends itself; otherwise headers are asked, getblocks only when
+            // the last getheaders went unanswered.
+            if (fAccepted && !pfrom->HeaderFetchActive() && pfrom->ShouldRequestBlockCatchup())
+            {
+                const int64_t nCatchupNow = GetTime();
+                if (HeadersRequestUnanswered(pfrom->fGetHeadersOutstanding, pfrom->nGetHeadersFirstSent, nCatchupNow))
                     pfrom->PushGetBlocks(pindexBest, uint256(0));
-                    pfrom->fPrefetchSent = true;
-                    if (fDebug)
-                        printf("Prefetch: Requesting next batch at %d/%d blocks (fallback from best height %d)\n",
-                               pfrom->nBlocksReceivedInBatch, pfrom->nExpectedBatchSize, pindexBest->nHeight);
+                else if (!HeadersRequestOpen(pfrom->fGetHeadersOutstanding, pfrom->nGetHeadersSent, nCatchupNow))
+                    pfrom->PushGetHeaders(CBlockLocator(pindexBest), uint256(0));
+            }
+
+            if (IsInitialBlockDownload() && pfrom->nExpectedBatchSize > 0 && !pfrom->HeaderFetchActive())
+            {
+                pfrom->nBlocksReceivedInBatch++;
+
+                int nPrefetchThreshold = (pfrom->nExpectedBatchSize * 3) / 4;
+
+                if (!pfrom->fPrefetchSent && pfrom->nBlocksReceivedInBatch >= nPrefetchThreshold)
+                {
+                    if (pfrom->hashLastBlockInBatch != 0 && mapBlockIndex.count(pfrom->hashLastBlockInBatch))
+                    {
+                        CBlockIndex* pindexLast = mapBlockIndex[pfrom->hashLastBlockInBatch];
+                        pfrom->PushGetBlocks(pindexLast, uint256(0));
+                        pfrom->fPrefetchSent = true;
+                        if (fDebug)
+                            printf("Prefetch: Requesting next batch at %d/%d blocks (from height %d)\n",
+                                   pfrom->nBlocksReceivedInBatch, pfrom->nExpectedBatchSize, pindexLast->nHeight);
+                    }
+                    else if (pindexBest)
+                    {
+                        pfrom->PushGetBlocks(pindexBest, uint256(0));
+                        pfrom->fPrefetchSent = true;
+                        if (fDebug)
+                            printf("Prefetch: Requesting next batch at %d/%d blocks (fallback from best height %d)\n",
+                                   pfrom->nBlocksReceivedInBatch, pfrom->nExpectedBatchSize, pindexBest->nHeight);
+                    }
                 }
             }
         }
+
+        // pubkey cache only; runs without cs_main
+        if (fSecMsgEnabled)
+            SecureMsgScanBlock(block);
     }
 
 
