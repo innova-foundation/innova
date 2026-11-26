@@ -31,8 +31,13 @@ class CService;
 // Every byte is printable ASCII. The value transits std::string, c_str() and
 // snprintf on the resolver path, so an embedded NUL would truncate it.
 extern const char* IDNS_RENDEZVOUS_FAMILY;      // "idnsrv"
-static const int IDNS_RENDEZVOUS_VERSION = 1;   // the only version this build resolves
+static const int IDNS_RENDEZVOUS_VERSION = 1;
 static const size_t IDNS_RENDEZVOUS_MAX_VALUE = 96;
+// v2: "idnsrv2:" field *(";" field), fields in this order, each at most once:
+//   onion=<host>:<port>   ipfs=<cid>   pk=<64 lowercase hex>
+// At least one of onion and ipfs.
+static const int IDNS_SERVICE_VERSION = 2;
+static const size_t IDNS_SERVICE_MAX_VALUE = 320;
 static const size_t IDNS_ONION_V3_BASE32_LEN = 56;
 static const unsigned char IDNS_ONION_V3_VERSION_BYTE = 0x03;
 
@@ -66,11 +71,13 @@ class CIDnsRendezvous
 {
 public:
     int nVersion;
-    std::string strHost;   // lowercase, with the ".onion" suffix
+    std::string strHost;   // lowercase, with the ".onion" suffix; empty for an IPFS-only v2
     int nPort;
+    std::string strIpfsCid;
+    std::string strServicePk;
 
     CIDnsRendezvous() : nVersion(0), nPort(0) {}
-    bool IsNull() const { return strHost.empty(); }
+    bool IsNull() const { return strHost.empty() && strIpfsCid.empty(); }
     // The canonical value bytes for this descriptor. Empty if it is not valid.
     std::string ToValue() const;
 };
@@ -90,6 +97,11 @@ IDnsValueKind ClassifyIDnsValue(const std::string& strValue,
 bool ParseIDnsRendezvous(const std::string& strValue, CIDnsRendezvous& out,
                          std::string& strErr);
 
+// Build the canonical v2 value. strHost may be empty (no onion) if strCid is set.
+bool BuildIDnsService(const std::string& strHost, int nPort, const std::string& strCid,
+                      const std::string& strServicePk, std::string& strValueOut,
+                      std::string& strErr);
+
 // Build the canonical v1 value for a v3 onion host and port.
 bool BuildIDnsRendezvous(const std::string& strHost, int nPort,
                          std::string& strValueOut, std::string& strErr);
@@ -101,6 +113,10 @@ bool IsIDnsOnionV3Host(const std::string& strHost, std::string& strErr);
 // The value the built-in DNS server may answer with for a "dns:<name>" key. False
 // when unresolved or when the value is a rendezvous descriptor.
 bool GetIDnsRecordValue(const std::string& strDnsName, std::string& strValueOut);
+// The answerable value for a stored one; opens a name-sealed value, which is slow, so
+// callers hold no lock.
+bool ResolveIDnsRecordValue(const std::string& strDnsName, std::string strValue,
+                            std::string& strValueOut);
 
 // The configured SOCKS5 endpoint, from -idnssocks. False when rendezvous dialing
 // is disabled (-idnssocks=0) or the argument does not parse.

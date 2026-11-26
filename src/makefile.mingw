@@ -202,6 +202,7 @@ OBJS= \
     obj/idns.o \
     obj/idnspacket.o \
     obj/idnsdescriptor.o \
+    obj/idnsrecord.o \
     obj/namecoin.o \
     obj/utiltime.o \
     obj/stun.o \

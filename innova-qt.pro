@@ -440,6 +440,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/idns.h \
     src/idnspacket.h \
     src/idnsdescriptor.h \
+    src/idnsrecord.h \
     src/hooks.h \
     src/namecoin.h \
     src/collateral.h \
@@ -709,6 +710,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/idns.cpp \
     src/idnspacket.cpp \
     src/idnsdescriptor.cpp \
+    src/idnsrecord.cpp \
 	src/namecoin.cpp \
     src/collateral.cpp \
     src/activecollateralnode.cpp \
