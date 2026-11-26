@@ -23,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -48,7 +49,13 @@ Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
 {
     setWindowTitle(tr("IV5 seed"));
     setMinimumWidth(560);
-    QVBoxLayout* layout = new QVBoxLayout(this);
+    QVBoxLayout* outer = new QVBoxLayout(this);
+    QScrollArea* scroll = new QScrollArea();
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    QWidget* content = new QWidget();
+    QVBoxLayout* layout = new QVBoxLayout(content);
+    layout->setContentsMargins(0, 0, 0, 0);
 
     QGroupBox* statusGroup = new QGroupBox(tr("Status"));
     QFormLayout* statusForm = new QFormLayout(statusGroup);
@@ -174,16 +181,20 @@ Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
     m_vkSummary->setWordWrap(true);
     viewLayout->addWidget(m_vkSummary);
     layout->addWidget(viewGroup);
+    layout->addStretch();
+    scroll->setWidget(content);
+    outer->addWidget(scroll, 1);
 
     m_status = new QLabel();
     m_status->setWordWrap(true);
     m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    layout->addWidget(m_status);
+    outer->addWidget(m_status);
 
     QDialogButtonBox* buttons = new QDialogButtonBox(this);
     QPushButton* refresh = buttons->addButton(tr("Refresh"), QDialogButtonBox::ActionRole);
     buttons->addButton(QDialogButtonBox::Close);
-    layout->addWidget(buttons);
+    outer->addWidget(buttons);
+    resize(640, 760);
 
     connect(buttons, SIGNAL(rejected()), this, SLOT(reject()));
     connect(refresh, SIGNAL(clicked()), this, SLOT(refreshStatus()));
