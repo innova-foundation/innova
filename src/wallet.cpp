@@ -1814,10 +1814,17 @@ int64_t CWallet::IncOrderPosNext(CWalletDB *pwalletdb)
     return nRet;
 }
 
-CWallet::TxItems CWallet::OrderedTxItems(std::list<CAccountingEntry>& acentries, std::string strAccount, bool fShowCoinstake)
+CWallet::TxItems CWallet::OrderedTxItems(std::list<CAccountingEntry>& acentries, std::string strAccount, bool fShowCoinstake,
+                                         CWalletDB* pwalletdb)
 {
     AssertLockHeld(cs_wallet); // mapWallet
-    CWalletDB walletdb(strWalletFile);
+    std::unique_ptr<CWalletDB> pdbOwned;
+    if (!pwalletdb)
+    {
+        pdbOwned.reset(new CWalletDB(strWalletFile));
+        pwalletdb = pdbOwned.get();
+    }
+    CWalletDB& walletdb = *pwalletdb;
 
     // First: get all CWalletTx and CAccountingEntry into a sorted-by-order multimap.
     TxItems txOrdered;
@@ -1840,7 +1847,7 @@ CWallet::TxItems CWallet::OrderedTxItems(std::list<CAccountingEntry>& acentries,
 }
 
 bool CWallet::WalletUpdateSpentChecked(const CTransaction& tx, bool fBlock,
-                                       std::string& strErrorOut)
+                                       std::string& strErrorOut, CWalletDB* pwalletdb)
 {
     strErrorOut.clear();
     // Anytime a signature is successfully verified, it's proof the outpoint is spent.
@@ -1868,7 +1875,7 @@ bool CWallet::WalletUpdateSpentChecked(const CTransaction& tx, bool fBlock,
                 {
                     printf("WalletUpdateSpent found spent coins\n");
                     wtx.MarkSpent(txin.prevout.n);
-                    if (!wtx.WriteToDisk())
+                    if (!wtx.WriteToDisk(pwalletdb))
                     {
                         strErrorOut = strprintf("failed to persist spent wallet input %s:%u",
                                                 txin.prevout.hash.ToString().substr(0, 20).c_str(),
@@ -1905,7 +1912,7 @@ bool CWallet::WalletUpdateSpentChecked(const CTransaction& tx, bool fBlock,
                 if (IsMine(txout))
                 {
                     wtx.MarkUnspent(&txout - &tx.vout[0]);
-                    if (!wtx.WriteToDisk())
+                    if (!wtx.WriteToDisk(pwalletdb))
                     {
                         strErrorOut = strprintf("failed to persist wallet output state for %s",
                                                 hash.ToString().substr(0, 20).c_str());
@@ -1937,11 +1944,18 @@ void CWallet::MarkDirty()
     }
 }
 
-bool CWallet::AddToWallet(const CWalletTx& wtxIn)
+bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdb)
 {
     uint256 hash = wtxIn.GetHash();
     {
         LOCK(cs_wallet);
+        // One handle for every write below: each close of a temporary one syncs the log.
+        std::unique_ptr<CWalletDB> pdbOwned;
+        if (!pwalletdb)
+        {
+            pdbOwned.reset(new CWalletDB(strWalletFile));
+            pwalletdb = pdbOwned.get();
+        }
         // Inserts only if not already there, returns tx inserted or tx found
         pair<map<uint256, CWalletTx>::iterator, bool> ret = mapWallet.insert(make_pair(hash, wtxIn));
         CWalletTx& wtx = (*ret.first).second;
@@ -1950,7 +1964,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
         if (fInsertedNew)
         {
             wtx.nTimeReceived = GetAdjustedTime();
-            wtx.nOrderPos = IncOrderPosNext();
+            wtx.nOrderPos = IncOrderPosNext(pwalletdb);
 
             wtx.nTimeSmart = wtx.nTimeReceived;
             if (wtxIn.hashBlock != 0)
@@ -1963,7 +1977,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
                         // Tolerate times up to the last timestamp in the wallet not more than 5 minutes into the future
                         int64_t latestTolerated = latestNow + 300;
                         std::list<CAccountingEntry> acentries;
-                        TxItems txOrdered = OrderedTxItems(acentries);
+                        TxItems txOrdered = OrderedTxItems(acentries, "", true, pwalletdb);
                         for (TxItems::reverse_iterator it = txOrdered.rbegin(); it != txOrdered.rend(); ++it)
                         {
                             CWalletTx *const pwtx = (*it).second.first;
@@ -2030,7 +2044,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
 
         // Write to disk
         if (fInsertedNew || fUpdated)
-            if (!wtx.WriteToDisk())
+            if (!wtx.WriteToDisk(pwalletdb))
                 return false;
 #ifndef QT_GUI
         // If default receiving address gets used, replace it with a new one
@@ -2054,7 +2068,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
         // since AddToWallet is called directly for self-originating transactions, check for consumption of own coins
         std::string strSpentError;
         if (!WalletUpdateSpentChecked(wtx, (wtxIn.hashBlock != 0),
-                                      strSpentError))
+                                      strSpentError, pwalletdb))
             return error("AddToWallet() : %s", strSpentError.c_str());
 
         // Notify UI of new or updated transaction
@@ -2660,8 +2674,10 @@ void CWalletTx::AddSupportingTransactions(CTxDB& txdb)
     reverse(vtxPrev.begin(), vtxPrev.end());
 }
 
-bool CWalletTx::WriteToDisk()
+bool CWalletTx::WriteToDisk(CWalletDB* pwalletdb)
 {
+    if (pwalletdb)
+        return pwalletdb->WriteTx(GetHash(), *this);
     return CWalletDB(pwallet->strWalletFile).WriteTx(GetHash(), *this);
 }
 

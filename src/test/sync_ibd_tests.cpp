@@ -224,6 +224,32 @@ BOOST_AUTO_TEST_CASE(a_bdb_write_fsyncs_the_pending_ibd_batch_first)
     InitIBDBatching();
 }
 
+static DB_LSN LastCheckpointLsn()
+{
+    DB_TXN_STAT* pstat = NULL;
+    BOOST_REQUIRE_EQUAL(bitdb.dbenv.txn_stat(&pstat, 0), 0);
+    const DB_LSN lsn = pstat->st_last_ckp;
+    free(pstat);
+    return lsn;
+}
+
+BOOST_AUTO_TEST_CASE(a_wallet_write_does_not_checkpoint_on_every_close)
+{
+    bitdb.dbenv.txn_checkpoint(0, 0, 0);
+    const DB_LSN before = LastCheckpointLsn();
+    for (int i = 0; i < 3; i++)
+    {
+        CWalletDB walletdb(pwalletMain->strWalletFile);
+        BOOST_CHECK(walletdb.WriteName("lazy-checkpoint-test", strprintf("%d", i)));
+    }
+    const DB_LSN after = LastCheckpointLsn();
+    BOOST_CHECK_MESSAGE(before.file == after.file && before.offset == after.offset,
+                        "closing a wallet handle forced a checkpoint");
+    bitdb.dbenv.txn_checkpoint(0, 0, 0);
+    const DB_LSN forced = LastCheckpointLsn();
+    BOOST_CHECK(forced.file != after.file || forced.offset != after.offset);
+}
+
 static std::string strIBDFlushFailure;
 static void RecordIBDFlushFailure(const std::string& s) { strIBDFlushFailure = s; }
 
