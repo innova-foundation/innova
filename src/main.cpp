@@ -21121,7 +21121,32 @@ int64_t FindBlockFrameMagic(FILE* file, int64_t nPos)
     return -1;
 }
 
-bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete)
+CBlockImportScope::CBlockImportScope(bool fReindexing)
+{
+    fImporting = true;
+    fReindex = fReindexing;
+}
+
+CBlockImportScope::~CBlockImportScope()
+{
+    fImporting = false;
+    fReindex = false;
+    FlushIBDBatch();
+}
+
+int HighestIndexedHeight(bool* pfOrphans)
+{
+    LOCK(cs_main);
+    int nHighest = -1;
+    for (const auto& item : mapBlockIndex)
+        if (item.second && item.second->nHeight > nHighest)
+            nHighest = item.second->nHeight;
+    if (pfOrphans)
+        *pfOrphans = !mapOrphanBlocks.empty();
+    return nHighest;
+}
+
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete, int* pnFailed)
 {
     int64_t nStart = GetTimeMillis();
 
@@ -21209,6 +21234,8 @@ bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete)
            nLoaded, nFailed, nSkipped, nKnown, GetTimeMillis() - nStart);
     if (pfComplete)
         *pfComplete = fEndOfFile;
+    if (pnFailed)
+        *pnFailed = nFailed;
     // Import is the only cold connect-from-genesis path, and the node may exit
     // before RPC is reachable, so emit the phase breakdown here as well.
     if (fBlockProfile)

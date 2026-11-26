@@ -2532,13 +2532,13 @@ bool AppInit2()
     // The journal names the stage directory, so recover before any cleanup
     Bootstrap::RecoverJournal(GetDataDir());
     // An unfinished reindex resumes whether or not -reindex is given again.
-    const bool fReindex = GetBoolArg("-reindex", false) || !Bootstrap::ReadReindexState(GetDataDir()).empty();
+    const bool fReindexStart = GetBoolArg("-reindex", false) || !Bootstrap::ReadReindexState(GetDataDir()).empty();
     bool fBootstrapRun = false;
     // An unfinished rollback must not be overwritten by a new apply
     const bool fJournalLeft = fs::exists(GetDataDir() / Bootstrap::JOURNAL_FILENAME);
     if (fJournalLeft)
         printf("Bootstrap: %s still present, not applying a bootstrap this start\n", Bootstrap::JOURNAL_FILENAME.c_str());
-    if (!fTestNet && !fRegTest && !fJournalLeft && !fReindex)
+    if (!fTestNet && !fRegTest && !fJournalLeft && !fReindexStart)
     {
       try
       {
@@ -2670,7 +2670,7 @@ bool AppInit2()
     if (fBootstrapRescan)
         mapArgs["-rescan"] = "1";
 
-    if (fReindex)
+    if (fReindexStart)
     {
         std::string strReindexError;
         uiInterface.InitMessage(_("Preparing to reindex..."));
@@ -3493,11 +3493,10 @@ bool AppInit2()
 
     fFullReplayVerify = GetBoolArg("-fullreplayverify", false);
 
-    // The import paths below run ConnectBlock, which for shielded chains needs the
-    // ZK proof context (SeedGenesisCommitments / CreateBlindCommitment). It is
-    // otherwise initialized at node start (Step 11), after this step, so initialize
-    // it now when importing. Idempotent (boost::call_once) -> the Step 11 call no-ops.
-    if (mapArgs.count("-replayblocks") || mapArgs.count("-loadblock"))
+    // Every import below runs ConnectBlock, which needs the ZK proof context.
+    fs::path pathBootstrap = GetDataDir() / "bootstrap.dat";
+    if (mapArgs.count("-replayblocks") || mapArgs.count("-loadblock") || fReindexStart ||
+        fs::exists(pathBootstrap))
     {
         if (!CZKContext::Initialize())
             return InitError(_("Failed to initialize the zero-knowledge proof context for block import."));
@@ -3583,10 +3582,12 @@ bool AppInit2()
         ReplayExit(0);
     }
 
-    if (fReindex)
+    if (fReindexStart)
     {
+        CBlockImportScope importScope(true);
         const std::vector<fs::path> vReindex = Bootstrap::ReindexFiles(GetDataDir());
         bool fReindexDone = true;
+        int nReindexFailed = 0;
         for (size_t i = 0; i < vReindex.size() && fReindexDone; i++)
         {
             printf("Reindex: block file %u of %u (%s)\n", (unsigned)i + 1, (unsigned)vReindex.size(),
@@ -3597,7 +3598,9 @@ bool AppInit2()
             if (!file)
                 return InitError(strprintf(_("Could not open %s for the reindex"), vReindex[i].string().c_str()));
             bool fComplete = false;
-            LoadExternalBlockFile(file, false, &fComplete);
+            int nFailed = 0;
+            LoadExternalBlockFile(file, false, &fComplete, &nFailed);
+            nReindexFailed += nFailed;
             fReindexDone = fComplete && !ShutdownRequested();
         }
         if (ShutdownRequested())
@@ -3607,14 +3610,31 @@ bool AppInit2()
         }
         if (!fReindexDone)
             return InitError(_("The reindex stopped before the end of a block file; restart to resume it. See debug.log."));
-        if (!Bootstrap::FinishReindex(GetDataDir()))
-            printf("Reindex: could not remove %s\n", (GetDataDir() / Bootstrap::REINDEX_DIRNAME).string().c_str());
-        printf("Reindex: complete at height %d\n", nBestHeight);
+        bool fOrphans = false;
+        const int nHighest = HighestIndexedHeight(&fOrphans);
+        if (nReindexFailed == 0 && !fOrphans && nHighest <= nBestHeight)
+        {
+            if (!Bootstrap::FinishReindex(GetDataDir()))
+                printf("Reindex: could not remove %s\n", (GetDataDir() / Bootstrap::REINDEX_DIRNAME).string().c_str());
+            printf("Reindex: complete at height %d\n", nBestHeight);
+        }
+        else
+        {
+            strMiscWarning = strprintf(_("Reindex incomplete: %d block(s) failed, tip %d of %d. "
+                                         "The original block files are kept in %s and the reindex resumes on the next start."),
+                                       nReindexFailed, nBestHeight, nHighest,
+                                       (GetDataDir() / Bootstrap::REINDEX_DIRNAME).string().c_str());
+            printf("Reindex: INCOMPLETE: %d failed, %s, tip %d, highest indexed %d; %s kept\n",
+                   nReindexFailed, fOrphans ? "blocks without a parent remain" : "no unconnected blocks",
+                   nBestHeight, nHighest, (GetDataDir() / Bootstrap::REINDEX_DIRNAME).string().c_str());
+            InitWarning(strMiscWarning);
+        }
     }
 
     if (mapArgs.count("-loadblock"))
     {
         uiInterface.InitMessage(_("Importing blockchain data file."));
+        CBlockImportScope importScope(false);
 
         for (string strFile : mapMultiArgs["-loadblock"])
         {
@@ -3638,20 +3658,26 @@ bool AppInit2()
         return false;
     }
 
-    fs::path pathBootstrap = GetDataDir() / "bootstrap.dat";
     if (fs::exists(pathBootstrap)) {
         uiInterface.InitMessage(_("Importing bootstrap blockchain data file."));
 
         FILE *file = fopen(pathBootstrap.string().c_str(), "rb");
         if (file) {
+            CBlockImportScope importScope(false);
             fs::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
             bool fComplete = false;
-            LoadExternalBlockFile(file, false, &fComplete);
-            // An interrupted import keeps the file; the next start resumes past known blocks.
-            if (fComplete)
+            int nFailed = 0;
+            LoadExternalBlockFile(file, false, &fComplete, &nFailed);
+            bool fOrphans = false;
+            const int nHighest = HighestIndexedHeight(&fOrphans);
+            // Anything short of a clean, complete import keeps the file for the next start.
+            if (fComplete && nFailed == 0 && !fOrphans && nHighest <= nBestHeight)
                 RenameOver(pathBootstrap, pathBootstrapOld);
-            else
+            else if (!fComplete)
                 printf("bootstrap.dat import interrupted; it resumes on the next start\n");
+            else
+                printf("bootstrap.dat import INCOMPLETE: %d failed, tip %d, highest indexed %d; file kept\n",
+                       nFailed, nBestHeight, nHighest);
         }
     }
 

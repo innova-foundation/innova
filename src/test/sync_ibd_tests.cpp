@@ -1304,6 +1304,30 @@ BOOST_AUTO_TEST_CASE(a_node_at_the_tip_stays_out_of_ibd_and_parks_relayed_blocks
     BOOST_CHECK(IsInitialBlockDownload());
 }
 
+BOOST_AUTO_TEST_CASE(an_import_sets_the_node_import_flags_and_syncs_on_exit)
+{
+    BOOST_REQUIRE(pindexBest != NULL);
+    TipPeers peers;
+    peers.Add(19741, nBestHeight + 1);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    {
+        CBlockImportScope scope(true);
+        BOOST_CHECK(fImporting);
+        BOOST_CHECK(fReindex);
+        BOOST_CHECK(IsInitialBlockDownload());
+        NoteUnsyncedIBDCommit();
+    }
+    BOOST_CHECK(!fImporting);
+    BOOST_CHECK(!fReindex);
+    BOOST_CHECK(!IBDBatchPending());
+    {
+        CBlockImportScope scope(false);
+        BOOST_CHECK(fImporting);
+        BOOST_CHECK(!fReindex);
+    }
+    BOOST_CHECK(!fImporting);
+}
+
 BOOST_AUTO_TEST_CASE(a_cs_vnodes_miss_repeats_the_last_answer)
 {
     BOOST_REQUIRE(pindexBest != NULL);
