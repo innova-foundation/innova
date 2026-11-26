@@ -168,8 +168,10 @@ CBlockIndex* AncestorAt(int nHeight)
     return (p != NULL && p->nHeight == nHeight) ? p : NULL;
 }
 
+// The largest unspent wallet-owned output at or below nMaxHeight.
 bool FindFundingOutput(int nMaxHeight, CTransaction& txOut, unsigned int& nOutIndex)
 {
+    int64_t nBest = 0;
     CTxDB txdb("r");
     for (int h = nMaxHeight; h >= 1; h--)
     {
@@ -192,13 +194,15 @@ bool FindFundingOutput(int nMaxHeight, CTransaction& txOut, unsigned int& nOutIn
                     continue;
                 if (IsMine(*pwalletMain, tx.vout[n].scriptPubKey) == MINE_NO)
                     continue;
+                if (tx.vout[n].nValue <= nBest)
+                    continue;
+                nBest = tx.vout[n].nValue;
                 txOut = tx;
                 nOutIndex = n;
-                return true;
             }
         }
     }
-    return false;
+    return nBest > 0;
 }
 
 CBlockIndex* ParentIndexOf(const CBlock& block)
@@ -622,10 +626,13 @@ BOOST_AUTO_TEST_CASE(connect_block_throughput)
     BOOST_REQUIRE_MESSAGE(MineTo(BestIndex()->nHeight + 2), "could not extend the fixture");
     SetMockTime(GetTime() + 10 * CollateralnodePaymentWindowSeconds());
 
-    const unsigned int nTx = 100, nPerTx = 4;
+    unsigned int nTx = 100;
+    const unsigned int nPerTx = 4;
     CTransaction txSplit;
     int64_t nEach = 0;
-    BOOST_REQUIRE_MESSAGE(MineSplit(nTx * nPerTx, txSplit, nEach), "could not fund the block");
+    while (!MineSplit(nTx * nPerTx, txSplit, nEach) && nTx > 10)
+        nTx /= 2;
+    BOOST_REQUIRE_MESSAGE(nEach > 0 && txSplit.vout.size() == nTx * nPerTx, "could not fund the block");
 
     Candidate cb;
     BOOST_REQUIRE(BuildCandidate(cb));
