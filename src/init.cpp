@@ -790,6 +790,10 @@ std::string HelpMessage()
         "  -bind=<addr>           " + _("Bind to given address. Use [host]:port notation for IPv6") + "\n" +
         "  -dnsseed               " + _("Find peers using DNS lookup (default: 1)") + "\n" +
         "  -onionseed             " + _("Find peers using .onion seeds (default: 0 unless -connect)") + "\n" +
+        "  -idns                  " + _("Run the IDNS resolver on UDP (default: 1)") + "\n" +
+        "  -idnsbindip=<ip>       " + _("IDNS resolver bind address (default: 127.0.0.1)") + "\n" +
+        "  -idnsport=<port>       " + _("IDNS resolver port (default: 6565)") + "\n" +
+        "  -idnsverbose=<n>       " + _("IDNS resolver log level (default: 0)") + "\n" +
         "  -idnssocks=<ip:port>   " + _("SOCKS5 endpoint used to reach an IDNS rendezvous descriptor's onion service; 0 disables rendezvous dialing (default: the bundled tor on 127.0.0.1:9089 with -nativetor=1, otherwise 127.0.0.1:9050)") + "\n" +
         "  -nativetor=<n>         " + _("Enable or disable Native Tor Onion Node (default: 0)") + "\n" +
         "  -torbridge=<line>      " + _("Reach the tor network through this bridge, e.g. \"obfs4 <ip:port> <fingerprint> cert=... iat-mode=0\"; may be given more than once (default: connect directly)") + "\n" +
@@ -3730,11 +3734,11 @@ bool AppInit2()
     {
         #define IDNS_PORT 6565
         int port = GetArg("-idnsport", IDNS_PORT);
-        int verbose = GetArg("-idnsverbose", 1);
-        if (port <= 0)
+        int verbose = GetArg("-idnsverbose", 0);
+        if (port <= 0 || port > 65535)
             port = IDNS_PORT;
         string suffix  = GetArg("-idnssuffix", "");
-        string bind_ip = GetArg("-idnsbindip", "");
+        string bind_ip = GetArg("-idnsbindip", IDNS_DEFAULT_BIND);
         string allowed = GetArg("-idnsallowed", "");
         string localcf = GetArg("-idnslocalcf", "");
         try {
@@ -3784,9 +3788,6 @@ bool AppInit2()
     startupBanner.Ready();
     // Loop until process is exit()ed from shutdown() function,
     // called from ThreadRPCServer thread when a "stop" command is received.
-    if(idns) {
-	    idns->Run();
-    }
     while (1)
         //MilliSleep(5000);
         sleep(5);

@@ -640,6 +640,7 @@ set(INNOVA_CXX_SOURCES
     src/pbkdf2.cpp
     src/stealth.cpp
     src/idns.cpp
+    src/idnspacket.cpp
     src/idnsdescriptor.cpp
     src/namecoin.cpp
     src/collateral.cpp
@@ -765,6 +766,7 @@ set(INNOVA_HEADERS
     src/script.h
     src/stealth.h
     src/idns.h
+    src/idnspacket.h
     src/idnsdescriptor.h
     src/hooks.h
     src/namecoin.h

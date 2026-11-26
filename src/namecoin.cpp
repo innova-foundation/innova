@@ -1852,6 +1852,65 @@ bool IsWalletLocked(NameTxReturn& ret)
     return false;
 }
 
+bool ReadNameValueFile(const boost::filesystem::path& dataDir, const std::string& strPath,
+                       std::vector<unsigned char>& vchOut, std::string& strErr)
+{
+    namespace fs = boost::filesystem;
+    const fs::path rel(strPath);
+    if (strPath.empty() || rel.is_absolute() || rel.has_root_path())
+    {
+        strErr = "value file must be a relative path inside <datadir>/" NAME_VALUE_DIR;
+        return false;
+    }
+    boost::system::error_code ec;
+    const fs::path base = fs::canonical(dataDir / NAME_VALUE_DIR, ec);
+    if (ec)
+    {
+        strErr = "<datadir>/" NAME_VALUE_DIR " does not exist";
+        return false;
+    }
+    const fs::path file = fs::canonical(base / rel, ec);
+    if (ec || !fs::is_regular_file(file, ec))
+    {
+        strErr = "value file not found";
+        return false;
+    }
+    // Symlinks and ".." are resolved above, so a prefix check confines the read.
+    fs::path::const_iterator itBase = base.begin(), itFile = file.begin();
+    bool fInside = true;
+    for (; itBase != base.end(); ++itBase, ++itFile)
+        if (itFile == file.end() || *itBase != *itFile)
+        {
+            fInside = false;
+            break;
+        }
+    if (!fInside || itFile == file.end())
+    {
+        strErr = "value file must be inside <datadir>/" NAME_VALUE_DIR;
+        return false;
+    }
+    std::ifstream ifs(file.string().c_str(), std::ios::binary | std::ios::ate);
+    if (!ifs)
+    {
+        strErr = "failed to open file";
+        return false;
+    }
+    const std::streamoff nSize = ifs.tellg();
+    if (nSize < 0 || nSize > (std::streamoff)MAX_VALUE_LENGTH)
+    {
+        strErr = "file is larger than maximum allowed size";
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    vchOut.assign((size_t)nSize, 0);
+    if (nSize > 0 && !ifs.read(reinterpret_cast<char*>(&vchOut[0]), nSize))
+    {
+        strErr = "failed to read file";
+        return false;
+    }
+    return true;
+}
+
 Value name_new(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() < 3 || params.size() > 5)
@@ -1861,7 +1920,7 @@ Value name_new(const Array& params, bool fHelp)
                 "<days> must be between 1 and 180 (six months).\n"
                 "Refused if the IDNS reset would expire the name before the term ends; start with -allowwipednames to override.\n"
                 "[address] to register the name to\n"
-                "If [valueAsFilepath] is non-zero it will interpret <value> as a filepath and try to write file contents in binary format\n"
+                "If [valueAsFilepath] is non-zero, <value> names a file inside <datadir>/namevalues whose bytes become the value\n"
                 "Cost is 0.9 INN To TX Fees and 0.1 To Name Registration."
                 + HelpRequiringPassphrase());
 
@@ -1884,21 +1943,9 @@ Value name_new(const Array& params, bool fHelp)
 
     if (fValueAsFilepath)
     {
-        string filepath = stringFromVch(vchValue);
-        std::ifstream ifs;
-        ifs.open(filepath.c_str(), std::ios::binary | std::ios::ate);
-        if (!ifs)
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to open file");
-        std::streampos fileSize = ifs.tellg();
-        if (fileSize > MAX_VALUE_LENGTH)
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "file is larger than maximum allowed size");
-
-        ifs.clear();
-        ifs.seekg(0, std::ios::beg);
-
-        vchValue.resize(fileSize);
-        if (!ifs.read(reinterpret_cast<char*>(&vchValue[0]), fileSize))
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to read file");
+        string strErr;
+        if (!ReadNameValueFile(GetDataDir(), stringFromVch(vchValue), vchValue, strErr))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
     }
 
     NameTxReturn ret = name_new(vchName, vchValue, nRentalDays, strAddress);
@@ -2044,7 +2091,7 @@ Value name_update(const Array& params, bool fHelp)
                 "Update name and value, add days to expiration time and transfer a name to diffrent address.\n"
                 "<days> must be between 0 and 180 (six months).\n"
                 "Refused if the IDNS reset would expire the name before the extended term ends; start with -allowwipednames to override.\n"
-                "If [valueAsFilepath] is non-zero it will interpret <value> as a filepath and try to write file contents in binary format."
+                "If [valueAsFilepath] is non-zero, <value> names a file inside <datadir>/namevalues whose bytes become the value."
                 + HelpRequiringPassphrase());
 
     if (!IsSynchronized())
@@ -2066,21 +2113,9 @@ Value name_update(const Array& params, bool fHelp)
 
     if (fValueAsFilepath)
     {
-        string filepath = stringFromVch(vchValue);
-        std::ifstream ifs;
-        ifs.open(filepath.c_str(), std::ios::binary | std::ios::ate);
-        if (!ifs)
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to open file");
-        std::streampos fileSize = ifs.tellg();
-        if (fileSize > MAX_VALUE_LENGTH)
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "file is larger than maximum allowed size");
-
-        ifs.clear();
-        ifs.seekg(0, std::ios::beg);
-
-        vchValue.resize(fileSize);
-        if (!ifs.read(reinterpret_cast<char*>(&vchValue[0]), fileSize))
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to read file");
+        string strErr;
+        if (!ReadNameValueFile(GetDataDir(), stringFromVch(vchValue), vchValue, strErr))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strErr);
     }
 
     NameTxReturn ret = name_update(vchName, vchValue, nRentalDays, strAddress);

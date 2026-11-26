@@ -200,6 +200,7 @@ OBJS= \
     obj/bloom.o \
     obj/state.o \
     obj/idns.o \
+    obj/idnspacket.o \
     obj/idnsdescriptor.o \
     obj/namecoin.o \
     obj/utiltime.o \
