@@ -870,4 +870,29 @@ BOOST_AUTO_TEST_CASE(reindex_stages_block_files_and_resumes)
     d.CheckKept();
 }
 
+BOOST_AUTO_TEST_CASE(mainnet_manifest_key_is_the_built_in_key_only)
+{
+    CKey key;
+    key.MakeNewKey(true);
+    const std::string other = HexStr(key.GetPubKey().Raw());
+    std::string strKey, strErr;
+    const bool fMain = Bootstrap::ResolveManifestKey(true, other, strKey, strErr);
+    BOOST_CHECK(strKey != other);
+    if (Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY.empty())
+    {
+        BOOST_CHECK(!fMain);
+        BOOST_CHECK(strErr.find("no release signing key") != std::string::npos);
+        BOOST_CHECK(strErr.find("-bootstrapmanifestpubkey does not apply on mainnet") != std::string::npos);
+    }
+    else
+    {
+        BOOST_CHECK(fMain);
+        BOOST_CHECK_EQUAL(strKey, Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY);
+    }
+    BOOST_CHECK(Bootstrap::ResolveManifestKey(false, other, strKey, strErr));
+    BOOST_CHECK_EQUAL(strKey, other);
+    BOOST_CHECK(Bootstrap::ResolveManifestKey(false, "", strKey, strErr));
+    BOOST_CHECK_EQUAL(strKey, Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

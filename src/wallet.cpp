@@ -4310,19 +4310,23 @@ bool CWallet::ConvertList(std::vector<CTxIn> vCoins, std::vector<int64_t>& vecAm
     return true;
 }
 
+bool SumSendAmounts(const vector<pair<CScript, int64_t> >& vecSend, int64_t& nTotalOut)
+{
+    int64_t nTotal = 0;
+    for (const pair<CScript, int64_t>& s : vecSend)
+    {
+        if (!MoneyRange(s.second) || !MoneyRange(nTotal + s.second))
+            return false;
+        nTotal += s.second;
+    }
+    nTotalOut = nTotal;
+    return true;
+}
+
 bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey, int64_t& nFeeRet, int32_t& nChangePos, const CCoinControl* coinControl, const CScript* scriptChangeOverride, std::string* strFailReason)
 {
     int64_t nValue = 0;
-    BOOST_FOREACH (const PAIRTYPE(CScript, int64_t)& s, vecSend)
-    {
-        if (nValue < 0)
-        {
-            if (strFailReason) *strFailReason = _("Transaction amounts must be positive");
-            return false;
-        }
-        nValue += s.second;
-    }
-    if (vecSend.empty() || nValue < 0)
+    if (vecSend.empty() || !SumSendAmounts(vecSend, nValue))
     {
         if (strFailReason) *strFailReason = _("Transaction amounts must be positive");
         return false;

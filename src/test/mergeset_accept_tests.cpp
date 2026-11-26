@@ -307,4 +307,87 @@ BOOST_AUTO_TEST_CASE(merged_tx_rendezvous_is_indexed)
     g_pmixRendezvousIndex = pSaved;
 }
 
+// Disconnect undoes the IV5 pool as own txs (reverse), coinbase, merged (reverse), while connect
+// applied coinbase, merged, own. Acceptance range-checks merged deltas from the parent pool
+// without the coinbase, so every state the disconnect passes through was validated already.
+BOOST_AUTO_TEST_CASE(iv5_pool_undo_order_only_visits_validated_states)
+{
+    struct
+    {
+        uint64_t x = 0x9e3779b97f4a7c15ULL;
+        uint64_t rand64()
+        {
+            uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        }
+        uint32_t rand32() { return (uint32_t)rand64(); }
+    } rng;
+    int nBlocks = 0, nSkipped = 0;
+    for (int iter = 0; iter < 20000; ++iter)
+    {
+        const int64_t nP0 = (int64_t)(rng.rand64() % (uint64_t)(50 * COIN));
+        std::string strErr;
+
+        // Acceptance: merged deltas from nP0 alone; out-of-range ones are skipped.
+        std::vector<int64_t> vMerged;
+        int64_t nAcc = nP0;
+        for (int k = 0, n = (int)(rng.rand32() % 6); k < n; ++k)
+        {
+            const int64_t d = (int64_t)(rng.rand64() % (uint64_t)(40 * COIN)) - 25 * COIN;
+            int64_t next = nAcc;
+            if (!ApplyPrivacyVNextPoolDelta(next, d, strErr))
+            {
+                ++nSkipped;
+                continue;
+            }
+            nAcc = next;
+            vMerged.push_back(d);
+        }
+
+        // Connect: coinbase fee note, merged, own; a block failing any step is invalid.
+        const int64_t c = (int64_t)(rng.rand64() % (uint64_t)(2 * COIN));
+        std::vector<int64_t> vOwn;
+        for (int k = 0, n = (int)(rng.rand32() % 6); k < n; ++k)
+            vOwn.push_back((int64_t)(rng.rand64() % (uint64_t)(40 * COIN)) - 25 * COIN);
+        int64_t nPool = nP0;
+        bool fValid = ApplyPrivacyVNextPoolDelta(nPool, c, strErr);
+        for (size_t k = 0; fValid && k < vMerged.size(); ++k)
+            fValid = ApplyPrivacyVNextPoolDelta(nPool, vMerged[k], strErr);
+        for (size_t k = 0; fValid && k < vOwn.size(); ++k)
+            fValid = ApplyPrivacyVNextPoolDelta(nPool, vOwn[k], strErr);
+        if (!fValid)
+            continue;
+        ++nBlocks;
+
+        // DisconnectBlock's order.
+        int64_t nUndo = nPool;
+        for (size_t k = vOwn.size(); k-- > 0; )
+            BOOST_REQUIRE(ApplyPrivacyVNextPoolDelta(nUndo, -vOwn[k], strErr));
+        BOOST_REQUIRE(ApplyPrivacyVNextPoolDelta(nUndo, -c, strErr));
+        BOOST_REQUIRE_EQUAL(nUndo, nAcc);
+        for (size_t k = vMerged.size(); k-- > 0; )
+            BOOST_REQUIRE(ApplyPrivacyVNextPoolDelta(nUndo, -vMerged[k], strErr));
+        BOOST_REQUIRE_EQUAL(nUndo, nP0);
+
+        // Exact reverse of connect reaches the same state.
+        int64_t nRev = nPool;
+        for (size_t k = vOwn.size(); k-- > 0; )
+            BOOST_REQUIRE(ApplyPrivacyVNextPoolDelta(nRev, -vOwn[k], strErr));
+        for (size_t k = vMerged.size(); k-- > 0; )
+            BOOST_REQUIRE(ApplyPrivacyVNextPoolDelta(nRev, -vMerged[k], strErr));
+        BOOST_REQUIRE(ApplyPrivacyVNextPoolDelta(nRev, -c, strErr));
+        BOOST_REQUIRE_EQUAL(nRev, nP0);
+    }
+    BOOST_CHECK(nBlocks > 1000);
+    BOOST_CHECK(nSkipped > 0);
+
+    // Without the parent-only acceptance check, a merged release covered only by the
+    // coinbase deposit would make the coinbase-first undo underflow.
+    std::string strErr;
+    int64_t nPool = 0;
+    BOOST_CHECK(!ApplyPrivacyVNextPoolDelta(nPool, -1 * COIN, strErr));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -94,8 +94,8 @@ bool ParseIDnsRendezvous(const std::string& strValue, CIDnsRendezvous& out,
 bool BuildIDnsRendezvous(const std::string& strHost, int nPort,
                          std::string& strValueOut, std::string& strErr);
 
-// Shape check for a v3 onion hostname: 56 lowercase base32 chars, ".onion", version byte
-// 0x03. The checksum is NOT verified (no SHA3-256 in the tree).
+// v3 onion hostname check: 56 lowercase base32 chars, ".onion", version byte 0x03 and
+// the SHA3-256 checksum.
 bool IsIDnsOnionV3Host(const std::string& strHost, std::string& strErr);
 
 // The value the built-in DNS server may answer with for a "dns:<name>" key. False

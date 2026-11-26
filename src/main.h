@@ -1652,6 +1652,16 @@ static const size_t HEADER_FETCH_LOOKAHEAD = 512;
 void ReleaseExpiredBlockRequests(CNode* pnode);
 // Drops block ask records older, or dated further ahead, than the in-flight timeout.
 void PruneStaleBlockAskRecords(int64_t nNowUs);
+// Orphan txs spending an output of hashPrev; never adds a map entry.
+std::vector<uint256> OrphanTxChildren(const uint256& hashPrev);
+// Unanswered non-block asks expire after this long.
+static const int64_t TX_ASK_EXPIRY_SECONDS = 120;
+// Drops non-block ask records older than TX_ASK_EXPIRY_SECONDS, or dated further ahead than it.
+void PruneStaleTxAskRecords(int64_t nNowUs);
+// Per-peer cap on queued getdata entries.
+static const size_t MAX_RECV_GETDATA_SIZE = 2 * MAX_INV_SZ;
+// Appends to the peer's getdata queue; false, queueing nothing, past the cap.
+bool QueueGetData(CNode* pfrom, const std::vector<CInv>& vInv);
 bool HeadersRequestOpen(bool fOutstanding, int64_t nSent, int64_t nNow);
 bool HeadersRequestUnanswered(bool fOutstanding, int64_t nSent, int64_t nNow);
 bool ShouldExtendHeaderFetch(size_t nQueued, size_t nNext, int nTailHeight, int nPeerHeight,

@@ -1125,16 +1125,27 @@ bool AddOrphanTx(const CTransaction& tx)
 
 void static EraseOrphanTx(uint256 hash)
 {
-    if (!mapOrphanTransactions.count(hash))
+    map<uint256, CTransaction>::iterator itTx = mapOrphanTransactions.find(hash);
+    if (itTx == mapOrphanTransactions.end())
         return;
-    const CTransaction& tx = mapOrphanTransactions[hash];
-    for (const CTxIn& txin : tx.vin)
+    for (const CTxIn& txin : itTx->second.vin)
     {
-        mapOrphanTransactionsByPrev[txin.prevout.hash].erase(hash);
-        if (mapOrphanTransactionsByPrev[txin.prevout.hash].empty())
-            mapOrphanTransactionsByPrev.erase(txin.prevout.hash);
+        map<uint256, set<uint256> >::iterator itPrev = mapOrphanTransactionsByPrev.find(txin.prevout.hash);
+        if (itPrev == mapOrphanTransactionsByPrev.end())
+            continue;
+        itPrev->second.erase(hash);
+        if (itPrev->second.empty())
+            mapOrphanTransactionsByPrev.erase(itPrev);
     }
-    mapOrphanTransactions.erase(hash);
+    mapOrphanTransactions.erase(itTx);
+}
+
+std::vector<uint256> OrphanTxChildren(const uint256& hashPrev)
+{
+    map<uint256, set<uint256> >::const_iterator it = mapOrphanTransactionsByPrev.find(hashPrev);
+    if (it == mapOrphanTransactionsByPrev.end())
+        return std::vector<uint256>();
+    return std::vector<uint256>(it->second.begin(), it->second.end());
 }
 
 unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans)
@@ -10292,7 +10303,8 @@ bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fWriteNames)
             return false;
     }
 
-    // Undo merged txs after the block's own, in reverse.
+    // Undo merged txs after the block's own, in reverse. The coinbase pool deposit is undone
+    // first; acceptance checked merged pool deltas from the parent pool without it.
     if (pindex && IsMergesetActiveAtHeight(pindex->nHeight))
     {
         const uint256 hashThis = pindex->GetBlockHash();
@@ -21680,6 +21692,30 @@ void PruneStaleBlockAskRecords(int64_t nNowUs)
     }
 }
 
+bool QueueGetData(CNode* pfrom, const std::vector<CInv>& vInv)
+{
+    if (pfrom->vRecvGetData.size() + vInv.size() > MAX_RECV_GETDATA_SIZE)
+        return false;
+    pfrom->vRecvGetData.insert(pfrom->vRecvGetData.end(), vInv.begin(), vInv.end());
+    return true;
+}
+
+void PruneStaleTxAskRecords(int64_t nNowUs)
+{
+    const int64_t nExpiryUs = TX_ASK_EXPIRY_SECONDS * 1000000;
+    const int64_t nCutoff = nNowUs - nExpiryUs;
+    const int64_t nCeiling = nNowUs + nExpiryUs;
+    LOCK(cs_mapAlreadyAskedFor);
+    for (std::map<CInv, int64_t>::iterator it = mapAlreadyAskedFor.begin(); it != mapAlreadyAskedFor.end(); )
+    {
+        if (it->first.type != MSG_BLOCK && it->first.type != MSG_FILTERED_BLOCK &&
+            (it->second < nCutoff || it->second > nCeiling))
+            mapAlreadyAskedFor.erase(it++);
+        else
+            ++it;
+    }
+}
+
 void CNode::PushGetHeaders(const CBlockLocator& locator, const uint256& hashStop)
 {
     const int64_t nNow = GetTime();
@@ -21813,6 +21849,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
             pfrom->PushMessage("getaddr");
             pfrom->fGetAddr = true;
+            pfrom->addrTokens.Grant(ADDR_TOKEN_BUCKET_MAX);
             addrman.Good(pfrom->addr);
         } else {
             if (((CNetAddr)pfrom->addr) == (CNetAddr)addrFrom)
@@ -21914,10 +21951,17 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         vector<CAddress> vAddrOk;
         int64_t nNow = GetAdjustedTime();
         int64_t nSince = nNow - 10 * 60;
+        unsigned int nRateLimited = 0;
+        pfrom->addrTokens.Refill(GetTimeMicros());
         for (CAddress& addr : vAddr)
         {
             if (fShutdown)
                 return true;
+            if (!pfrom->addrTokens.Take())
+            {
+                ++nRateLimited;
+                continue;
+            }
             if (addr.nTime <= 100000000 || addr.nTime > nNow + 10 * 60)
                 addr.nTime = nNow - 5 * 24 * 60 * 60;
             pfrom->AddAddressKnown(addr);
@@ -21955,6 +21999,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (fReachable)
                 vAddrOk.push_back(addr);
         }
+        if (nRateLimited > 0 && fDebugNet)
+            printf("addr: dropped %u over the rate limit, peer=%s\n", nRateLimited, pfrom->addr.ToString().c_str());
         addrman.Add(vAddrOk, pfrom->addr, 2 * 60 * 60);
         if (vAddr.size() < 1000)
             pfrom->fGetAddr = false;
@@ -22095,7 +22141,12 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         if (fDebugNet || (vInv.size() != 1))
             printf("received getdata (%" PRIszu" invsz)\n", vInv.size());
 
-        pfrom->vRecvGetData.insert(pfrom->vRecvGetData.end(), vInv.begin(), vInv.end());
+        if (!QueueGetData(pfrom, vInv))
+        {
+            pfrom->fDisconnect = true;
+            return error("getdata queue over %u entries, peer=%s",
+                         (unsigned int)MAX_RECV_GETDATA_SIZE, pfrom->addr.ToString().c_str());
+        }
         ProcessGetData(pfrom);
     }
 
@@ -22607,13 +22658,13 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             // Recursively process any orphan transactions that depended on this one
             for (unsigned int i = 0; i < vWorkQueue.size(); i++)
             {
-                uint256 hashPrev = vWorkQueue[i];
-                for (set<uint256>::iterator mi = mapOrphanTransactionsByPrev[hashPrev].begin();
-                     mi != mapOrphanTransactionsByPrev[hashPrev].end();
-                     ++mi)
+                const std::vector<uint256> vChildren = OrphanTxChildren(vWorkQueue[i]);
+                for (const uint256& orphanTxHash : vChildren)
                 {
-                    const uint256& orphanTxHash = *mi;
-                    CTransaction& orphanTx = mapOrphanTransactions[orphanTxHash];
+                    map<uint256, CTransaction>::iterator itOrphan = mapOrphanTransactions.find(orphanTxHash);
+                    if (itOrphan == mapOrphanTransactions.end())
+                        continue;
+                    CTransaction& orphanTx = itOrphan->second;
                     bool fMissingInputs2 = false;
 
                     if (orphanTx.AcceptToMemoryPool(txdb, true, &fMissingInputs2))
@@ -23584,6 +23635,12 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         int64_t nNow = GetTime() * 1000000;
         pto->ExpireBlockInFlight();
         ReleaseExpiredBlockRequests(pto);
+        {
+            static std::atomic<int64_t> nLastTxAskPrune(0);
+            int64_t nLast = nLastTxAskPrune.load();
+            if (nNow - nLast >= 10 * 1000000 && nLastTxAskPrune.compare_exchange_strong(nLast, nNow))
+                PruneStaleTxAskRecords(nNow);
+        }
         // While this peer holds an orphan whose ancestors are being fetched, ask it only for
         // those ancestors. Deferred entries keep their place. The gate is this peer's own entry.
         const std::vector<uint256> vOwnGap = GetOrphanGapHashesForPeer(pto->GetId());

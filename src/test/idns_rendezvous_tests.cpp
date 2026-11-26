@@ -70,15 +70,20 @@ bool Contains(const std::vector<unsigned char>& haystack,
                        needle.end()) != haystack.end();
 }
 
-// A syntactically valid v3 onion hostname (35 bytes base32, trailing version byte).
-// The checksum bytes are arbitrary; IsIDnsOnionV3Host does not verify them.
+// A valid v3 onion hostname: 32-byte key, SHA3-256 checksum, version byte 3.
 std::string OnionV3Host(unsigned char nSeed)
 {
     std::vector<unsigned char> vchAddr(35, 0);
     for (size_t i = 0; i < 32; ++i)
         vchAddr[i] = (unsigned char)(nSeed + i);
-    vchAddr[32] = 0x11;
-    vchAddr[33] = 0x22;
+    static const char prefix[] = ".onion checksum";
+    std::vector<unsigned char> vchPre(prefix, prefix + sizeof(prefix) - 1);
+    vchPre.insert(vchPre.end(), vchAddr.begin(), vchAddr.begin() + 32);
+    vchPre.push_back(0x03);
+    unsigned char hash[32];
+    SHA3_256(&vchPre[0], vchPre.size(), hash);
+    vchAddr[32] = hash[0];
+    vchAddr[33] = hash[1];
     vchAddr[34] = 0x03;
     return EncodeBase32(&vchAddr[0], vchAddr.size()) + ".onion";
 }

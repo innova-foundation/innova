@@ -303,6 +303,9 @@ struct SPVUtxo
 class CPrivacyVNextSpendClaim;
 
 
+// Sum of the send amounts; false when any amount or the running total leaves MoneyRange.
+bool SumSendAmounts(const std::vector<std::pair<CScript, int64_t> >& vecSend, int64_t& nTotalOut);
+
 class CWallet : public CCryptoKeyStore
 {
 private:

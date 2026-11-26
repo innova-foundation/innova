@@ -214,4 +214,42 @@ BOOST_AUTO_TEST_CASE(sendaddrv2_negotiation)
     BOOST_CHECK(ip4.IsAddrV1Compatible());
 }
 
+BOOST_AUTO_TEST_CASE(addr_messages_are_rate_limited_per_peer)
+{
+    TestPeer a(29421), b(29422);
+    std::vector<CAddress> v;
+    for (int i = 0; i < 1000; ++i)
+    {
+        v.push_back(CAddress(CService(strprintf("11.%d.%d.1", i / 250, i % 250), 15539)));
+        v.back().nTime = GetAdjustedTime();
+    }
+
+    // Unsolicited: one token.
+    a.node.PushMessage("addr", v);
+    Deliver(a, b);
+    size_t nKnown = 0;
+    for (const CAddress& addr : v)
+        nKnown += b.node.setAddrKnown.count(addr);
+    BOOST_CHECK_EQUAL(nKnown, 1U);
+
+    // A getaddr from this node grants a full bucket.
+    b.node.addrTokens.Grant(ADDR_TOKEN_BUCKET_MAX);
+    a.node.PushMessage("addr", v);
+    Deliver(a, b);
+    nKnown = 0;
+    for (const CAddress& addr : v)
+        nKnown += b.node.setAddrKnown.count(addr);
+    BOOST_CHECK_EQUAL(nKnown, v.size());
+
+    CAddrTokenBucket bucket;
+    bucket.Refill(1000000);
+    BOOST_CHECK(bucket.Take());
+    BOOST_CHECK(!bucket.Take());
+    bucket.Refill(1000000 + 10 * 1000000);
+    BOOST_CHECK(bucket.Take());
+    BOOST_CHECK(!bucket.Take());
+    bucket.Refill(1000000 + 100000LL * 1000000);
+    BOOST_CHECK_EQUAL(bucket.Tokens(), ADDR_TOKEN_BUCKET_MAX);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

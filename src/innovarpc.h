@@ -95,6 +95,10 @@ void ReleaseRPCConnectionSlot();
 int RPCConnectionsOpen();
 
 void ThreadRPCServer(void* parg);
+// Records a failed RPC login from strPeer, dropping entries idle over 10 minutes;
+// returns the reply delay in ms. The caller sleeps without holding any lock.
+int RecordRPCAuthFailure(const std::string& strPeer, int64_t nNow, int& nAttemptOut);
+size_t RPCAuthFailureEntries();
 void InterruptRPCConnections();
 int CommandLineRPC(int argc, char *argv[]);
 

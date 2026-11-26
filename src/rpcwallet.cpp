@@ -1732,10 +1732,10 @@ Value sendmany(const Array& params, bool fHelp)
         scriptPubKey.SetDestination(address.Get());
         int64_t nAmount = AmountFromValue(s.value_);
 
-        totalAmount += nAmount;
-
         vecSend.push_back(make_pair(scriptPubKey, nAmount));
     }
+    if (!SumSendAmounts(vecSend, totalAmount))
+        throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount: total out of range");
 
     EnsureWalletIsUnlocked();
 

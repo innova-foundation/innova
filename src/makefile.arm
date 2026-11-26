@@ -377,6 +377,7 @@ OBJS= \
     obj/bloom.o \
     obj/state.o \
     obj/idns.o \
+    obj/idnspacket.o \
     obj/namecoin.o \
     obj/utiltime.o \
     obj/stun.o \
@@ -482,6 +483,7 @@ OBJS= \
     obj/bloom.o \
     obj/state.o \
     obj/idns.o \
+    obj/idnspacket.o \
     obj/namecoin.o \
     obj/utiltime.o \
     obj/stun.o \

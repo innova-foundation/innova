@@ -309,6 +309,7 @@ OBJS= \
     obj/bloom.o \
     obj/state.o \
 	obj/idns.o \
+	obj/idnspacket.o \
 	obj/idnsdescriptor.o \
 	obj/namecoin.o \
 	obj/utiltime.o \
@@ -414,6 +415,8 @@ TEST_OBJS= \
     obj/test/name_rental_tests.o \
     obj/test/idns_privacy_tests.o \
     obj/test/idns_rendezvous_tests.o \
+    obj/test/idns_packet_tests.o \
+    obj/test/p2p_bounds_tests.o \
     obj/test/fuzz_deserialize_tests.o \
     obj/test/smessage_hmac_tests.o \
     obj/test/smessage_bounds_tests.o \
@@ -563,6 +566,15 @@ $(FUZZ_DESERIALIZE_OBJ): test/fuzz/fuzz_deserialize.cpp
 fuzz-deserialize-libfuzzer:
 	$(FUZZ_CXX) $(filter-out -D_FORTIFY_SOURCE=2,$(xCXXFLAGS)) $(FUZZ_LINK_FLAGS) -DINNOVA_FUZZ_STANDALONE -o $(FUZZ_DESERIALIZE_BIN) test/fuzz/fuzz_deserialize.cpp
 
+FUZZ_IDNS_PACKET_BIN ?= fuzz_idns_packet
+
+fuzz-idns-packet-libfuzzer:
+	$(FUZZ_CXX) $(filter-out -D_FORTIFY_SOURCE=2,$(xCXXFLAGS)) $(FUZZ_LINK_FLAGS) -o $(FUZZ_IDNS_PACKET_BIN) test/fuzz/fuzz_idns_packet.cpp idnspacket.cpp
+
+# Without libFuzzer (Apple clang): ASan/UBSan random-input driver.
+fuzz-idns-packet-standalone:
+	$(FUZZ_CXX) -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DINNOVA_FUZZ_STANDALONE_MAIN -o $(FUZZ_IDNS_PACKET_BIN) test/fuzz/fuzz_idns_packet.cpp idnspacket.cpp
+
 # The v2 wire layer is pure functions of peer bytes; only OpenSSL is linked.
 FUZZ_NYX_TARGETS ?= fuzz_v2_frame fuzz_reassembly fuzz_po_parse fuzz_nyx_cert fuzz_nyx_keyring fuzz_nyx_bundle fuzz_nyx_session
 FUZZ_NYX_SRCS ?= nyxparts.cpp nyxpo.cpp nyxcert.cpp nyxsessionwire.cpp
@@ -605,7 +617,7 @@ FUZZ_PRIVACY_PAYLOAD_SRCS ?= test/fuzz/fuzz_privacy_payload.cpp
 FUZZ_PRIVACY_REPLAY_BIN ?= fuzz_privacy_replay
 FUZZ_PRIVACY_REPLAY_SRCS ?= test/fuzz/fuzz_privacy_replay.cpp
 
-fuzz-all-libfuzzer: fuzz-nyx-v2-libfuzzer fuzz-deserialize-libfuzzer fuzz-script-libfuzzer fuzz-block-header-libfuzzer fuzz-privacy-payload-libfuzzer
+fuzz-all-libfuzzer: fuzz-idns-packet-libfuzzer fuzz-nyx-v2-libfuzzer fuzz-deserialize-libfuzzer fuzz-script-libfuzzer fuzz-block-header-libfuzzer fuzz-privacy-payload-libfuzzer
 
 check-legacy-aggregate: test_innova
 	./test_innova --run_test=allocator_tests,base32_tests,base58_tests,base64_tests,bignum_tests,Checkpoints_tests,DoS_tests,getarg_tests,key_tests,mruset_tests,multisig_tests,netbase_tests,ringsig_tests,rpc_tests,script_P2SH_tests,script_tests,sigopcount_tests,transaction_tests,uint160_tests,uint256_tests,util_tests,wallet_tests,accounting_tests,miner_tests
@@ -760,6 +772,12 @@ check-idns-privacy: test_innova
 check-idns-rendezvous: test_innova
 	./test_innova --run_test=idns_rendezvous_tests
 
+check-idns-packet: test_innova
+	./test_innova --run_test=idns_packet_tests
+
+check-p2p-bounds: test_innova
+	./test_innova --run_test=p2p_bounds_tests
+
 check-collateralnode-privacy: test_innova
 	./test_innova --run_test=collateralnode_privacy_tests
 
@@ -811,7 +829,7 @@ check-ms-timestamp: test_innova
 check-ms-timestamp-index: test_innova
 	./test_innova --run_test=ms_timestamp_index_tests
 
-release-check: audit-test-dependencies check-build-source-parity innova-build check-all check-legacy-aggregate check-bpac check-finality-tally check-fcmp check-idag-validation check-dag-parent-commitment check-shielded-nullifier-binding check-finality-vote-binding check-nullsend-binding check-coinstake-guard check-cn-payment-verdict check-coldstake-cn-payee check-coldstake-opcode-gate check-cn-pow-payment check-cn-selection check-nullstake-finality-only check-retarget check-blockindex-nsize check-finality-committee-sig check-epoch-state-determinism check-dag-privacy-interaction check-dagknight-anchor-cache check-finality-settlement check-finality-note check-privacy-vnext check-privacy-vnext-mask-pinning check-privacy-vnext-change-rotation check-name-index-recovery check-name-rental check-fuzz-deserialize-limits check-smessage-hmac check-emission-curve check-emission-schedule-walk check-finality-coldstart check-finality-vote-schedule check-privacy-vnext-provenance check-privacy-vnext-freshness check-cn-rescan check-finality-vote-lane check-private-finality check-quorum-grief check-private-finality-policy check-idag-rule-coverage check-dag-index-extractor check-nullifier-binding-consensus check-shielded-pool-reorg check-shielded-coinstake-input check-reorg-finality-anchor check-idag-connect-rule check-iv5-privacy-coverage check-nullstake-generation-gate check-drift-fork-rule check-settlement-headroom-clamp check-block-inv-response check-block-spacing-floor check-idns-privacy check-idns-rendezvous check-collateralnode-privacy check-ms-timestamp check-ms-timestamp-index
+release-check: audit-test-dependencies check-build-source-parity innova-build check-all check-legacy-aggregate check-bpac check-finality-tally check-fcmp check-idag-validation check-dag-parent-commitment check-shielded-nullifier-binding check-finality-vote-binding check-nullsend-binding check-coinstake-guard check-cn-payment-verdict check-coldstake-cn-payee check-coldstake-opcode-gate check-cn-pow-payment check-cn-selection check-nullstake-finality-only check-retarget check-blockindex-nsize check-finality-committee-sig check-epoch-state-determinism check-dag-privacy-interaction check-dagknight-anchor-cache check-finality-settlement check-finality-note check-privacy-vnext check-privacy-vnext-mask-pinning check-privacy-vnext-change-rotation check-name-index-recovery check-name-rental check-fuzz-deserialize-limits check-smessage-hmac check-emission-curve check-emission-schedule-walk check-finality-coldstart check-finality-vote-schedule check-privacy-vnext-provenance check-privacy-vnext-freshness check-cn-rescan check-finality-vote-lane check-private-finality check-quorum-grief check-private-finality-policy check-idag-rule-coverage check-dag-index-extractor check-nullifier-binding-consensus check-shielded-pool-reorg check-shielded-coinstake-input check-reorg-finality-anchor check-idag-connect-rule check-iv5-privacy-coverage check-nullstake-generation-gate check-drift-fork-rule check-settlement-headroom-clamp check-block-inv-response check-block-spacing-floor check-idns-privacy check-idns-rendezvous check-idns-packet check-p2p-bounds check-collateralnode-privacy check-ms-timestamp check-ms-timestamp-index
 
 #
 # LevelDB support
@@ -972,6 +990,7 @@ clean:
 	rm -f innova-cli
 	rm -f test_innova
 	rm -f $(FUZZ_DESERIALIZE_BIN)
+	rm -f $(FUZZ_IDNS_PACKET_BIN)
 	rm -f obj/*.o
 	rm -f obj/*.P
 	rm -f obj/*.d

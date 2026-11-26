@@ -5,6 +5,8 @@
 
 #include "../smessage.h"
 #include "../util.h"
+#include "../net.h"
+#include "../version.h"
 
 #include <cstring>
 #include <new>
@@ -175,6 +177,174 @@ BOOST_AUTO_TEST_CASE(send_refuses_while_messaging_is_disabled)
     // The caller must be told how to turn it on, not just that it failed.
     BOOST_CHECK(sError.find("disabled") != std::string::npos);
     BOOST_CHECK(sError.find("smsg=1") != std::string::npos);
+}
+
+namespace
+{
+    struct SmsgPeer
+    {
+        CNode node;
+        explicit SmsgPeer(uint32_t nId) : node(INVALID_SOCKET, CAddress(CService("203.0.113.40", 14530)), "", false)
+        {
+            node.smsgData.nPeerId = nId;
+        }
+    };
+
+    // Swaps the shared bucket map out for the test's duration.
+    struct BucketGuard
+    {
+        std::map<int64_t, SecMsgBucket> saved;
+        BucketGuard() { LOCK(cs_smsg); saved.swap(smsgBuckets); }
+        ~BucketGuard() { LOCK(cs_smsg); saved.swap(smsgBuckets); }
+    };
+
+    bool Deliver(CNode& node, const char* cmd, const std::vector<unsigned char>& v)
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << v;
+        return SecureMsgReceiveData(&node, cmd, ss);
+    }
+
+    int64_t BucketAgo(int n)
+    {
+        const int64_t now = GetTime();
+        return now - (now % SMSG_BUCKET_LEN) - (int64_t)n * SMSG_BUCKET_LEN;
+    }
+
+    std::vector<unsigned char> Have(int64_t t, int nTokens)
+    {
+        std::vector<unsigned char> v(8 + 16 * nTokens, 0);
+        memcpy(&v[0], &t, 8);
+        for (int i = 0; i < nTokens; ++i)
+        {
+            const int64_t ts = t + i;
+            const uint64_t sample = 0x5a5a0000ULL + i;
+            memcpy(&v[8 + 16 * i], &ts, 8);
+            memcpy(&v[16 + 16 * i], &sample, 8);
+        }
+        return v;
+    }
+
+    std::vector<unsigned char> Bunch(int64_t t, uint32_t nBunch, size_t nBody)
+    {
+        std::vector<unsigned char> v(12 + nBody, 0);
+        memcpy(&v[0], &nBunch, 4);
+        memcpy(&v[4], &t, 8);
+        return v;
+    }
+
+    bool Locked(int64_t t, uint32_t nPeer)
+    {
+        LOCK(cs_smsg);
+        std::map<int64_t, SecMsgBucket>::const_iterator it = smsgBuckets.find(t);
+        return it != smsgBuckets.end() && it->second.nLockCount > 0 && it->second.nLockPeerId == nPeer;
+    }
+}
+
+BOOST_AUTO_TEST_CASE(bucket_lock_is_released_only_by_its_peer_after_a_whole_delivery)
+{
+    BucketGuard guard;
+    SmsgPeer a(701), b(702);
+    const int64_t t = BucketAgo(2);
+
+    Deliver(a.node, "smsgHave", Have(t, 2));
+    BOOST_CHECK(Locked(t, 701));
+
+    // Another peer cannot release it, with a short bunch or a whole one.
+    Deliver(b.node, "smsgMsg", Bunch(t, 1, 0));
+    BOOST_CHECK(Locked(t, 701));
+    Deliver(b.node, "smsgMsg", Bunch(t, 1, SMSG_HDR_LEN));
+    BOOST_CHECK(Locked(t, 701));
+
+    // A failed delivery from the locking peer keeps the lock to time out.
+    Deliver(a.node, "smsgMsg", Bunch(t, 1, 10));
+    BOOST_CHECK(Locked(t, 701));
+    Deliver(a.node, "smsgMsg", Bunch(t, 0, 0));
+    BOOST_CHECK(Locked(t, 701));
+
+    // A whole bunch from the locking peer releases it.
+    Deliver(a.node, "smsgMsg", Bunch(t, 1, SMSG_HDR_LEN));
+    BOOST_CHECK(!Locked(t, 701));
+}
+
+BOOST_AUTO_TEST_CASE(an_ignored_peer_cannot_lock_or_deliver)
+{
+    BucketGuard guard;
+    SmsgPeer a(711);
+    const int64_t t = BucketAgo(3);
+    a.node.smsgData.ignoreUntil = GetTime() + 100;
+
+    Deliver(a.node, "smsgHave", Have(t, 1));
+    BOOST_CHECK(!Locked(t, 711));
+    {
+        LOCK(cs_smsg);
+        BOOST_CHECK(smsgBuckets.empty());
+    }
+
+    // The peer cannot lift its own ignore.
+    const int64_t nUntil = a.node.smsgData.ignoreUntil;
+    std::vector<unsigned char> vZero(8, 0);
+    Deliver(a.node, "smsgIgnore", vZero);
+    BOOST_CHECK_EQUAL(a.node.smsgData.ignoreUntil, nUntil);
+    Deliver(a.node, "smsgHave", Have(t, 1));
+    BOOST_CHECK(!Locked(t, 711));
+}
+
+BOOST_AUTO_TEST_CASE(bucket_locks_per_peer_are_capped)
+{
+    BucketGuard guard;
+    SmsgPeer a(721), b(722);
+    for (unsigned int i = 0; i < SMSG_MAX_PEER_LOCKS + 4; ++i)
+        Deliver(a.node, "smsgHave", Have(BucketAgo(1 + i), 1));
+    {
+        LOCK(cs_smsg);
+        BOOST_CHECK_EQUAL(SecureMsgPeerLockCount(721), SMSG_MAX_PEER_LOCKS);
+    }
+    const int64_t tFree = BucketAgo(1 + SMSG_MAX_PEER_LOCKS + 1);
+    BOOST_CHECK(!Locked(tFree, 721));
+    Deliver(b.node, "smsgHave", Have(tFree, 1));
+    BOOST_CHECK(Locked(tFree, 722));
+}
+
+BOOST_AUTO_TEST_CASE(bucket_lock_times_out)
+{
+    BucketGuard guard;
+    SmsgPeer a(731), b(732);
+    const int64_t t = BucketAgo(4);
+    Deliver(a.node, "smsgHave", Have(t, 1));
+    BOOST_CHECK(Locked(t, 731));
+    for (int i = 0; i < 3; ++i)
+        SecureMsgBucketTick(GetTime());
+    BOOST_CHECK(!Locked(t, 731));
+    Deliver(b.node, "smsgHave", Have(t, 1));
+    BOOST_CHECK(Locked(t, 732));
+}
+
+BOOST_AUTO_TEST_CASE(peer_bucket_times_create_no_entries)
+{
+    BucketGuard guard;
+    SmsgPeer a(741);
+    const int64_t t = BucketAgo(5);
+
+    // smsgInv: one unaligned and one aligned unknown bucket.
+    std::vector<unsigned char> vInv(4 + 32, 0);
+    const uint32_t nInv = 2, nContent = 1, nHash = 7;
+    memcpy(&vInv[0], &nInv, 4);
+    const int64_t tOdd = t + 1;
+    memcpy(&vInv[4], &tOdd, 8);
+    memcpy(&vInv[12], &nContent, 4);
+    memcpy(&vInv[16], &nHash, 4);
+    memcpy(&vInv[20], &t, 8);
+    memcpy(&vInv[28], &nContent, 4);
+    memcpy(&vInv[32], &nHash, 4);
+    Deliver(a.node, "smsgInv", vInv);
+
+    // smsgHave with an unaligned time.
+    Deliver(a.node, "smsgHave", Have(t + 17, 1));
+    {
+        LOCK(cs_smsg);
+        BOOST_CHECK(smsgBuckets.empty());
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

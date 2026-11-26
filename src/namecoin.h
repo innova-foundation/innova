@@ -481,6 +481,11 @@ struct NameTxReturn
      std::string address;
      uint256 hex;   // Transaction hash in hex
 };
+#define NAME_VALUE_DIR "namevalues"
+// Reads a name value from a file under <dataDir>/namevalues; refuses paths outside it.
+bool ReadNameValueFile(const boost::filesystem::path& dataDir, const std::string& strPath,
+                       std::vector<unsigned char>& vchOut, std::string& strErr);
+
 NameTxReturn name_new(const std::vector<unsigned char> &vchName,
               const std::vector<unsigned char> &vchValue,
               const int nRentalDays, std::string strAddress);

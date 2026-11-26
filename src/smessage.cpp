@@ -1109,6 +1109,16 @@ void SecureMsgPushIgnores(const std::vector<std::pair<uint32_t, int64_t> >& vIgn
     };
 }
 
+unsigned int SecureMsgPeerLockCount(uint32_t nPeerId)
+{
+    AssertLockHeld(cs_smsg);
+    unsigned int n = 0;
+    for (std::map<int64_t, SecMsgBucket>::const_iterator it = smsgBuckets.begin(); it != smsgBuckets.end(); ++it)
+        if (it->second.nLockCount > 0 && it->second.nLockPeerId == nPeerId)
+            ++n;
+    return n;
+}
+
 void SecureMsgBucketTick(int64_t now)
 {
     int64_t cutoffTime = now - SMSG_RETENTION;
@@ -1997,16 +2007,26 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
                     continue;
                 };
 
+                if (time % SMSG_BUCKET_LEN != 0)
+                {
+                    pfrom->Misbehaving(1, "smsgInv unaligned bucket time");
+                    continue;
+                };
+
+                // Lookup only: a peer's inv must not create bucket entries.
+                std::map<int64_t, SecMsgBucket>::iterator itb = smsgBuckets.find(time);
+                const SecMsgBucket* pBkt = itb == smsgBuckets.end() ? NULL : &itb->second;
+
                 if (fDebugSmsg)
                 {
                     printf("peer bucket %" PRId64" %u %u.\n", time, ncontent, hash);
-                    printf("this bucket %" PRId64" %u %u.\n", time, smsgBuckets[time].getTokenCount(), smsgBuckets[time].hash);
+                    printf("this bucket %" PRId64" %u %u.\n", time, pBkt ? pBkt->getTokenCount() : 0, pBkt ? pBkt->hash : 0);
                 };
 
-                if (smsgBuckets[time].nLockCount > 0)
+                if (pBkt && pBkt->nLockCount > 0)
                 {
                     if (fDebugSmsg)
-                        printf("Bucket is locked %u, waiting for peer %u to send data.\n", smsgBuckets[time].nLockCount, smsgBuckets[time].nLockPeerId);
+                        printf("Bucket is locked %u, waiting for peer %u to send data.\n", pBkt->nLockCount, pBkt->nLockPeerId);
                     nLocked++;
                     continue;
                 };
@@ -2014,8 +2034,8 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
                 // -- if this node has more than the peer node, peer node will pull from this
                 //    if then peer node has more this node will pull fom peer
                 // Use getTokenCount() to work with compacted buckets
-                uint32_t nThisCount = fPeerV2 ? smsgBuckets[time].getCmpCount() : smsgBuckets[time].getTokenCount(true);
-                uint32_t nThisHash = fPeerV2 ? smsgBuckets[time].getCmpHash() : smsgBuckets[time].hashV1;
+                uint32_t nThisCount = !pBkt ? 0 : fPeerV2 ? pBkt->getCmpCount() : pBkt->getTokenCount(true);
+                uint32_t nThisHash = !pBkt ? 0 : fPeerV2 ? pBkt->getCmpHash() : pBkt->hashV1;
                 if (nThisCount < ncontent
                     || (nThisCount == ncontent
                         && nThisHash != hash)) // if same amount in buckets check hash
@@ -2126,13 +2146,16 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
             if (vchData.size() < 8)
                 return false;
 
+            int64_t now = GetTime();
+            if (now < pfrom->smsgData.ignoreUntil)
+                return false;
+
             int n = (vchData.size() - 8) / 16;
 
             int64_t time;
             memcpy(&time, &vchData[0], 8);
 
             // -- Check time valid:
-            int64_t now = GetTime();
             if (time < now - SMSG_RETENTION)
             {
                 if (fDebugSmsg)
@@ -2146,26 +2169,35 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
                 pfrom->Misbehaving(1, "smsgShow future bucket time");
                 return false;
             };
-
-            if (smsgBuckets[time].nLockCount > 0)
+            if (time % SMSG_BUCKET_LEN != 0)
             {
-                if (fDebugSmsg)
-                    printf("Bucket %" PRId64" lock count %u, waiting for message data from peer %u.\n", time, smsgBuckets[time].nLockCount, smsgBuckets[time].nLockPeerId);
+                pfrom->Misbehaving(1, "smsgHave unaligned bucket time");
                 return false;
             };
+
+            std::map<int64_t, SecMsgBucket>::iterator itb = smsgBuckets.find(time);
+            if (itb != smsgBuckets.end() && itb->second.nLockCount > 0)
+            {
+                if (fDebugSmsg)
+                    printf("Bucket %" PRId64" lock count %u, waiting for message data from peer %u.\n", time, itb->second.nLockCount, itb->second.nLockPeerId);
+                return false;
+            };
+
+            if (SecureMsgPeerLockCount(pfrom->smsgData.nPeerId) >= SMSG_MAX_PEER_LOCKS)
+                return false;
 
             if (fDebugSmsg)
                 printf("Sifting through bucket %" PRId64".\n", time);
 
+            SecMsgBucket* pBkt = itb == smsgBuckets.end() ? NULL : &itb->second;
             // Expand compacted bucket if needed before accessing tokens
-            smsgBuckets[time].expand(time);
+            if (pBkt)
+                pBkt->expand(time);
 
             std::vector<unsigned char> vchDataOut;
             vchDataOut.resize(8);
             memcpy(&vchDataOut[0], &vchData[0], 8);
 
-            std::set<SecMsgToken>& tokenSet = smsgBuckets[time].setTokens;
-            std::set<SecMsgToken>::iterator it;
             SecMsgToken token;
             unsigned char* p = &vchData[8];
 
@@ -2174,8 +2206,7 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
                 memcpy(&token.timestamp, p, 8);
                 memcpy(&token.sample, p+8, 8);
 
-                it = tokenSet.find(token);
-                if (it == tokenSet.end() && !smsgBuckets[time].setRefused.count(token))
+                if (!pBkt || (!pBkt->setTokens.count(token) && !pBkt->setRefused.count(token)))
                 {
                     int nd = vchDataOut.size();
                     try {
@@ -2199,8 +2230,9 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
                     printf("Asking peer for  %" PRIszu" messages.\n", (vchDataOut.size() - 8) / 16);
                     printf("Locking bucket %" PRId64" for peer %u.\n", time, pfrom->smsgData.nPeerId);
                 };
-                smsgBuckets[time].nLockCount   = 3; // lock this bucket for at most 3 * SMSG_THREAD_DELAY seconds, unset when peer sends smsgMsg
-                smsgBuckets[time].nLockPeerId  = pfrom->smsgData.nPeerId;
+                SecMsgBucket& bkt = smsgBuckets[time];
+                bkt.nLockCount   = 3; // lock this bucket for at most 3 * SMSG_THREAD_DELAY seconds, unset when peer sends smsgMsg
+                bkt.nLockPeerId  = pfrom->smsgData.nPeerId;
                 pfrom->PushMessage("smsgWant", vchDataOut);
             };
         } else
@@ -2295,6 +2327,9 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
             if (fDebugSmsg)
                 printf("smsgMsg vchData.size() %" PRIszu".\n", vchData.size());
 
+            if (GetTime() < pfrom->smsgData.ignoreUntil)
+                return false;
+
             SecureMsgReceive(pfrom, vchData);
         } else
         if (strCommand == "smsgStem")
@@ -2379,7 +2414,9 @@ bool SecureMsgReceiveData(CNode* pfrom, std::string strCommand, CDataStream& vRe
             int64_t time;
             memcpy(&time, &vchData[0], 8);
 
-            pfrom->smsgData.ignoreUntil = time;
+            // Extends only: a peer must not clear this node's ignore of it.
+            if (time > pfrom->smsgData.ignoreUntil)
+                pfrom->smsgData.ignoreUntil = time;
 
             if (fDebugSmsg)
                 printf("Peer %u is ignoring this node until %" PRId64", ignore peer too.\n", pfrom->smsgData.nPeerId, time);
@@ -4620,17 +4657,12 @@ int SecureMsgReceive(CNode* pfrom, std::vector<unsigned char>& vchData)
         printf("Error: Invalid no. messages received in bunch %u, for bucket %" PRId64".\n", nBunch, bktTime);
         pfrom->Misbehaving(1, "smsgData invalid bunch size");
 
-        // -- release lock on bucket if it exists
-        {
-            LOCK(cs_smsg);
-            itb = smsgBuckets.find(bktTime);
-            if (itb != smsgBuckets.end())
-                itb->second.nLockCount = 0;
-        }
+        // A failed delivery keeps the lock, so it times out and the peer is ignored.
         return 1;
     };
 
     uint32_t n = 12;
+    bool fFailed = false;
 
     for (uint32_t i = 0; i < nBunch; ++i)
     {
@@ -4638,6 +4670,8 @@ int SecureMsgReceive(CNode* pfrom, std::vector<unsigned char>& vchData)
         if (n > vchData.size() || vchData.size() - n < SMSG_HDR_LEN)
         {
             printf("Error: not enough data sent, n = %u.\n", n);
+            pfrom->Misbehaving(1, "smsgData short bunch");
+            fFailed = true;
             break;
         };
 
@@ -4651,6 +4685,7 @@ int SecureMsgReceive(CNode* pfrom, std::vector<unsigned char>& vchData)
         {
             printf("Error: message payload runs past the data sent, n = %u.\n", n);
             pfrom->Misbehaving(1, "smsgData truncated message");
+            fFailed = true;
             break;
         };
 
@@ -4713,9 +4748,16 @@ int SecureMsgReceive(CNode* pfrom, std::vector<unsigned char>& vchData)
         return 1;
     };
 
-    itb->second.nLockCount  = 0; // this node has received data from peer, release lock
-    itb->second.nLockPeerId = 0;
     itb->second.hashBucket();
+    if (fFailed)
+        return 1;
+
+    // Only the peer the bucket is locked for releases it.
+    if (itb->second.nLockCount > 0 && itb->second.nLockPeerId == pfrom->smsgData.nPeerId)
+    {
+        itb->second.nLockCount  = 0;
+        itb->second.nLockPeerId = 0;
+    };
 
     return 0;
 };

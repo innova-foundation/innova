@@ -117,12 +117,21 @@ bool IsIDnsOnionV3Host(const std::string& strHost, std::string& strErr)
         strErr = "onion hostname does not decode to a v3 address";
         return false;
     }
-    // The trailing byte is the address version. The v3 checksum is not verified:
-    // it is SHA3-256 based and this tree has no SHA3, so a hostname that passes
-    // here can still be one no service answers on.
     if (vchAddr[IDNS_ONION_V3_DECODED_LEN - 1] != IDNS_ONION_V3_VERSION_BYTE)
     {
         strErr = "onion address version byte is not 3";
+        return false;
+    }
+    // checksum = SHA3-256(".onion checksum" || pubkey || version)[:2]
+    static const char prefix[] = ".onion checksum";
+    std::vector<unsigned char> vchPre(prefix, prefix + sizeof(prefix) - 1);
+    vchPre.insert(vchPre.end(), vchAddr.begin(), vchAddr.begin() + 32);
+    vchPre.push_back(IDNS_ONION_V3_VERSION_BYTE);
+    unsigned char hash[32];
+    SHA3_256(&vchPre[0], vchPre.size(), hash);
+    if (hash[0] != vchAddr[32] || hash[1] != vchAddr[33])
+    {
+        strErr = "onion address checksum does not match";
         return false;
     }
     return true;
