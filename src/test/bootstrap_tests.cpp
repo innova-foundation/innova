@@ -702,10 +702,19 @@ namespace {
 
 uint256 PutIndex(leveldb::DB* db, int nHeight, const uint256& hashPrev, int nSalt)
 {
-    uint256 hash = Hash(BEGIN(nHeight), END(nHeight), BEGIN(nSalt), END(nSalt));
     CDiskBlockIndex di;
     di.nHeight = nHeight;
     di.hashPrev = hashPrev;
+    di.nTime = 1700000000 + nHeight;
+    di.nNonce = nSalt;
+    CBlock header;
+    header.nVersion = di.nVersion;
+    header.hashPrevBlock = hashPrev;
+    header.hashMerkleRoot = di.hashMerkleRoot;
+    header.nTime = di.nTime;
+    header.nBits = di.nBits;
+    header.nNonce = di.nNonce;
+    const uint256 hash = header.GetHash();
     CDataStream k(SER_DISK, CLIENT_VERSION), v(SER_DISK, CLIENT_VERSION);
     k << std::make_pair(std::string("blockindex"), hash);
     v << di;
@@ -799,6 +808,32 @@ BOOST_AUTO_TEST_CASE(staged_chain_gated_on_tip_and_checkpoints)
     BOOST_CHECK(!Bootstrap::CheckStagedChain(d.root / "nochain", cp, tip));
 }
 
+BOOST_AUTO_TEST_CASE(staged_index_entries_must_hash_to_their_keys)
+{
+    Dirs d;
+    const fs::path dir = d.root / "forged";
+    const std::vector<uint256> v = WriteChain(dir, 6);
+    std::map<int, uint256> cp;
+    cp[0] = v[0];
+    cp[6] = v[6];
+    BOOST_CHECK(Bootstrap::CheckStagedChain(dir, cp, ""));
+    // A forged entry filed under the checkpoint hash
+    leveldb::Options options;
+    leveldb::DB* db = nullptr;
+    BOOST_REQUIRE(leveldb::DB::Open(options, dir.string(), &db).ok());
+    CDiskBlockIndex di;
+    di.nHeight = 6;
+    di.hashPrev = v[5];
+    di.nTime = 1;
+    CDataStream k(SER_DISK, CLIENT_VERSION), val(SER_DISK, CLIENT_VERSION);
+    k << std::make_pair(std::string("blockindex"), v[6]);
+    val << di;
+    db->Put(leveldb::WriteOptions(), leveldb::Slice(&k[0], k.size()), leveldb::Slice(&val[0], val.size()));
+    delete db;
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(dir, cp, ""));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(dir, cp, "", true));
+}
+
 namespace {
 
 const std::string REL = "https://github.com/INNOVA-FOUNDATION/INNOVA/releases/download/v5.2.0.5/";
@@ -861,6 +896,11 @@ BOOST_AUTO_TEST_CASE(checksum_file_verifies_parts_and_whole)
     h.m[REL + "innovabootstrap.sha256"] = manifest + "zz  innovabootstrap.zip.003\n";
     BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
     h.m[REL + "innovabootstrap.sha256"] = manifest + Sha("z") + "  evil.sh\n";
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    // A repeated part or joined-file line
+    h.m[REL + "innovabootstrap.sha256"] = manifest + Sha("z") + "  innovabootstrap.zip.002\n";
+    BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
+    h.m[REL + "innovabootstrap.sha256"] = manifest + Sha("z") + "  innovabootstrap.zip\n";
     BOOST_CHECK(!Bootstrap::ResolveChecksums(REL + "innovabootstrap.sha256", sums));
     BOOST_CHECK(std::find(h.vAsked.begin(), h.vAsked.end(), API) == h.vAsked.end());
 }

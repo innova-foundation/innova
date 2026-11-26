@@ -245,6 +245,18 @@ static bool ReadDiskIndex(leveldb::DB* db, const uint256& hash, CDiskBlockIndex&
         return false;
     CDataStream ssValue(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
     ssValue >> diskindex;
+    // The stored header must hash to its key
+    CBlock header;
+    header.nVersion = diskindex.nVersion;
+    header.hashPrevBlock = diskindex.hashPrev;
+    header.hashMerkleRoot = diskindex.hashMerkleRoot;
+    header.nTime = diskindex.nTime;
+    header.nBits = diskindex.nBits;
+    header.nNonce = diskindex.nNonce;
+    if (header.GetHash() != hash) {
+        printf("Bootstrap: staged index entry %s does not hash to its key\n", hash.ToString().c_str());
+        return false;
+    }
     return true;
 }
 
@@ -2083,7 +2095,7 @@ bool ParseManifest(const std::string& manifest, ReleaseChecksums& out)
         std::string name = line.substr(sp);
         boost::trim_left_if(name, boost::is_any_of(" *"));
         std::string hash = boost::to_lower_copy(line.substr(0, 64));
-        if (name == BOOTSTRAP_FILENAME)
+        if (name == BOOTSTRAP_FILENAME && out.strZipHash.empty())
             out.strZipHash = hash;
         else if (IsPartName(name) && !out.mapParts.count(name))
             out.mapParts[name] = hash;
