@@ -6,11 +6,14 @@
 #define BOOTSTRAP_H
 
 #include <deque>
+#include <map>
 #include <string>
 #include <functional>
 #include <utility>
 #include <vector>
 #include <boost/filesystem.hpp>
+
+#include "uint256.h"
 
 namespace Bootstrap {
 
@@ -22,6 +25,26 @@ static const std::string GITHUB_API_RELEASES = "https://api.github.com/repos/inn
 
 // sha256sum-format list of the split parts (innovabootstrap.zip.001, ...) and the joined zip
 static const std::string BOOTSTRAP_MANIFEST = "innovabootstrap.sha256";
+
+// Detached signature beside the manifest: base64 of `signmessage` over the manifest bytes
+static const std::string BOOTSTRAP_SIGNATURE_SUFFIX = ".sig";
+
+// Hex public key that signs release manifests. Placeholder: empty refuses every manifest
+// until the release key is set. -bootstrapmanifestpubkey overrides it.
+static const std::string BOOTSTRAP_MANIFEST_PUBKEY_PLACEHOLDER = "";
+static const std::string BOOTSTRAP_MANIFEST_PUBKEY = BOOTSTRAP_MANIFEST_PUBKEY_PLACEHOLDER;
+
+// Resolves strDest inside dataDir (relative paths against it); refuses existing non-dump files
+bool ConfineToDataDir(const boost::filesystem::path& dataDir, const std::string& strDest, boost::filesystem::path& out);
+
+// Release assets of the official repository only
+bool IsOfficialReleaseUrl(const std::string& url);
+
+// True when strSig is a compact signature by strPubKeyHex over the manifest bytes
+bool VerifyManifestSignature(const std::string& manifest, const std::string& strSig, const std::string& strPubKeyHex);
+
+// '# tip <hash>' in the manifest, empty if absent or malformed
+std::string ParseManifestTip(const std::string& manifest);
 
 typedef std::function<void(int64_t, int64_t)> ProgressCallback;
 
@@ -99,6 +122,10 @@ private:
 };
 std::string FormatEta(int64_t nSecs);
 
+// The staged best chain must end at strTipHash and pass every checkpoint at or below its tip
+bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
+                      const std::string& strTipHash);
+
 // Refuses a staged chain that is unreadable, below DATABASE_VERSION, or not above the local tip
 bool CheckStaged(const boost::filesystem::path& stage, const boost::filesystem::path& dataDir);
 
@@ -144,6 +171,17 @@ bool SwapInStaged(const boost::filesystem::path& stage, const boost::filesystem:
 
 // Rolls an interrupted apply back, or finishes it once committed. False if no journal.
 bool RecoverJournal(const boost::filesystem::path& dataDir);
+
+
+// -reindex: blk*.dat move to REINDEX_DIRNAME, the chain database is dropped, and the files are
+// imported back. REINDEX_STATE is "stage" while files move and "import" until the import ends.
+static const std::string REINDEX_DIRNAME = "reindex";
+static const std::string REINDEX_STATE = "state";
+std::string ReadReindexState(const boost::filesystem::path& dataDir);
+bool StageReindex(const boost::filesystem::path& dataDir, std::string& strError);
+std::vector<boost::filesystem::path> ReindexFiles(const boost::filesystem::path& dataDir);
+// Removes the staged files and asks the next start to rescan the wallet
+bool FinishReindex(const boost::filesystem::path& dataDir);
 
 }
 
