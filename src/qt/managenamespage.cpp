@@ -13,6 +13,8 @@
 #include "ui_interface.h"
 #include "iv5rpcbridge.h"
 
+#include <boost/filesystem.hpp>
+
 #include <QSortFilterProxyModel>
 #include <QMessageBox>
 #include <QMenu>
@@ -253,13 +255,26 @@ void ManageNamesPage::updateNames()
     int nexpire = 0;
 
     vector<unsigned char> vchNameUniq;
-    CNameDB dbName("r");
     int nMax = 500;
     NameTxInfo nti;
     vector<pair<vector<unsigned char>, pair<CNameIndex,int> > > nameScan;
 
-    if (!dbName.ScanNames(vchNameUniq, nMax, nameScan))
-        throw JSONRPCError(RPC_WALLET_ERROR, "scan failed");
+    // A fresh datadir has no name index until the first name tx connects.
+    bool fScanned = false;
+    if (boost::filesystem::exists(GetDataDir() / "innovanamesindex.dat"))
+    {
+        try {
+            CNameDB dbName("r");
+            fScanned = dbName.ScanNames(vchNameUniq, nMax, nameScan);
+        } catch (const std::exception&) {}
+    }
+    if (!fScanned)
+    {
+        ui->tableWidget->setUpdatesEnabled(true);
+        ui->tableWidget->setSortingEnabled(true);
+        ui->countLabel->setText(tr("No names"));
+        return;
+    }
 
     pair<vector<unsigned char>, pair<CNameIndex,int> > pairScan;
 
