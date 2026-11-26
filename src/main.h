@@ -1323,6 +1323,9 @@ bool ValidatePrivacyVNextIndexPersistence(CTxDB& txdb,
 void RegisterWallet(CWallet* pwalletIn);
 void UnregisterWallet(CWallet* pwalletIn);
 void SyncWithWallets(const CTransaction& tx, const CBlock* pblock = NULL, bool fUpdate = false, bool fConnect = true);
+size_t PrewarmBlockSignatures(CTxDB& txdb, const CBlock& block, const CBlockIndex* pindex,
+                              unsigned int flags);
+size_t PrewarmPayloadVerdicts(const CBlock& block);
 bool ProcessBlock(CNode* pfrom, CBlock* pblock);
 bool CheckDiskSpace(uint64_t nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");

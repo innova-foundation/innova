@@ -51,6 +51,8 @@ static bool GetSpentOutputs(const CTransaction& tx, const MapPrevTx* pInputs, CT
 #include <openssl/sha.h>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
+#include "parallelverify.h"
+#include <functional>
 #include <boost/filesystem/fstream.hpp>
 #include <algorithm>
 
@@ -12999,6 +13001,80 @@ bool CBlock::PrepareConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustChe
     return GetCollateralnodeRanks(pindexBest);
 }
 
+// Runs this block's input scripts on the verification threads so the signature cache is
+// warm; ConnectInputs still runs every check in order and alone decides validity.
+size_t PrewarmBlockSignatures(CTxDB& txdb, const CBlock& block, const CBlockIndex* pindex,
+                              unsigned int flags)
+{
+    if (ParallelVerifyWorkers() <= 0 || block.vtx.size() < 2)
+        return 0;
+    if (!fFullReplayVerify && Checkpoints::IsCheckpointedAncestor(pindex))
+        return 0;
+    flags = (flags & ~(unsigned int)SCRIPT_VERIFY_COLDSTAKE) | GetColdStakeScriptFlags(pindex->nHeight);
+
+    std::map<uint256, const CTransaction*> mapInBlock;
+    for (const CTransaction& tx : block.vtx)
+        mapInBlock[tx.GetHash()] = &tx;
+    std::map<uint256, std::shared_ptr<CTransaction> > mapRead;
+    std::vector<std::function<void()> > vJobs;
+    for (const CTransaction& tx : block.vtx)
+    {
+        if (tx.IsCoinBase())
+            continue;
+        for (unsigned int i = 0; i < tx.vin.size(); i++)
+        {
+            if (tx.nVersion == ANON_TXN_VERSION && tx.vin[i].IsAnonInput())
+                continue;
+            const uint256& hashPrev = tx.vin[i].prevout.hash;
+            const CTransaction* pPrev = NULL;
+            std::map<uint256, const CTransaction*>::const_iterator mi = mapInBlock.find(hashPrev);
+            if (mi != mapInBlock.end())
+                pPrev = mi->second;
+            else
+            {
+                std::map<uint256, std::shared_ptr<CTransaction> >::iterator ri = mapRead.find(hashPrev);
+                if (ri == mapRead.end())
+                {
+                    std::shared_ptr<CTransaction> ptx(new CTransaction());
+                    if (!txdb.ReadDiskTx(hashPrev, *ptx))
+                        ptx.reset();
+                    ri = mapRead.insert(std::make_pair(hashPrev, ptx)).first;
+                }
+                pPrev = ri->second.get();
+            }
+            if (pPrev == NULL || tx.vin[i].prevout.n >= pPrev->vout.size())
+                continue;
+            const CTransaction* pTx = &tx;
+            vJobs.push_back([pPrev, pTx, i, flags]() { VerifySignature(*pPrev, *pTx, i, flags, 0); });
+        }
+    }
+    if (vJobs.size() < 2)
+        return 0;
+    return RunParallelVerify(vJobs);
+}
+
+// Runs this block's IV5 payload verdicts on the verification threads so the proof cache is
+// warm; CheckTransaction still runs every check in order and alone decides validity.
+size_t PrewarmPayloadVerdicts(const CBlock& block)
+{
+    if (ParallelVerifyWorkers() <= 0 || !VerifyProofCacheEnabled())
+        return 0;
+    std::vector<std::function<void()> > vJobs;
+    for (const CTransaction& tx : block.vtx)
+    {
+        if (!tx.IsPrivacyVNext())
+            continue;
+        const CTransaction* pTx = &tx;
+        vJobs.push_back([pTx]() {
+            ValidatePrivacyVNextPayload(static_cast<uint32_t>(pTx->nVersion),
+                                        pTx->privacyVNext.vchPayload);
+        });
+    }
+    if (vJobs.size() < 2)
+        return 0;
+    return RunParallelVerify(vJobs);
+}
+
 bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                           bool fWriteNames, ConnectResult* pResult)
 {
@@ -13085,6 +13161,8 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
         nTxPos = 1;
     else
         nTxPos = pindex->nBlockPos + ::GetSerializeSize(CBlock(), SER_DISK, CLIENT_VERSION) - (2 * GetSizeOfCompactSize(0)) + GetSizeOfCompactSize(vtx.size());
+
+    PrewarmBlockSignatures(txdb, *this, pindex, flags);
 
     map<uint256, CTxIndex> mapQueuedChanges;
     int64_t nFees = 0;
@@ -18979,6 +19057,7 @@ bool CBlock::CheckBlock(bool fCheckPOW, bool fCheckMerkleRoot, bool fCheckSig) c
     // skip the context-free re-run; the merkle check below still binds the bytes.
     const uint256 hashBlock = GetHash();
     const bool fTxChecked = fCheckMerkleRoot && CheckedTxBlockSeen(hashBlock);
+    PrewarmPayloadVerdicts(*this);
     {
     BLOCK_PHASE(BP_CHECKTX);
     for (const CTransaction& tx : vtx)
