@@ -464,7 +464,8 @@ QString RedactCommand(const QString& cmd)
 void RPCConsole::on_lineEdit_returnPressed()
 {
     QString cmd = ui->lineEdit->text();
-    ui->lineEdit->clear();
+    // setText drops the undo buffer; clear() alone lets Ctrl+Z bring a secret back
+    ui->lineEdit->setText(QString());
 
     if(!cmd.isEmpty())
     {

@@ -942,7 +942,7 @@ void ManageNamesPage::onClassifySelectedName()
     Iv5Rpc::CallAsync(this, "name_resolve", params, [this, name](const Iv5Rpc::CallReply& r) {
         if (!r.fOk)
         {
-            QMessageBox::critical(this, tr("Rendezvous"), r.error);
+            GUIUtil::plainMessage(this, QMessageBox::Critical, tr("Rendezvous"), r.error);
             return;
         }
         QString kind, host, port, value, sealed, ipfs, opened;
@@ -954,13 +954,13 @@ void ManageNamesPage::onClassifySelectedName()
             : tr("Sealed (%1), opened by this wallet.\n\n").arg(sealed);
         if (kind.startsWith("sealed"))
         {
-            QMessageBox::information(this, tr("Resolve"),
+            GUIUtil::plainMessage(this, QMessageBox::Information, tr("Resolve"),
                 tr("%1 holds a sealed value this wallet cannot open.").arg(name));
             return;
         }
         if (kind != "rendezvous")
         {
-            QMessageBox::information(this, tr("Resolve"),
+            GUIUtil::plainMessage(this, QMessageBox::Information, tr("Resolve"),
                 sealNote + tr("%1 holds a conventional record:\n\n%2").arg(name, value));
             return;
         }
@@ -968,14 +968,14 @@ void ManageNamesPage::onClassifySelectedName()
         {
             Iv5Rpc::ReadField(r.result, "host", host);
             Iv5Rpc::ReadField(r.result, "port", port);
-            QMessageBox::information(this, tr("Resolve"),
+            GUIUtil::plainMessage(this, QMessageBox::Information, tr("Resolve"),
                 sealNote + tr("%1: IPFS %2%3").arg(name, ipfs,
                     host.isEmpty() ? QString() : tr("\nOnion: %1:%2").arg(host, port)));
             return;
         }
         Iv5Rpc::ReadField(r.result, "host", host);
         Iv5Rpc::ReadField(r.result, "port", port);
-        QMessageBox::information(this, tr("Rendezvous"),
+        GUIUtil::plainMessage(this, QMessageBox::Information, tr("Rendezvous"),
             tr("%1 resolves to a Tor rendezvous service.\n\nHost: %2\nPort: %3\n\n"
                "No address is reported: the service is reached by hostname, so this "
                "node never learns one.").arg(name, host, port));

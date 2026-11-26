@@ -171,6 +171,11 @@ namespace GUIUtil
     // clears it after nClearMs if it is still there.
     void setClipboardSecret(const QString& str, int nClearMs = 60000);
 
+    // A message box that never interprets its text as rich text; for chain or peer values.
+    QMessageBox::StandardButton plainMessage(QWidget* parent, QMessageBox::Icon icon, const QString& title,
+        const QString& text, QMessageBox::StandardButtons buttons = QMessageBox::Ok,
+        QMessageBox::StandardButton defaultButton = QMessageBox::NoButton);
+
 } // namespace GUIUtil
 
 #endif // GUIUTIL_H
