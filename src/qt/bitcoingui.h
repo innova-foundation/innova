@@ -143,6 +143,7 @@ private:
     QAction *toggleThemeAction;
     void applyTheme();
     void applyTheme(bool fDark);
+    void tintSidebarIcons(bool fDark);
     QAction *overviewAction;
 	  QAction *statisticsAction;
     QAction *idagAction;

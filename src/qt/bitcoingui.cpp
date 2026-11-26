@@ -70,6 +70,7 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QToolBar>
+#include <QPainter>
 #include <QStatusBar>
 #include <QLabel>
 #include <QLineEdit>
@@ -165,6 +166,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     aboutQtAction(0),
     blockingDialog(0),
     mainToolbar(0),
+    secondaryToolbar(0),
     mainIconAction(0),
     trayIcon(0),
     notificator(0),
@@ -416,6 +418,51 @@ void BitcoinGUI::applyTheme(bool fDark)
     pal.setColor(QPalette::Dark, QColor(fDark ? "#8b929e" : "#8a919c"));
     qApp->setPalette(pal);
     qApp->setStyleSheet(QString::fromUtf8(fDark ? MODERN_DARK_QSS : MODERN_LIGHT_QSS));
+    tintSidebarIcons(fDark);
+}
+
+static bool iconIsLight(const QIcon& icon)
+{
+    QImage img = icon.pixmap(32, 32).toImage().convertToFormat(QImage::Format_ARGB32);
+    qint64 sum = 0, n = 0;
+    for (int y = 0; y < img.height(); ++y)
+        for (int x = 0; x < img.width(); ++x) {
+            QRgb c = img.pixel(x, y);
+            if (qAlpha(c) < 128) continue;
+            sum += qGray(c);
+            ++n;
+        }
+    return n > 0 && sum / n > 190;
+}
+
+// Toolbar icons drawn light for the dark theme are darkened on light.
+void BitcoinGUI::tintSidebarIcons(bool fDark)
+{
+    if (!mainToolbar || !secondaryToolbar)
+        return;
+    QList<QAction*> acts = mainToolbar->actions() + secondaryToolbar->actions();
+    foreach (QAction *a, acts) {
+        if (a == mainIconAction)
+            continue;
+        QVariant orig = a->property("baseIcon");
+        if (!orig.isValid()) {
+            if (a->icon().isNull() || !iconIsLight(a->icon()))
+                continue;
+            a->setProperty("baseIcon", QVariant::fromValue(a->icon()));
+            orig = a->property("baseIcon");
+        }
+        QIcon base = orig.value<QIcon>();
+        if (fDark) {
+            a->setIcon(base);
+            continue;
+        }
+        QPixmap pm = base.pixmap(64, 64);
+        QPainter p(&pm);
+        p.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        p.fillRect(pm.rect(), QColor("#4a5260"));
+        p.end();
+        a->setIcon(QIcon(pm));
+    }
 }
 
 void BitcoinGUI::toggleTheme()
@@ -786,6 +833,7 @@ void BitcoinGUI::createToolBars()
     removeToolBar(secondaryToolbar);
     addToolBar(Qt::BottomToolBarArea, secondaryToolbar);
     secondaryToolbar->show();
+    tintSidebarIcons(QSettings().value("fDarkTheme", true).toBool());
 
     connect(mainToolbar,      SIGNAL(orientationChanged(Qt::Orientation)), this, SLOT(mainToolbarOrientation(Qt::Orientation)));
     connect(secondaryToolbar, SIGNAL(orientationChanged(Qt::Orientation)), this, SLOT(secondaryToolbarOrientation(Qt::Orientation)));
