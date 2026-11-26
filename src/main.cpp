@@ -10303,7 +10303,8 @@ bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fWriteNames)
             return false;
     }
 
-    // Undo merged txs after the block's own, in reverse.
+    // Undo merged txs after the block's own, in reverse. The coinbase pool deposit is undone
+    // first; acceptance checked merged pool deltas from the parent pool without it.
     if (pindex && IsMergesetActiveAtHeight(pindex->nHeight))
     {
         const uint256 hashThis = pindex->GetBlockHash();

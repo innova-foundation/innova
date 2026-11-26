@@ -6,6 +6,7 @@
 #include <boost/test/unit_test.hpp>
 #include <boost/filesystem.hpp>
 
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <string>
@@ -251,6 +252,21 @@ BOOST_AUTO_TEST_CASE(malformed_questions_are_refused_in_bounds)
     q[12] = 0xc0;
     BOOST_CHECK_EQUAL(Rcode(Ask(q, zone)), 1);
 
+    // Label types 0x40 and 0xc0 with enough printable bytes behind them to read as labels.
+    for (int nType = 0x40; nType <= 0xc0; nType += 0x80)
+    {
+        q = Query("a.coin", 1);
+        q.resize(12);
+        q.push_back((uint8_t)nType);
+        q.insert(q.end(), nType, 'x');
+        q.push_back(0);
+        q.push_back(0); q.push_back(1); q.push_back(0); q.push_back(1);
+        r = Ask(q, zone);
+        BOOST_CHECK_EQUAL(Rcode(r), 1);
+        BOOST_CHECK_EQUAL(r.size(), 12U);
+    }
+
+
     // Too many labels, and a name over 255 bytes.
     BOOST_CHECK_EQUAL(Rcode(Ask(Query("a.b.c.d.e.f.g.h.i.j.k", 1), zone)), 1);
     const std::string l63(63, 'x');
@@ -414,6 +430,17 @@ BOOST_AUTO_TEST_CASE(onion_v3_checksum_is_verified)
     BOOST_CHECK(strErr.find("checksum") != std::string::npos);
     std::string strValue;
     BOOST_CHECK(!BuildIDnsRendezvous(bad, 80, strValue, strErr));
+
+    // Each checksum byte alone: char 52 holds bits 260-264 (its value bit 1 is byte 32 only),
+    // char 53 bits 265-269 (byte 33 only).
+    static const std::string b32 = "abcdefghijklmnopqrstuvwxyz234567";
+    std::string bad0 = good, bad1 = good;
+    bad0[52] = b32[b32.find(good[52]) ^ 2];
+    bad1[53] = b32[b32.find(good[53]) ^ 1];
+    BOOST_CHECK(!IsIDnsOnionV3Host(bad0, strErr));
+    BOOST_CHECK(strErr.find("checksum") != std::string::npos);
+    BOOST_CHECK(!IsIDnsOnionV3Host(bad1, strErr));
+    BOOST_CHECK(strErr.find("checksum") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(name_value_files_are_confined_to_the_data_dir)
