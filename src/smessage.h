@@ -31,6 +31,7 @@ const unsigned int SMSG_THREAD_DELAY    = 20;
 
 const unsigned int SMSG_TIME_LEEWAY     = 60;
 const unsigned int SMSG_TIME_IGNORE     = 90;                // seconds that a peer is ignored for if they fail to deliver messages for a smsgWant
+const unsigned int SMSG_MAX_PEER_LOCKS  = 16;                // buckets one peer may hold locked at once
 
 
 const unsigned int SMSG_MAX_MSG_BYTES   = 4096;              // the user input part
@@ -416,6 +417,8 @@ std::string fsReadable(uint64_t nBytes);
 
 int SecureMsgBuildBucketSet();
 void SecureMsgBucketTick(int64_t now);
+// Buckets currently locked for this peer; cs_smsg must be held.
+unsigned int SecureMsgPeerLockCount(uint32_t nPeerId);
 int SecureMsgAddWalletAddresses();
 
 int SecureMsgReadIni();
