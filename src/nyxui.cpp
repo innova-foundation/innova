@@ -84,3 +84,38 @@ bool NyxGroupsWith(const std::string& prevSender, int64_t prevTime, int prevDay,
     int64_t d = time - prevTime;
     return d >= 0 && d <= NYX_GROUP_WINDOW_SECS;
 }
+
+std::string NyxStripBidi(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        const unsigned char c = s[i];
+        if (c == 0xE2 && i + 2 < s.size() && (unsigned char)s[i + 1] == 0x80)
+        {
+            const unsigned char d = s[i + 2];
+            if (d == 0x8E || d == 0x8F || (d >= 0xAA && d <= 0xAE))
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if (c == 0xE2 && i + 2 < s.size() && (unsigned char)s[i + 1] == 0x81)
+        {
+            const unsigned char d = s[i + 2];
+            if (d >= 0xA6 && d <= 0xA9)
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if (c == 0xD8 && i + 1 < s.size() && (unsigned char)s[i + 1] == 0x9C)
+        {
+            ++i;
+            continue;
+        }
+        out.push_back((char)c);
+    }
+    return out;
+}

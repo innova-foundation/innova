@@ -6,6 +6,7 @@
 #include "innovarpc.h"
 #include "ipfsattach.h"
 #include "nyxidentity.h"
+#include "nyxsafety.h"
 #include "nyxui.h"
 #include <ipfs/http/transport-curl.h>
 #include "json/json_spirit_writer_template.h"
@@ -71,6 +72,7 @@ enum
     RoleLive,
     RoleNote,
     RoleSuite,
+    RoleTip,
 };
 
 const Value& Get(const Value& v, const char* k)
@@ -89,7 +91,7 @@ QString Str(const Value& v, const char* k)
 {
     const Value& x = Get(v, k);
     if (x.type() == str_type)
-        return QString::fromStdString(x.get_str());
+        return QString::fromStdString(NyxStripBidi(x.get_str()));
     if (x.type() == int_type)
         return QString::number((qlonglong)x.get_int64());
     return QString();
@@ -107,9 +109,25 @@ qint64 Int(const Value& v, const char* k)
     return x.type() == int_type ? (qint64)x.get_int64() : 0;
 }
 
+int Ask(QWidget* parent, QMessageBox::Icon icon, const QString& title, const QString& text,
+        QMessageBox::StandardButtons buttons = QMessageBox::Ok, QMessageBox::StandardButton def = QMessageBox::NoButton)
+{
+    QMessageBox m(icon, title, text, buttons, parent);
+    m.setTextFormat(Qt::PlainText);
+    if (def != QMessageBox::NoButton)
+        m.setDefaultButton(def);
+    return m.exec();
+}
+
 QString Esc(const QString& s)
 {
     return s.toHtmlEscaped();
+}
+
+// Tooltips auto-detect rich text; escape and force it.
+QString Tip(const QString& s)
+{
+    return "<p style=\"white-space:pre-wrap;\">" + s.toHtmlEscaped() + "</p>";
 }
 
 bool IsDark(const QPalette& p)
@@ -940,7 +958,7 @@ void NyxV2Dialog::showResult(const Value& v)
     if (s.isEmpty())
         s = tr("Done.");
     resultView->setText(s);
-    resultView->setToolTip(QString::fromStdString(write_string(v, true)).left(4000));
+    resultView->setToolTip(Tip(QString::fromStdString(write_string(v, true)).left(4000)));
 }
 
 void NyxV2Dialog::refreshIdentity()
@@ -1023,7 +1041,7 @@ void NyxV2Dialog::onInit()
 
 void NyxV2Dialog::onReset()
 {
-    if (QMessageBox::warning(this, tr("Reset identity"),
+    if (Ask(this, QMessageBox::Warning, tr("Reset identity"),
                              tr("This replaces every device of %1 with a new one on this node. Every contact "
                                 "sees an identity reset warning and must accept it before you can talk again. "
                                 "Other devices stop working.\n\nOnly do this if you lost your devices.").arg(self()),
@@ -1037,7 +1055,7 @@ void NyxV2Dialog::onReset()
 
 void NyxV2Dialog::onConfirm()
 {
-    if (QMessageBox::question(this, tr("Confirm this device"),
+    if (Ask(this, QMessageBox::Question, tr("Confirm this device"),
                               tr("Confirm on one device only. The others lose this identity."),
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
@@ -1105,7 +1123,7 @@ void NyxV2Dialog::onRevoke()
         return;
     }
     const QString dev = deviceTable->item(sel.first()->row(), 0)->text();
-    if (QMessageBox::warning(this, tr("Revoke device"), tr("Remove device %1 from this identity?").arg(dev),
+    if (Ask(this, QMessageBox::Warning, tr("Revoke device"), tr("Remove device %1 from this identity?").arg(dev),
                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
     act(QStringList() << "device" << "revoke" << self() << dev, [this](const Value& v) {
@@ -1181,7 +1199,7 @@ void NyxV2Dialog::onAcceptReset()
         showError(tr("fetch and verify the contact again before accepting"));
         return;
     }
-    if (QMessageBox::warning(this, tr("Accept new identity"),
+    if (Ask(this, QMessageBox::Warning, tr("Accept new identity"),
                              tr("Accept the new keys for %1? Do this only after comparing the new safety number "
                                 "with its owner.").arg(shownContact),
                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
@@ -1366,7 +1384,8 @@ void NyxV2Dialog::refreshThreads()
             it->setData(RoleTime, x.t);
             it->setData(RoleUnread, x.id == cur && isActiveWindow() ? 0 : x.unread);
             it->setData(RoleLive, x.live);
-            it->setToolTip(x.tip);
+            it->setToolTip(Tip(x.tip));
+            it->setData(RoleTip, x.tip);
         }
         bool fSel = false;
         for (int i = 0; i < threadList->count(); ++i)
@@ -1416,13 +1435,13 @@ void NyxV2Dialog::updateHeader()
     headerTitle->setText(name + (it->data(RoleNote).toString().isEmpty() ? QString() : "  " + it->data(RoleNote).toString()));
     groupBar->setVisible(fGroup);
     if (fGroup)
-        headerSub->setText(it->toolTip().section('\n', 1));
+        headerSub->setText(it->data(RoleTip).toString().section('\n', 1));
     else
     {
         const QString suite = it->data(RoleSuite).toString();
         headerSub->setText(id + "  ·  " + (suite.isEmpty() ? tr("No session yet") : suite));
     }
-    headerTitle->setToolTip(id);
+    headerTitle->setToolTip(Tip(id));
     composer->setPlaceholderText(tr("Message %1").arg(fGroup ? "#" + name : name));
 }
 
@@ -1615,6 +1634,11 @@ void NyxV2Dialog::onSend()
     const QString text = composer->toPlainText();
     if (!it || text.trimmed().isEmpty() || !sendButton->isEnabled())
         return;
+    if (NyxDetectSecret(text.toStdString()) != NYX_SECRET_NONE)
+    {
+        Ask(this, QMessageBox::Critical, tr("Do not send this"), tr(NYX_SECRET_WARNING));
+        return;
+    }
     const bool fGroup = it->data(RoleKind).toString() == "group";
     const QString id = it->data(RoleId).toString();
     sendButton->setEnabled(false);
@@ -1657,6 +1681,9 @@ bool NyxV2Dialog::transfer(const QString& label,
         fDone = true;
     });
     QProgressDialog dlg(label, tr("Cancel"), 0, 1000, this);
+    QLabel* dlgLabel = new QLabel(label);
+    dlgLabel->setTextFormat(Qt::PlainText);
+    dlg.setLabel(dlgLabel);
     dlg.setWindowTitle(tr("Nyx attachment"));
     dlg.setWindowModality(Qt::WindowModal);
     dlg.setMinimumDuration(0);
@@ -1695,7 +1722,7 @@ void NyxV2Dialog::onAttach()
     QListWidgetItem* it = threadList->currentItem();
     if (!it || it->data(RoleKind).toString() == "group")
     {
-        QMessageBox::information(this, tr("Attach file"), tr("Select a direct chat first. Group attachments are not supported yet."));
+        Ask(this, QMessageBox::Information, tr("Attach file"), tr("Select a direct chat first. Group attachments are not supported yet."));
         return;
     }
     const QString path = QFileDialog::getOpenFileName(this, tr("Attach file"));
@@ -1711,7 +1738,7 @@ void NyxV2Dialog::onAttach()
                   },
                   o, err))
     {
-        QMessageBox::warning(this, tr("Attach file"), err);
+        Ask(this, QMessageBox::Warning, tr("Attach file"), err);
         return;
     }
     showResult(Value(o));
@@ -1732,13 +1759,14 @@ void NyxV2Dialog::onDownload(const QString& logicalId, const QString& name)
                   },
                   o, err))
     {
-        QMessageBox::warning(this, tr("Download"), err);
+        Ask(this, QMessageBox::Warning, tr("Download"), err);
         return;
     }
     const Value& p = find_value(o, "path");
     const QString saved = p.type() == str_type ? QString::fromStdString(p.get_str()) : dir;
     QMessageBox box(QMessageBox::Information, tr("Download"), tr("Saved and verified:\n%1").arg(saved),
                     QMessageBox::Ok, this);
+    box.setTextFormat(Qt::PlainText);
     QPushButton* show = box.addButton(tr("Show in folder"), QMessageBox::ActionRole);
     box.exec();
     if (box.clickedButton() == show)
@@ -1828,7 +1856,7 @@ void NyxV2Dialog::onGroupMember(const QString& op)
         }
         p << a;
     }
-    else if (QMessageBox::question(this, tr("Leave group"), tr("Leave this group?"),
+    else if (Ask(this, QMessageBox::Question, tr("Leave group"), tr("Leave this group?"),
                                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
     act(p, [this](const Value& v) {

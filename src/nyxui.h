@@ -24,4 +24,7 @@ static const int64_t NYX_GROUP_WINDOW_SECS = 5 * 60;
 bool NyxGroupsWith(const std::string& prevSender, int64_t prevTime, int prevDay,
                    const std::string& sender, int64_t time, int day);
 
+// Drops Unicode bidi controls (LRE..RLO, LRI..PDI, LRM, RLM, ALM) that can reorder a filename or name on screen.
+std::string NyxStripBidi(const std::string& utf8);
+
 #endif
