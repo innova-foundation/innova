@@ -384,7 +384,7 @@ done
 SPLIT_FROM=$(( FIRST_PRIVATE_BOUNDARY - 50 ))
 mine_to 0 "$SPLIT_FROM" || exit 1
 stop_node "$SPLIT_NODE"
-start_node "$SPLIT_NODE" -connect=127.0.0.1:1 || { fail "node$SPLIT_NODE did not restart isolated"; exit 1; }
+start_node "$SPLIT_NODE" -connect=127.0.0.1:1 -listen=0 || { fail "node$SPLIT_NODE did not restart isolated"; exit 1; }
 rpc "$SPLIT_NODE" walletpassphrase "$WALLETPASS" 100000000 >/dev/null 2>&1
 SKIP_NODES="$SPLIT_NODE"
 mine_chunk "$SPLIT_NODE" $(( SPLIT_FROM + 360 )) || warn "node$SPLIT_NODE side branch is short"
@@ -429,17 +429,36 @@ TV="$(transparent_votes_in 0 "$FIRST_PRIVATE_BOUNDARY" "$(height 0)")"
 [ "$TV" = "0" ] && success "no transparent vote is carried from block $FIRST_PRIVATE_BOUNDARY" || \
     fail "$TV transparent votes carried after the fork"
 
+# Identity voters defer their first note vote 0-6 epochs past the fork, so an epoch
+# needs a certificate only once two main-branch voters have reached their first vote.
+declare -a DEFER
+DEFER_OK=1
+for ((n=0; n<NUM_NODES; n++)); do
+    D="$(grep -m1 "first note vote deferred to epoch" "$(node_log "$n")" | awk '{print $NF}')"
+    V="$(grep -m1 "ProducePrivacyVNextNoteVote: epoch=" "$(node_log "$n")" | sed 's/.*epoch=\([0-9]*\).*/\1/')"
+    if ! is_int "$D" || [ "$D" -lt "$FIRST_PRIVATE" ] || [ "$D" -gt $((FIRST_PRIVATE + 6)) ] || { [ "$n" -ne "$SPLIT_NODE" ] && [ "$V" != "$D" ]; } || { is_int "$V" && [ "$V" -lt "$D" ]; }; then
+        DEFER_OK=0; fail "node$n deferral not honoured: deferred to [$D], first note vote in epoch [$V]"
+    fi
+    DEFER[$n]="${D:-$FIRST_PRIVATE}"
+done
+[ "$DEFER_OK" -eq 1 ] && success "every node drew a 0-6 epoch deferral and cast its first note vote then"
+
 ALL_NOTE_ONLY=1
 for ((e=FIRST_PRIVATE; e<LAST_EPOCH; e++)); do
     B="$(epoch_start "$e")"
     C="$(certs_for_epoch 0 "$e" "$B" $((B + 299)))"
-    if [ -z "$C" ] || echo "$C" | awk '$2 != 4 || $3 != 0 || $4 < 2' | grep -q .; then
-        ALL_NOTE_ONLY=0; fail "epoch $e certificate is not note-only v4: [$C]"
+    READY=0
+    for ((n=0; n<NUM_NODES; n++)); do
+        [ "$n" -eq "$SPLIT_NODE" ] && continue
+        [ "${DEFER[$n]}" -le "$e" ] && READY=$((READY + 1))
+    done
+    if { [ -z "$C" ] && [ "$READY" -ge 2 ]; } || echo "$C" | awk 'NF && ($2 != 4 || $3 != 0 || $4 < 2)' | grep -q .; then
+        ALL_NOTE_ONLY=0; fail "epoch $e certificate is not note-only v4 ($READY voters past their deferral): [$C]"
     fi
     LATE="$(certs_for_epoch 0 "$e" $((B + 300)) $((B + 599)))"
     [ -z "$LATE" ] || { ALL_NOTE_ONLY=0; fail "epoch $e certificate carried outside its epoch: [$LATE]"; }
 done
-[ "$ALL_NOTE_ONLY" -eq 1 ] && success "every private epoch carries a note-only v4 certificate in its own blocks"
+[ "$ALL_NOTE_ONLY" -eq 1 ] && success "every private epoch with two voters past their deferral carries a note-only v4 certificate in its own blocks"
 
 FIN_POST="$(jget "$(rpc 0 getfinalityinfo)" finalized_height)"
 if is_int "$FIN_POST" && [ "$FIN_POST" -ge "$FIRST_PRIVATE_BOUNDARY" ]; then
@@ -544,7 +563,8 @@ header "8. Pool path: a getblocktemplate coinbase carries the private-epoch cert
 # ------------------------------------------------------------------
 B="$(epoch_start $((E1L + 7)))"
 mine_to 0 $((B + 2)) || exit 1; sleep 45
-mine_to 0 $((B + NOTE_WINDOW + 1)) || exit 1; sleep 20
+# The certificate goes into block H_E+120, so the template is read with the tip one below it.
+mine_to 0 $((B + NOTE_WINDOW - 1)) || exit 1; sleep 20
 GBT="$(rpc 0 getblocktemplate 2>/dev/null)"
 if echo "$GBT" | python3 -c '
 import json, sys
