@@ -7,6 +7,9 @@
 #include "ui_interface.h"
 #include "main.h"
 #include "version.h"
+#include "key.h"
+#include "checkpoints.h"
+#include "hash.h"
 
 #include <leveldb/db.h>
 #include <set>
@@ -18,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -201,6 +205,173 @@ bool IsUrlAllowed(const std::string& url)
 
     printf("Bootstrap: SECURITY - Domain not in allowed list: %s\n", domain.c_str());
     return false;
+}
+
+bool IsOfficialReleaseUrl(const std::string& url)
+{
+    static const std::string PREFIX = "https://github.com/innova-foundation/innova/releases/";
+    if (!IsUrlAllowed(url) || url.size() <= PREFIX.size())
+        return false;
+    if (boost::to_lower_copy(url.substr(0, PREFIX.size())) != PREFIX)
+        return false;
+    const std::string rest = url.substr(PREFIX.size());
+    if (rest.find_first_of("?#%\\") != std::string::npos || rest.find("..") != std::string::npos ||
+        rest.find("//") != std::string::npos)
+        return false;
+    return rest.compare(0, 9, "download/") == 0 || rest.compare(0, 16, "latest/download/") == 0;
+}
+
+bool VerifyManifestSignature(const std::string& manifest, const std::string& strSig, const std::string& strPubKeyHex)
+{
+    if (strPubKeyHex.empty() || !IsHex(strPubKeyHex))
+        return false;
+    CPubKey pinned(ParseHex(strPubKeyHex));
+    if (!pinned.IsValid())
+        return false;
+    std::string sig = strSig;
+    boost::trim(sig);
+    bool fInvalid = false;
+    std::vector<unsigned char> vchSig = DecodeBase64(sig.c_str(), &fInvalid);
+    if (fInvalid || vchSig.size() != 65)
+        return false;
+    CDataStream ss(SER_GETHASH, 0);
+    ss << strMessageMagic;
+    ss << manifest;
+    CPubKey recovered;
+    if (!recovered.RecoverCompact(Hash(ss.begin(), ss.end()), vchSig))
+        return false;
+    return recovered.GetID() == pinned.GetID();
+}
+
+std::string ParseManifestTip(const std::string& manifest)
+{
+    std::vector<std::string> vLines;
+    boost::split(vLines, manifest, boost::is_any_of("\n"));
+    for (std::string line : vLines) {
+        boost::trim(line);
+        if (line.compare(0, 6, "# tip ") != 0)
+            continue;
+        std::string hash = line.substr(6);
+        boost::trim(hash);
+        if (hash.size() != 64 || !IsHex(hash))
+            return "";
+        return boost::to_lower_copy(hash);
+    }
+    return "";
+}
+
+static bool ReadDiskIndex(leveldb::DB* db, const uint256& hash, CDiskBlockIndex& diskindex)
+{
+    CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+    ssKey << std::make_pair(std::string("blockindex"), hash);
+    std::string strValue;
+    if (!db->Get(leveldb::ReadOptions(), leveldb::Slice(&ssKey[0], ssKey.size()), &strValue).ok())
+        return false;
+    CDataStream ssValue(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
+    ssValue >> diskindex;
+    return true;
+}
+
+bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
+                      const std::string& strTipHash)
+{
+    if (strTipHash.size() != 64 || !IsHex(strTipHash)) {
+        printf("Bootstrap: the manifest names no chain tip\n");
+        return false;
+    }
+    leveldb::Options options;
+    options.create_if_missing = false;
+    options.max_open_files = 64;
+    leveldb::DB* db = nullptr;
+    if (!leveldb::DB::Open(options, txdbDir.string(), &db).ok()) {
+        printf("Bootstrap: could not open the staged chain\n");
+        return false;
+    }
+    std::unique_ptr<leveldb::DB> hold(db);
+    try {
+        CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+        ssKey << std::string("hashBestChain");
+        std::string strValue;
+        if (!db->Get(leveldb::ReadOptions(), leveldb::Slice(&ssKey[0], ssKey.size()), &strValue).ok())
+            return false;
+        uint256 hashBest;
+        CDataStream ssHash(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
+        ssHash >> hashBest;
+        if (hashBest != uint256(strTipHash)) {
+            printf("Bootstrap: staged tip %s is not the signed tip %s\n", hashBest.ToString().c_str(), strTipHash.c_str());
+            return false;
+        }
+        CDiskBlockIndex tip;
+        if (!ReadDiskIndex(db, hashBest, tip))
+            return false;
+        // The highest checkpoint at or below the tip must be on the tip's ancestry.
+        std::map<int, uint256>::const_reverse_iterator top = checkpoints.rbegin();
+        while (top != checkpoints.rend() && top->first > tip.nHeight)
+            ++top;
+        if (top == checkpoints.rend() || top != checkpoints.rbegin()) {
+            printf("Bootstrap: staged tip %d is below the last checkpoint\n", tip.nHeight);
+            return false;
+        }
+        uint256 hash = hashBest;
+        CDiskBlockIndex cur = tip;
+        while (cur.nHeight > top->first) {
+            hash = cur.hashPrev;
+            const int nHeight = cur.nHeight;
+            if (!ReadDiskIndex(db, hash, cur) || cur.nHeight != nHeight - 1) {
+                printf("Bootstrap: staged chain is broken below height %d\n", nHeight);
+                return false;
+            }
+        }
+        if (hash != top->second) {
+            printf("Bootstrap: staged chain fails the checkpoint at %d\n", top->first);
+            return false;
+        }
+        // Lower checkpoints must be indexed at their heights.
+        for (std::map<int, uint256>::const_iterator it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+            CDiskBlockIndex di;
+            if (!ReadDiskIndex(db, it->second, di) || di.nHeight != it->first) {
+                printf("Bootstrap: staged chain lacks the checkpoint at %d\n", it->first);
+                return false;
+            }
+        }
+    } catch (const std::exception& e) {
+        printf("Bootstrap: could not walk the staged chain: %s\n", e.what());
+        return false;
+    }
+    return true;
+}
+
+bool ConfineToDataDir(const boost::filesystem::path& dataDir, const std::string& strDest, boost::filesystem::path& out)
+{
+    namespace fs = boost::filesystem;
+    boost::system::error_code ec;
+    if (strDest.empty())
+        return false;
+    fs::path p(strDest);
+    if (!p.is_absolute())
+        p = dataDir / p;
+    if (fs::is_directory(p, ec))
+        p /= "bootstrap.dat";
+    const fs::path name = p.filename();
+    if (name.empty() || name == "." || name == "..")
+        return false;
+    const fs::path base = fs::canonical(dataDir, ec);
+    if (ec)
+        return false;
+    const fs::path parent = fs::canonical(p.parent_path(), ec);
+    if (ec)
+        return false;
+    const std::string strBase = base.string(), strParent = parent.string();
+    if (strParent != strBase &&
+        (strParent.compare(0, strBase.size(), strBase) != 0 ||
+         (strParent[strBase.size()] != '/' && strParent[strBase.size()] != '\\')))
+        return false;
+    out = parent / name;
+    // Only a fresh name or an earlier dump may be written; never wallet or chain files.
+    fs::file_status st = fs::symlink_status(out, ec);
+    if (fs::exists(st) && (!fs::is_regular_file(st) || name.string().compare(0, 9, "bootstrap") != 0))
+        return false;
+    return true;
 }
 
 static std::atomic<bool> fNativeTorReady(false);
@@ -396,7 +567,7 @@ std::vector<std::string> FetchManifestUrls()
         std::string url = ExtractJsonString(response.substr(pos, 1024), "browser_download_url");
         pos++;
         if (url.size() > suffix.size() && url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0 &&
-            IsUrlAllowed(url) && std::find(vUrls.begin(), vUrls.end(), url) == vUrls.end()) {
+            IsOfficialReleaseUrl(url) && std::find(vUrls.begin(), vUrls.end(), url) == vUrls.end()) {
             printf("Bootstrap: Found manifest %s\n", url.c_str());
             vUrls.push_back(url);
         }
@@ -502,6 +673,9 @@ struct Fetch {
     bool fWholeOnly = false;
     std::atomic<size_t> nNext{0};
     std::atomic<bool> fFail{false}, fNoRange{false}, fBadSize{false};
+    // Fetched ranges of parts not yet verified, so a resume refetches less than a whole part
+    FILE* fRanges = nullptr;
+    std::mutex csRanges;
 };
 
 struct SpanWrite {
@@ -634,8 +808,15 @@ void SpanWorker(Fetch* f)
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, SpanProgressCallback);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, f);
         for (size_t i; !f->fFail && !Stopping() && (i = f->nNext++) < f->vSpans.size();) {
-            if (!FetchSpan(curl, fp, *f, *f->vSpans[i]))
+            Span& s = *f->vSpans[i];
+            const bool fHad = s.nGot == s.nLen;
+            if (!FetchSpan(curl, fp, *f, s)) {
                 f->fFail = true;
+            } else if (!fHad && f->fRanges && fflush(fp) == 0) {
+                std::lock_guard<std::mutex> lock(f->csRanges);
+                fprintf(f->fRanges, "%s %lld %lld\n", f->vParts[s.nPart].hash.c_str(), (long long)s.nOff, (long long)s.nLen);
+                fflush(f->fRanges);
+            }
         }
         curl_easy_cleanup(curl);
         if (fclose(fp) != 0)
@@ -690,6 +871,29 @@ static int64_t VerifiedBytes(const boost::filesystem::path& stateFile, const std
     return n;
 }
 
+static boost::filesystem::path RangesFile(const boost::filesystem::path& stateFile)
+{
+    return stateFile.string() + ".ranges";
+}
+
+static std::set<std::string> ReadRangesState(const boost::filesystem::path& stateFile)
+{
+    std::set<std::string> set;
+    FILE* f = OpenFile(RangesFile(stateFile), "rb");
+    if (!f)
+        return set;
+    std::string body;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && body.size() < 4194304)
+        body.append(buf, n);
+    fclose(f);
+    std::vector<std::string> vLines;
+    boost::split(vLines, body, boost::is_any_of("\n"));
+    set.insert(vLines.begin(), vLines.end());
+    return set;
+}
+
 static std::vector<bool> ReadPartsState(const boost::filesystem::path& stateFile, const std::vector<PartSpec>& vParts,
                                         const std::vector<int64_t>& vOff)
 {
@@ -739,13 +943,17 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
         return DL_BADHASH;
 
     std::vector<bool> vHave;
-    if ((int64_t)fs::file_size(file, ec) == nTotal && !ec)
+    std::set<std::string> setRanges;
+    if ((int64_t)fs::file_size(file, ec) == nTotal && !ec) {
         vHave = ReadPartsState(stateFile, vParts, f.vOff);
-    else
+        setRanges = ReadRangesState(stateFile);
+    } else {
         vHave.assign(vParts.size(), false);
+    }
 
-    if (std::find(vHave.begin(), vHave.end(), true) == vHave.end()) {
+    if (std::find(vHave.begin(), vHave.end(), true) == vHave.end() && setRanges.empty()) {
         fs::remove(stateFile, ec);
+        fs::remove(RangesFile(stateFile), ec);
         fs::remove(file, ec);
         FILE* fc = OpenFile(file, "wb");
         if (!fc)
@@ -775,6 +983,11 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
             fPrefix = false;
             continue;
         }
+        if (!fPrefix) {
+            // Verified once below, in the same pass that feeds the joined hash
+            nHaveBytes += vParts[i].nSize;
+            continue;
+        }
         HashPtr ctx = NewSha256();
         bool fOk = HashRange(fr, f.vOff[i], vParts[i].nSize, vBuf, ctx.get(), fPrefix ? ctxZip.get() : NULL) &&
                    FinalHex(ctx.get()) == vParts[i].hash;
@@ -784,6 +997,7 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
             if (fPrefix) {
                 fclose(fr);
                 fs::remove(stateFile, ec);
+                fs::remove(RangesFile(stateFile), ec);
                 fs::remove(file, ec);
                 return DownloadParts(vParts, strZipHash, file, stateFile, nConns, nChunk, progressCallback, fAnyScheme, fWholeOnly);
             }
@@ -809,7 +1023,11 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
             s->nPart = i;
             s->nOff = f.vOff[i] + o;
             s->nLen = std::min(nStep, vParts[i].nSize - o);
-            s->nGot = vHave[i] ? s->nLen : 0;
+            const bool fRange = !vHave[i] &&
+                setRanges.count(strprintf("%s %lld %lld", vParts[i].hash.c_str(), (long long)s->nOff, (long long)s->nLen));
+            s->nGot = (vHave[i] || fRange) ? s->nLen : 0;
+            if (fRange)
+                nHaveBytes += s->nLen;
             f.vSpans.push_back(std::move(s));
         }
     }
@@ -819,6 +1037,12 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
         fclose(fr);
         return DL_FAIL;
     }
+    f.fRanges = OpenFile(RangesFile(stateFile), "ab");
+    std::vector<bool> vResumed(vHave);
+    for (const auto& s : f.vSpans)
+        if (s->nGot == s->nLen)
+            vResumed[s->nPart] = true;
+    bool fStaleResume = false;
 
     nConns = std::max(1, std::min(nConns, 16));
     nConns = std::min<int>(nConns, f.vSpans.size());
@@ -863,6 +1087,8 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
                 ctxPart = NewSha256();
                 if (strHash != vParts[nPart].hash) {
                     printf("Bootstrap: Checksum mismatch on part %u\n", (unsigned)nPart + 1);
+                    // Data kept from an earlier run is fetched again before the source is blamed
+                    fStaleResume = vResumed[nPart];
                     result = DL_BADHASH;
                     break;
                 }
@@ -912,7 +1138,15 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
             t.join();
     FileCommit(fState);
     fclose(fState);
+    if (f.fRanges)
+        fclose(f.fRanges);
     fclose(fr);
+    if (fStaleResume) {
+        fs::remove(stateFile, ec);
+        fs::remove(RangesFile(stateFile), ec);
+        fs::remove(file, ec);
+        return DownloadParts(vParts, strZipHash, file, stateFile, nConns, nChunk, progressCallback, fAnyScheme, fWholeOnly);
+    }
 
     if (result == DL_OK && nCursor == nTotal) {
         if (FinalHex(ctxZip.get()) != strZipHash) {
@@ -920,6 +1154,7 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
             result = DL_BADHASH;
         } else {
             const int64_t nMillis = std::max<int64_t>(1, GetTimeMillis() - nStart);
+            fs::remove(RangesFile(stateFile), ec);
             printf("Bootstrap: fetched %lld MB in %.1fs, %.1f MB/s\n", (long long)((nTotal - nHaveBytes) / 1048576),
                    nMillis / 1000.0, (nTotal - nHaveBytes) / 1048576.0 * 1000.0 / nMillis);
             return DL_OK;
@@ -929,6 +1164,7 @@ DlResult DownloadParts(const std::vector<PartSpec>& vParts, const std::string& s
     }
     if (result == DL_BADHASH) {
         fs::remove(stateFile, ec);
+        fs::remove(RangesFile(stateFile), ec);
         fs::remove(file, ec);
     }
     return result;
@@ -1641,7 +1877,8 @@ static void WriteRescanMarker(const boost::filesystem::path& dataDir)
 
 // Extract to a staging dir so a failed run leaves the datadir untouched
 static bool ExtractStaged(const boost::filesystem::path& zipPath,
-                          const boost::filesystem::path& dataDir)
+                          const boost::filesystem::path& dataDir,
+                          const std::string& strTipHash)
 {
     boost::filesystem::path stage = dataDir / "bootstrap_extract";
     boost::system::error_code ec;
@@ -1661,7 +1898,10 @@ static bool ExtractStaged(const boost::filesystem::path& zipPath,
     if (fOk) {
         SyncTree(stage);
         printf("Bootstrap: unpacked and synced in %.1fs\n", (GetTimeMillis() - nStart) / 1000.0);
-        fOk = CheckStaged(stage, dataDir);
+        fOk = CheckStaged(stage, dataDir) &&
+              CheckStagedChain(stage / "txleveldb",
+                               fTestNet ? Checkpoints::mapCheckpointsTestnet : Checkpoints::mapCheckpoints,
+                               strTipHash);
     }
     if (fOk && !Stopping()) {
         // Before the swap: a crash after it must still rescan the wallet
@@ -1681,6 +1921,7 @@ void CleanupTempFiles(const boost::filesystem::path& dataDir, bool fKeepDownload
     if (!fKeepDownload) {
         boost::filesystem::remove(dataDir / TEMP_ZIP, ec);
         boost::filesystem::remove(dataDir / PARTS_STATE, ec);
+        boost::filesystem::remove(dataDir / (PARTS_STATE + ".ranges"), ec);
     }
     boost::filesystem::remove(dataDir / "bootstrap_part.tmp", ec);
     boost::filesystem::remove_all(dataDir / "bootstrap_extract", ec);
@@ -1723,7 +1964,7 @@ static bool IsManifestUrl(const std::string& url)
 int FetchManifestHeight(const std::string& url, long nTimeoutSecs)
 {
     std::string manifestUrl = url.empty() ? LATEST_MANIFEST_URL : url;
-    if (!IsManifestUrl(manifestUrl) || !IsUrlAllowed(manifestUrl))
+    if (!IsManifestUrl(manifestUrl) || !IsOfficialReleaseUrl(manifestUrl))
         return -1;
     std::string manifest;
     if (!FetchString(manifestUrl, manifest, false, nTimeoutSecs))
@@ -1819,6 +2060,26 @@ bool IsNewerThanLocal(const boost::filesystem::path& dataDir, int nManifestHeigh
     return false;
 }
 
+// Mainnet refuses a manifest without a valid signature by the release key.
+static bool CheckManifestSigned(const std::string& manifestUrl, const std::string& manifest)
+{
+    const std::string strKey = GetArg("-bootstrapmanifestpubkey", BOOTSTRAP_MANIFEST_PUBKEY);
+    const bool fRequired = !fTestNet && !fRegTest;
+    if (strKey.empty()) {
+        if (fRequired)
+            printf("Bootstrap: no release signing key is configured, refusing the manifest\n");
+        return !fRequired;
+    }
+    std::string strSig;
+    if (!FetchString(manifestUrl + BOOTSTRAP_SIGNATURE_SUFFIX, strSig, false) ||
+        !VerifyManifestSignature(manifest, strSig, strKey)) {
+        printf("Bootstrap: the manifest signature is missing or invalid\n");
+        return false;
+    }
+    printf("Bootstrap: manifest signature verified\n");
+    return true;
+}
+
 bool ApplyManifest(const std::string& manifestUrl,
                    const boost::filesystem::path& dataDir,
                    ProgressCallback progressCallback,
@@ -1828,8 +2089,10 @@ bool ApplyManifest(const std::string& manifestUrl,
     bool fDummy;
     bool& fTryOlder = pfTryOlder ? *pfTryOlder : fDummy;
     fTryOlder = true;
-    if (!IsUrlAllowed(manifestUrl))
+    if (!IsOfficialReleaseUrl(manifestUrl)) {
+        printf("Bootstrap: %s is not an official release asset\n", manifestUrl.c_str());
         return false;
+    }
 
     std::string manifest;
     if (!FetchString(manifestUrl, manifest, false)) {
@@ -1837,6 +2100,9 @@ bool ApplyManifest(const std::string& manifestUrl,
         fTryOlder = !Stopping();
         return false;
     }
+    if (!CheckManifestSigned(manifestUrl, manifest))
+        return false;
+    const std::string strTipHash = ParseManifestTip(manifest);
 
     std::map<std::string, std::string> mapParts;
     std::string strZipHash;
@@ -1932,7 +2198,7 @@ bool ApplyManifest(const std::string& manifestUrl,
     }
 
     uiInterface.InitMessage(_("Extracting blockchain bootstrap..."));
-    bool fOk = ExtractStaged(tempZip, dataDir);
+    bool fOk = ExtractStaged(tempZip, dataDir, strTipHash);
     if (fOk || !Stopping())
         CleanupTempFiles(dataDir);
     else
@@ -1982,6 +2248,119 @@ bool DownloadAndApply(const std::string& url,
         printf("Bootstrap: failed: %s\n", e.what());
     }
     return false;
+}
+
+
+std::string ReadReindexState(const boost::filesystem::path& dataDir)
+{
+    FILE* f = OpenFile(dataDir / REINDEX_DIRNAME / REINDEX_STATE, "rb");
+    if (!f)
+        return "";
+    char buf[32];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    std::string state(buf, n);
+    boost::trim(state);
+    return state;
+}
+
+static bool WriteReindexState(const boost::filesystem::path& dataDir, const std::string& state)
+{
+    const boost::filesystem::path dir = dataDir / REINDEX_DIRNAME;
+    const boost::filesystem::path tmp = dir / (REINDEX_STATE + ".tmp");
+    FILE* f = OpenFile(tmp, "wb");
+    if (!f)
+        return false;
+    const std::string body = state + "\n";
+    bool fOk = fwrite(body.data(), 1, body.size(), f) == body.size();
+    fOk = FileCommit(f) && fOk;
+    fOk = fclose(f) == 0 && fOk;
+    boost::system::error_code ec;
+    if (fOk)
+        boost::filesystem::rename(tmp, dir / REINDEX_STATE, ec);
+    SyncDir(dir);
+    return fOk && !ec;
+}
+
+bool StageReindex(const boost::filesystem::path& dataDir, std::string& strError)
+{
+    namespace fs = boost::filesystem;
+    boost::system::error_code ec;
+    const fs::path dir = dataDir / REINDEX_DIRNAME;
+    std::string state = ReadReindexState(dataDir);
+    if (state == "import")
+        return true;
+    if (state.empty()) {
+        fs::create_directories(dir, ec);
+        if (ec || !WriteReindexState(dataDir, "stage")) {
+            strError = "could not create " + dir.string();
+            return false;
+        }
+        SyncDir(dataDir);
+    } else if (state != "stage") {
+        strError = "unknown reindex state '" + state + "'";
+        return false;
+    }
+    // Restartable: a file already moved is skipped.
+    std::vector<std::string> vNames;
+    for (fs::directory_iterator it(dataDir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (IsBlkName(name) && fs::is_regular_file(it->status()))
+            vNames.push_back(name);
+    }
+    if (ec) {
+        strError = "could not list " + dataDir.string() + ": " + ec.message();
+        return false;
+    }
+    for (const std::string& name : vNames) {
+        if (fs::exists(dir / name)) {
+            strError = "both " + name + " and " + (dir / name).string() + " exist";
+            return false;
+        }
+        fs::rename(dataDir / name, dir / name, ec);
+        if (ec) {
+            strError = "could not move " + name + ": " + ec.message();
+            return false;
+        }
+    }
+    SyncDir(dir);
+    SyncDir(dataDir);
+    for (const char* derived : {"txleveldb", "txleveldb_backup", "innovanamesindex.dat", "spvutxos.dat", "cnannounce.dat"}) {
+        fs::remove_all(dataDir / derived, ec);
+        if (ec)
+            break;
+    }
+    if (ec) {
+        strError = "could not remove the chain database: " + ec.message();
+        return false;
+    }
+    SyncDir(dataDir);
+    if (!WriteReindexState(dataDir, "import")) {
+        strError = "could not record the reindex state";
+        return false;
+    }
+    return true;
+}
+
+std::vector<boost::filesystem::path> ReindexFiles(const boost::filesystem::path& dataDir)
+{
+    std::vector<boost::filesystem::path> v;
+    boost::system::error_code ec;
+    for (boost::filesystem::directory_iterator it(dataDir / REINDEX_DIRNAME, ec), end; !ec && it != end; it.increment(ec))
+        if (IsBlkName(it->path().filename().string()))
+            v.push_back(it->path());
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+bool FinishReindex(const boost::filesystem::path& dataDir)
+{
+    boost::system::error_code ec;
+    // Durable rescan request first, so a crash below still rescans the wallet.
+    WriteRescanMarker(dataDir);
+    boost::filesystem::remove_all(dataDir / REINDEX_DIRNAME, ec);
+    SyncDir(dataDir);
+    return !ec;
 }
 
 }

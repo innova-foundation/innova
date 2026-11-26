@@ -339,7 +339,7 @@ static const CRPCCommand vRPCCommands[] =
     { "setban",                 &setban,                 true,   true },
     { "listbanned",             &listbanned,             true,   true },
     { "clearbanned",            &clearbanned,            true,   true },
-    { "dumpbootstrap",          &dumpbootstrap,          false,  false },
+    { "dumpbootstrap",          &dumpbootstrap,          false,  true },
     { "getdifficulty",          &getdifficulty,          true,   false },
     { "getinfo",                &getinfo,                true,   false },
 	{ "walletstatus",           &walletstatus,           true,   false },
@@ -461,7 +461,7 @@ static const CRPCCommand vRPCCommands[] =
     { "getspvinfo",             &getspvinfo,             true,   false},
     { "spvrescan",              &spvrescan,              false,  false},
     { "getstakemodifiercheckpoints", &getstakemodifiercheckpoints, true, false},
-    { "downloadbootstrap",      &downloadbootstrap,      false,  false},
+    { "downloadbootstrap",      &downloadbootstrap,      false,  true},
 
     /* Collateralnode features */
     { "collateralnode",           &collateralnode,           true,   false},

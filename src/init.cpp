@@ -756,7 +756,8 @@ std::string HelpMessage()
         "  -wallet=<dir>          " + _("Specify wallet file (within data directory)") + "\n" +
         "  -getbootstrap          " + _("Download and apply the release bootstrap at startup") + "\n" +
         "  -nobootstrap           " + _("Never download a bootstrap, and drop a pending one") + "\n" +
-        "  -bootstrapurl=<url>    " + _("Bootstrap manifest URL on an allowed host") + "\n" +
+        "  -bootstrapurl=<url>    " + _("Bootstrap manifest URL among the official release assets") + "\n" +
+        "  -bootstrapmanifestpubkey=<hex> " + _("Public key that must sign the bootstrap manifest (testing)") + "\n" +
         "  -bootstrapconnections=<n> " + _("Parallel bootstrap download connections, 1 to 16 (default: 4)") + "\n" +
         "  -bootstrapchunkmb=<n>  " + _("Bootstrap download range size in MB, 1 to 1024 (default: 64)") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 300 while syncing, 64 once synced)") + "\n" +
@@ -867,6 +868,8 @@ std::string HelpMessage()
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
+        "  -reindex               " + _("Rebuild the chain database from the local blk*.dat files; an interrupted reindex resumes at the next start") + "\n" +
+        "  -repairstalltimeout=<n> " + _("Fail startup block data repair after <n> seconds without a block (default: 1800)") + "\n" +
         "  -zapwallettxes         " + _("Clear list of wallet transactions (diagnostic tool; implies -rescan)") + "\n" +
         "  -salvagewallet         " + _("Attempt to recover private keys from a corrupt wallet.dat") + "\n" +
         "  -statedigestinterval=<n> " + _("Append a chain state digest every n blocks (default: 0, off)") + "\n" +
@@ -1399,6 +1402,12 @@ static bool RestoreDAGStateAtStartup()
         int nDAGCleanHeight = -1;
         if (!txdbDAGInit.ReadDAGCleanHeight(nDAGCleanHeight))
             nDAGCleanHeight = -1;
+        // Written at a clean stop; after a crash the order above it may not match.
+        if (fStartupWasUnclean && nDAGCleanHeight > 0)
+        {
+            printf("IDAG: unclean shutdown, ignoring DAG clean height %d\n", nDAGCleanHeight);
+            nDAGCleanHeight = -1;
+        }
         // A vertex LoadDAGLinks rebuilt from disk carries no order fields, and the
         // incremental rebuild recolours only blocks above its floor.
         const std::vector<uint256> vRebuilt = g_dagManager.GetRebuiltVertices();
@@ -2508,12 +2517,14 @@ bool AppInit2()
 
     // The journal names the stage directory, so recover before any cleanup
     Bootstrap::RecoverJournal(GetDataDir());
+    // An unfinished reindex resumes whether or not -reindex is given again.
+    const bool fReindex = GetBoolArg("-reindex", false) || !Bootstrap::ReadReindexState(GetDataDir()).empty();
     bool fBootstrapRun = false;
     // An unfinished rollback must not be overwritten by a new apply
     const bool fJournalLeft = fs::exists(GetDataDir() / Bootstrap::JOURNAL_FILENAME);
     if (fJournalLeft)
         printf("Bootstrap: %s still present, not applying a bootstrap this start\n", Bootstrap::JOURNAL_FILENAME.c_str());
-    if (!fTestNet && !fRegTest && !fJournalLeft)
+    if (!fTestNet && !fRegTest && !fJournalLeft && !fReindex)
     {
       try
       {
@@ -2645,6 +2656,15 @@ bool AppInit2()
     if (fBootstrapRescan)
         mapArgs["-rescan"] = "1";
 
+    if (fReindex)
+    {
+        std::string strReindexError;
+        uiInterface.InitMessage(_("Preparing to reindex..."));
+        if (!Bootstrap::StageReindex(GetDataDir(), strReindexError))
+            return InitError(strprintf(_("Could not start the reindex: %s"), strReindexError.c_str()));
+        printf("Reindex: block files staged, chain database cleared\n");
+    }
+
     // ********************************************************* Step 7: load blockchain
 
     if (!bitdb.Open(GetDataDir()))
@@ -2751,8 +2771,36 @@ bool AppInit2()
         uiInterface.InitMessage(_("Repairing block data from peers..."));
         if (!NewThread(StartNode, NULL))
             return InitError(_("Could not start block data repair networking"));
-        while (IsBlockDataRepairPending() && !ShutdownRequested())
+        // Fails with a clear error when no block arrives for -repairstalltimeout seconds.
+        const int64_t nStallTimeout = std::max<int64_t>(60, GetArg("-repairstalltimeout", 1800));
+        unsigned int nLeft = BlockDataRepairRemaining();
+        const unsigned int nTotal = nLeft;
+        int64_t nLastProgress = GetTime(), nLastReport = 0;
+        while (nLeft > 0 && !ShutdownRequested())
+        {
             MilliSleep(100);
+            const unsigned int nNow = BlockDataRepairRemaining();
+            const int64_t nTime = GetTime();
+            if (nNow < nLeft)
+                nLastProgress = nTime;
+            nLeft = nNow;
+            if (nTime - nLastReport >= 2)
+            {
+                nLastReport = nTime;
+                int nPeers = 0;
+                {
+                    LOCK(cs_vNodes);
+                    nPeers = vNodes.size();
+                }
+                uiInterface.InitMessage(strprintf(_("Repairing block data from peers... %u of %u left, %d peers"),
+                                                  nLeft, nTotal, nPeers));
+            }
+            if (nLeft > 0 && nTime - nLastProgress > nStallTimeout)
+                return InitError(strprintf(_("Block data repair received no blocks for %d minutes; %u blocks are still "
+                                             "missing. Check the network connection, or put a bootstrap.dat or -loadblock "
+                                             "file that holds them in place, then restart."),
+                                           (int)(nStallTimeout / 60), nLeft));
+        }
         if (ShutdownRequested())
             return false;
     }
@@ -3514,6 +3562,35 @@ bool AppInit2()
         ReplayExit(0);
     }
 
+    if (fReindex)
+    {
+        const std::vector<fs::path> vReindex = Bootstrap::ReindexFiles(GetDataDir());
+        bool fReindexDone = true;
+        for (size_t i = 0; i < vReindex.size() && fReindexDone; i++)
+        {
+            printf("Reindex: block file %u of %u (%s)\n", (unsigned)i + 1, (unsigned)vReindex.size(),
+                   vReindex[i].filename().string().c_str());
+            uiInterface.InitMessage(strprintf(_("Reindexing block file %u of %u..."),
+                                              (unsigned)i + 1, (unsigned)vReindex.size()));
+            FILE* file = fopen(vReindex[i].string().c_str(), "rb");
+            if (!file)
+                return InitError(strprintf(_("Could not open %s for the reindex"), vReindex[i].string().c_str()));
+            bool fComplete = false;
+            LoadExternalBlockFile(file, false, &fComplete);
+            fReindexDone = fComplete && !ShutdownRequested();
+        }
+        if (ShutdownRequested())
+        {
+            printf("Reindex: interrupted; it resumes on the next start\n");
+            return false;
+        }
+        if (!fReindexDone)
+            return InitError(_("The reindex stopped before the end of a block file; restart to resume it. See debug.log."));
+        if (!Bootstrap::FinishReindex(GetDataDir()))
+            printf("Reindex: could not remove %s\n", (GetDataDir() / Bootstrap::REINDEX_DIRNAME).string().c_str());
+        printf("Reindex: complete at height %d\n", nBestHeight);
+    }
+
     if (mapArgs.count("-loadblock"))
     {
         uiInterface.InitMessage(_("Importing blockchain data file."));
@@ -3521,11 +3598,23 @@ bool AppInit2()
         for (string strFile : mapMultiArgs["-loadblock"])
         {
             FILE *file = fopen(strFile.c_str(), "rb");
-            if (file)
-                LoadExternalBlockFile(file);
+            if (!file)
+                printf("-loadblock: cannot open %s\n", strFile.c_str());
+            else if (!LoadExternalBlockFile(file))
+                printf("-loadblock: %s did not import cleanly\n", strFile.c_str());
+            if (ShutdownRequested())
+                break;
         }
         AppendStateDigest(true);
-        exit(0);
+        // Import-only run: stop through Shutdown so the index is flushed and marked clean.
+        fSuccessfullyLoaded = true;
+        fRequestShutdown = true;
+#ifdef QT_GUI
+        Shutdown(NULL);
+        fflush(stdout);
+        _exit(0);
+#endif
+        return false;
     }
 
     fs::path pathBootstrap = GetDataDir() / "bootstrap.dat";
@@ -3535,8 +3624,13 @@ bool AppInit2()
         FILE *file = fopen(pathBootstrap.string().c_str(), "rb");
         if (file) {
             fs::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
-            LoadExternalBlockFile(file);
-            RenameOver(pathBootstrap, pathBootstrapOld);
+            bool fComplete = false;
+            LoadExternalBlockFile(file, false, &fComplete);
+            // An interrupted import keeps the file; the next start resumes past known blocks.
+            if (fComplete)
+                RenameOver(pathBootstrap, pathBootstrapOld);
+            else
+                printf("bootstrap.dat import interrupted; it resumes on the next start\n");
         }
     }
 

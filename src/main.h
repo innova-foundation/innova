@@ -1327,6 +1327,13 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock);
 bool CheckDiskSpace(uint64_t nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");
 FILE* AppendBlockFile(unsigned int& nFileRet);
+// Every block file the index points into exists and reaches the furthest indexed offset.
+bool CheckBlockFilesPresent(const boost::filesystem::path& dir, const std::map<unsigned int, uint64_t>& mapFileEnd,
+                            std::string& strError);
+class CBlock;
+class CAutoFile;
+// Appends magic, size and block at the end; a failed write or flush cuts the file back.
+bool AppendBlockRecord(CAutoFile& fileout, const CBlock& block, unsigned int& nBlockPosRet);
 // Block files with appended data not yet fsynced. A synced index write holds
 // BlockFilesUnsyncedLock() from SyncBlockFiles through the write, and a block is noted before
 // its index entry is committed. Not covered: a leveldb compaction of unsynced entries.
@@ -1524,7 +1531,9 @@ bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 static const size_t MAX_COMPETING_RELAYED = 4096;
 bool NoteCompetingBlockRelayed(const uint256& hash);
 void ClearCompetingRelayed();   // tests only
-bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly = false);
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly = false, bool* pfComplete = NULL);
+// Position just past the next frame magic at or after nPos, or -1 at end of file.
+int64_t FindBlockFrameMagic(FILE* file, int64_t nPos);
 
 //void PushGetBlocks(CNode* pnode, CBlockIndex* pindexBegin, uint256 hashEnd);
 
@@ -3071,20 +3080,10 @@ public:
         if (!fileout)
             return error("CBlock::WriteToDisk() : AppendBlockFile failed");
 
-        // Write index header. The prefix is the byte count that follows;
-        // BackfillBlockIndexSizes restores CBlockIndex::nSize from it.
-        unsigned int nSize = fileout.GetSerializeSize(*this);
-        fileout << FLATDATA(pchMessageStart) << nSize;
+        if (!AppendBlockRecord(fileout, *this, nBlockPosRet))
+            return AbortNode(strprintf("CBlock::WriteToDisk() : write to block file %u failed", nFileRet),
+                             "Error: could not write block data; check disk space");
 
-        // Write block
-        long fileOutPos = ftell(fileout);
-        if (fileOutPos < 0)
-            return error("CBlock::WriteToDisk() : ftell failed");
-        nBlockPosRet = fileOutPos;
-        fileout << *this;
-
-        // Flush stdio buffers and commit to disk before returning
-        fflush(fileout);
         const bool fCommit = !IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0;
         NoteBlockFileWrite(nFileRet, fCommit && FileCommit(fileout));
 
@@ -3668,6 +3667,7 @@ bool ReadStartupBlock(CBlock& block, const CBlockIndex* pindex);
 void QueueBlockDataRepair(CBlockIndex* pindex);
 bool IsBlockDataRepairQueued(const uint256& hash);
 bool IsBlockDataRepairPending();
+unsigned int BlockDataRepairRemaining();
 void RequestBlockDataRepair(CNode* pto);
 bool StartupRecoveryActive();
 void SetStartupRecoveryActive(bool active);

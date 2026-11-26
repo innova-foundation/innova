@@ -447,45 +447,92 @@ Value dumpbootstrap(const Array& params, bool fHelp)
     if (fHelp || params.size() != 2)
         throw runtime_error(
             "dumpbootstrap \"destination\" \"blocks\"\n"
-            "\nCreates a bootstrap format block dump of the blockchain in destination, which can be a directory or a path with filename, up to the given block number.");
+            "\nCreates a bootstrap format block dump of the blockchain in destination, up to the given block number.\n"
+            "destination is a file name or directory inside the data directory (relative paths resolve against it).");
 
     string strDest = params[0].get_str();
     int nBlocks = params[1].get_int();
-    if (nBlocks < 0 || nBlocks > nBestHeight)
-        throw runtime_error("Block number out of range.");
+    {
+        LOCK(cs_main);
+        if (nBlocks < 0 || nBlocks > nBestHeight)
+            throw runtime_error("Block number out of range.");
+    }
 
-    // Sanitize destination path — confine to data directory
     for (size_t ci = 0; ci < strDest.size(); ci++)
     {
         char c = strDest[ci];
         if (c < 0x20 || c == 0x7F)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Destination path contains control characters");
     }
-    boost::filesystem::path pathDest(strDest);
-    if (boost::filesystem::is_directory(pathDest))
-        pathDest /= "bootstrap.dat";
+    boost::filesystem::path pathDest;
+    if (!Bootstrap::ConfineToDataDir(GetDataDir(), strDest, pathDest))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Destination must be inside the data directory");
+    const boost::filesystem::path pathTmp = pathDest.string() + ".tmp";
 
-    try {
-        FILE* file = fopen(pathDest.string().c_str(), "wb");
-        if (!file)
-            throw JSONRPCError(RPC_MISC_ERROR, "Error: Could not open bootstrap file for writing.");
-
-        CAutoFile fileout = CAutoFile(file, SER_DISK, CLIENT_VERSION);
-        if (!fileout)
-            throw JSONRPCError(RPC_MISC_ERROR, "Error: Could not open bootstrap file for writing.");
-
-        for (int nHeight = 0; nHeight <= nBlocks; nHeight++)
-        {
-            CBlock block;
-            CBlockIndex* pblockindex = FindBlockByHeight(nHeight);
-            block.ReadFromDisk(pblockindex, true);
-            fileout << FLATDATA(pchMessageStart) << fileout.GetSerializeSize(block) << block;
+    FILE* file = fopen(pathTmp.string().c_str(), "wb");
+    if (!file)
+        throw JSONRPCError(RPC_MISC_ERROR, "Error: Could not open bootstrap file for writing.");
+    bool fOk = true;
+    std::string strError;
+    {
+        CAutoFile fileout(file, SER_DISK, CLIENT_VERSION);
+        try {
+            // Short cs_main holds per batch, so block connect and other RPCs keep running.
+            const int nBatch = 200;
+            for (int nHeight = 0; fOk && nHeight <= nBlocks && !fShutdown; nHeight += nBatch)
+            {
+                std::vector<CBlock> vBlocks;
+                {
+                    LOCK(cs_main);
+                    for (int h = nHeight; h <= nBlocks && h < nHeight + nBatch; h++)
+                    {
+                        CBlockIndex* pblockindex = FindBlockByHeight(h);
+                        vBlocks.push_back(CBlock());
+                        if (!pblockindex || !vBlocks.back().ReadFromDisk(pblockindex, true))
+                        {
+                            strError = strprintf("could not read block %d", h);
+                            fOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!fOk)
+                    break;
+                for (const CBlock& block : vBlocks)
+                    fileout << FLATDATA(pchMessageStart) << fileout.GetSerializeSize(block) << block;
+            }
+            if (fShutdown)
+            {
+                strError = "shutdown requested";
+                fOk = false;
+            }
+            if (fOk && !FileCommit(fileout))
+            {
+                strError = "could not flush the file";
+                fOk = false;
+            }
+        } catch (const std::exception& e) {
+            strError = e.what();
+            fOk = false;
         }
-    } catch(const boost::filesystem::filesystem_error &e) {
-        throw JSONRPCError(RPC_MISC_ERROR, "Error: Bootstrap dump failed!");
+    }
+    boost::system::error_code ec;
+    if (fOk)
+    {
+        boost::filesystem::rename(pathTmp, pathDest, ec);
+        if (ec)
+        {
+            strError = ec.message();
+            fOk = false;
+        }
+    }
+    if (!fOk)
+    {
+        boost::filesystem::remove(pathTmp, ec);
+        throw JSONRPCError(RPC_MISC_ERROR, "Error: Bootstrap dump failed: " + strError);
     }
 
-    return Value::null;
+    return pathDest.string();
 }
 
 // Resolves the user's first argument into something a stamp can be checked against.
@@ -2001,8 +2048,8 @@ Value downloadbootstrap(const Array& params, bool fHelp)
     bool force = params.size() > 1 ? params[1].get_bool() : false;
     const std::string strSuffix = "/" + Bootstrap::BOOTSTRAP_MANIFEST;
     if (!url.empty() && (url.size() <= strSuffix.size() || url.compare(url.size() - strSuffix.size(), strSuffix.size(), strSuffix) != 0 ||
-                         !Bootstrap::IsUrlAllowed(url)))
-        throw runtime_error("The URL must be an https manifest URL on an allowed host ending in " + strSuffix);
+                         !Bootstrap::IsOfficialReleaseUrl(url)))
+        throw runtime_error("The URL must be an official release manifest URL ending in " + strSuffix);
 
     int nLocal = 0;
     int64_t nTipTime = 0;

@@ -5,6 +5,11 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#ifdef WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include "bloom.h"
 #include "checkpoints.h"
 #include "db.h"
@@ -19849,6 +19854,12 @@ bool IsBlockDataRepairPending()
     return !mapBlockDataRepair.empty();
 }
 
+unsigned int BlockDataRepairRemaining()
+{
+    LOCK(cs_main);
+    return mapBlockDataRepair.size();
+}
+
 
 
 void RequestBlockDataRepair(CNode* pto)
@@ -20539,6 +20550,30 @@ FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszM
     return file;
 }
 
+bool CheckBlockFilesPresent(const boost::filesystem::path& dir, const std::map<unsigned int, uint64_t>& mapFileEnd,
+                            std::string& strError)
+{
+    for (const std::pair<const unsigned int, uint64_t>& item : mapFileEnd)
+    {
+        const boost::filesystem::path path = dir / strprintf("blk%04u.dat", item.first);
+        boost::system::error_code ec;
+        const uintmax_t nSize = boost::filesystem::file_size(path, ec);
+        if (ec)
+        {
+            strError = strprintf("Block file %s is missing", path.filename().string().c_str());
+            return false;
+        }
+        if (nSize < item.second)
+        {
+            strError = strprintf("Block file %s is truncated (%llu bytes, the index needs %llu)",
+                                 path.filename().string().c_str(), (unsigned long long)nSize,
+                                 (unsigned long long)item.second);
+            return false;
+        }
+    }
+    return true;
+}
+
 FILE* AppendBlockFile(unsigned int& nFileRet)
 {
     nFileRet = 0;
@@ -20548,7 +20583,10 @@ FILE* AppendBlockFile(unsigned int& nFileRet)
         if (!file)
             return NULL;
         if (fseek(file, 0, SEEK_END) != 0)
+        {
+            fclose(file);
             return NULL;
+        }
         // FAT32 file size max 4GB, fseek and ftell max 2GB, so we must stay under 2GB
         if (ftell(file) < (long)(0x7F000000 - MAX_SIZE))
         {
@@ -20558,6 +20596,49 @@ FILE* AppendBlockFile(unsigned int& nFileRet)
         fclose(file);
         nCurrentBlockFile++;
     }
+}
+
+static bool TruncateBlockFile(FILE* file, long nLength)
+{
+    clearerr(file);
+#ifdef WIN32
+    return _chsize_s(_fileno(file), nLength) == 0;
+#else
+    return ftruncate(fileno(file), nLength) == 0;
+#endif
+}
+
+bool AppendBlockRecord(CAutoFile& fileout, const CBlock& block, unsigned int& nBlockPosRet)
+{
+    FILE* file = fileout.Get();
+    const long nStart = ftell(file);
+    if (nStart < 0)
+        return error("AppendBlockRecord() : ftell failed");
+    bool fOk = true;
+    try {
+        // The prefix is the byte count that follows; BackfillBlockIndexSizes restores nSize from it.
+        unsigned int nSize = fileout.GetSerializeSize(block);
+        fileout << FLATDATA(pchMessageStart) << nSize;
+        const long nPos = ftell(file);
+        if (nPos < 0)
+            fOk = false;
+        else
+        {
+            nBlockPosRet = nPos;
+            fileout << block;
+        }
+    } catch (const std::exception& e) {
+        printf("AppendBlockRecord() : %s\n", e.what());
+        fOk = false;
+    }
+    if (fflush(file) != 0 || ferror(file))
+        fOk = false;
+    if (fOk)
+        return true;
+    const int nErr = errno;
+    if (!TruncateBlockFile(file, nStart))
+        printf("AppendBlockRecord() : could not cut block file back to %ld\n", nStart);
+    return error("AppendBlockRecord() : write failed: %s", strerror(nErr));
 }
 
 static CCriticalSection cs_BlockFilesUnsynced;
@@ -20907,49 +20988,86 @@ static bool ImportFrameIsIndexedGenesis(const CBlock& block)
            block.GetHash() == GetGenesisBlockHash();
 }
 
-bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly)
+static int SeekFile64(FILE* file, int64_t nPos, int nWhence = SEEK_SET)
+{
+#ifdef WIN32
+    return _fseeki64(file, nPos, nWhence);
+#else
+    return fseeko(file, (off_t)nPos, nWhence);
+#endif
+}
+
+static int64_t TellFile64(FILE* file)
+{
+#ifdef WIN32
+    return _ftelli64(file);
+#else
+    return (int64_t)ftello(file);
+#endif
+}
+
+int64_t FindBlockFrameMagic(FILE* file, int64_t nPos)
+{
+    unsigned char pchData[65536];
+    while (!fRequestShutdown)
+    {
+        if (SeekFile64(file, nPos) != 0)
+            return -1;
+        const size_t nRead = fread(pchData, 1, sizeof(pchData), file);
+        if (nRead <= 8)
+            return -1;
+        void* nFind = memchr(pchData, pchMessageStart[0], nRead + 1 - sizeof(pchMessageStart));
+        if (nFind)
+        {
+            if (memcmp(nFind, pchMessageStart, sizeof(pchMessageStart)) == 0)
+                return nPos + ((unsigned char*)nFind - pchData) + sizeof(pchMessageStart);
+            nPos += ((unsigned char*)nFind - pchData) + 1;
+        }
+        else
+            nPos += nRead - sizeof(pchMessageStart) + 1;
+    }
+    return -1;
+}
+
+bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly, bool* pfComplete)
 {
     int64_t nStart = GetTimeMillis();
 
     int nLoaded = 0;
     int nFailed = 0;
     int nSkipped = 0;
+    int nKnown = 0;
+    bool fEndOfFile = false;
     {
-        LOCK(cs_main);
         CAutoFile blkdat(fileIn, SER_DISK, CLIENT_VERSION);
-        unsigned int nPos = 0;
-        while (nPos != (unsigned int)-1 && blkdat.good() && !fRequestShutdown &&
+        int64_t nFileSize = 0;
+        if (SeekFile64(blkdat, 0, SEEK_END) == 0)
+            nFileSize = TellFile64(blkdat);
+        int nLastPercent = -1;
+        int64_t nPos = 0;
+        while (blkdat.good() && !fRequestShutdown &&
                (!fRepairOnly || IsBlockDataRepairPending()))
         {
-            unsigned char pchData[65536];
-            do {
-                fseek(blkdat, nPos, SEEK_SET);
-                int nRead = fread(pchData, 1, sizeof(pchData), blkdat);
-                if (nRead <= 8)
-                {
-                    nPos = (unsigned int)-1;
-                    break;
-                }
-                void* nFind = memchr(pchData, pchMessageStart[0], nRead+1-sizeof(pchMessageStart));
-                if (nFind)
-                {
-                    if (memcmp(nFind, pchMessageStart, sizeof(pchMessageStart))==0)
-                    {
-                        nPos += ((unsigned char*)nFind - pchData) + sizeof(pchMessageStart);
-                        break;
-                    }
-                    nPos += ((unsigned char*)nFind - pchData) + 1;
-                }
-                else
-                    nPos += sizeof(pchData) - sizeof(pchMessageStart) + 1;
-            } while(!fRequestShutdown);
-            if (nPos == (unsigned int)-1)
+            nPos = FindBlockFrameMagic(blkdat, nPos);
+            if (nPos < 0)
+            {
+                fEndOfFile = !fRequestShutdown;
                 break;
-            // Process each frame inside its own try, and ALWAYS advance nPos past a
-            // rejected/corrupt frame, so one bad frame can neither abort the rest of
-            // the file nor make the scanner re-walk block content as if it were magic.
+            }
+            if (nFileSize > 0 && !fRepairOnly)
+            {
+                const int nPercent = (int)(nPos * 100 / nFileSize);
+                if (nPercent != nLastPercent)
+                {
+                    nLastPercent = nPercent;
+                    uiInterface.InitMessage(strprintf(_("Importing blocks... %d%%"), nPercent));
+                }
+            }
+            // Each frame is handled in its own try and nPos always advances, so one bad frame
+            // neither aborts the file nor makes the scanner re-walk block content.
             try {
-                fseek(blkdat, nPos, SEEK_SET);
+                if (SeekFile64(blkdat, nPos) != 0)
+                    throw std::runtime_error("seek failed");
                 unsigned int nSize = 0;
                 blkdat >> nSize;
                 if (nSize == 0 || nSize > ADAPTIVE_BLOCK_CEILING)
@@ -20960,9 +21078,17 @@ bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly)
                 }
                 CBlock block;
                 blkdat >> block;
-                nPos += 4 + nSize;      // advance regardless of accept/reject
-                if (fRepairOnly && !IsBlockDataRepairQueued(block.GetHash()))
+                nPos += 4 + (int64_t)nSize;
+                const uint256 hash = block.GetHash();
+                if (fRepairOnly && !IsBlockDataRepairQueued(hash))
                     continue;
+                LOCK(cs_main);
+                if (!fRepairOnly && mapBlockIndex.count(hash) && !IsBlockDataRepairQueued(hash))
+                {
+                    // Already have it: a resumed import walks past these quietly.
+                    nKnown++;
+                    continue;
+                }
                 if (ProcessBlock(NULL, &block))
                     nLoaded++;
                 else if (ImportFrameIsIndexedGenesis(block))
@@ -20972,12 +21098,13 @@ bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly)
                     nFailed++;
                     printf("LoadExternalBlockFile: REJECTED %s (prev %s) -- see the "
                            "preceding error for the failing check\n",
-                           block.GetHash().ToString().c_str(),
+                           hash.ToString().c_str(),
                            block.hashPrevBlock.ToString().c_str());
                 }
             }
             catch (std::exception &e) {
-                printf("%s() : frame near pos %u skipped: %s\n", __PRETTY_FUNCTION__, nPos, e.what());
+                printf("%s() : frame near pos %" PRId64" skipped: %s\n", __PRETTY_FUNCTION__, nPos, e.what());
+                blkdat.clear();
                 nPos += 4;              // resync past the bad frame
                 nFailed++;
             }
@@ -20986,16 +21113,16 @@ bool LoadExternalBlockFile(FILE* fileIn, bool fRepairOnly)
                        nLoaded, nFailed, GetTimeMillis() - nStart);
         }
     }
-    printf("Loaded %i blocks (%i failed, %i already-indexed genesis) from external file in %" PRId64"ms\n",
-           nLoaded, nFailed, nSkipped, GetTimeMillis() - nStart);
+    printf("Loaded %i blocks (%i failed, %i already-indexed genesis, %i already known) from external file in %" PRId64"ms\n",
+           nLoaded, nFailed, nSkipped, nKnown, GetTimeMillis() - nStart);
+    if (pfComplete)
+        *pfComplete = fEndOfFile;
     // Import is the only cold connect-from-genesis path, and the node may exit
     // before RPC is reachable, so emit the phase breakdown here as well.
     if (fBlockProfile)
         printf("%s", BlockProfileReport().c_str());
-    // A history-replay gate is evidence only when every framed block was
-    // accepted.  Partial import with one or more rejected/corrupt frames must
-    // never be reported as a successful replay.
-    return (nLoaded + nSkipped) > 0 && nFailed == 0 && !fRequestShutdown;
+    // A history-replay gate is evidence only when every framed block was accepted.
+    return (nLoaded + nSkipped + nKnown) > 0 && nFailed == 0 && !fRequestShutdown;
 }
 
 //////////////////////////////////////////////////////////////////////////////

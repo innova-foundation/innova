@@ -9,6 +9,8 @@
 #include <openssl/sha.h>
 
 #include "../bootstrap.h"
+#include "../hash.h"
+#include "../key.h"
 #include "../main.h"
 #include "../util.h"
 #include "../version.h"
@@ -553,6 +555,36 @@ BOOST_AUTO_TEST_CASE(download_parts_resume_rehashes)
     BOOST_CHECK(Get(p.Zip()) == p.joined);
 }
 
+// Ranges fetched before an interruption are kept, so a resume does not refetch the whole part.
+BOOST_AUTO_TEST_CASE(download_parts_resume_keeps_ranges)
+{
+    Parts p({200000, 100000});
+    BOOST_REQUIRE(p.Run(2, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(!fs::exists(p.State().string() + ".ranges"));
+    const std::string h = p.vSpec[0].hash;
+    const std::string ranges = h + " 0 65536\n" + h + " 65536 65536\n" + h + " 131072 65536\n" + h + " 196608 3392\n";
+    // Every range of part 1 on record and its source gone: the resume uses the local bytes.
+    fs::remove(p.State());
+    Put(p.State().string() + ".ranges", ranges);
+    fs::rename(p.root / "src" / "innovabootstrap.zip.001", p.root / "held");
+    BOOST_CHECK(p.Run(2, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+    // One range missing from the record: it must be fetched, so the run fails without the source.
+    fs::remove(p.State());
+    Put(p.State().string() + ".ranges", h + " 0 65536\n" + h + " 65536 65536\n" + h + " 196608 3392\n");
+    BOOST_CHECK(p.Run(2, 65536) == Bootstrap::DL_FAIL);
+    BOOST_CHECK(fs::exists(p.Zip()));
+    // A recorded range whose local bytes went bad is fetched again, not blamed on the release.
+    fs::rename(p.root / "held", p.root / "src" / "innovabootstrap.zip.001");
+    fs::remove(p.State());
+    std::string z = Get(p.Zip());
+    z[70000] ^= 1;
+    Put(p.Zip(), z);
+    Put(p.State().string() + ".ranges", ranges);
+    BOOST_CHECK(p.Run(2, 65536) == Bootstrap::DL_OK);
+    BOOST_CHECK(Get(p.Zip()) == p.joined);
+}
+
 BOOST_AUTO_TEST_CASE(download_parts_missing_source_keeps_progress)
 {
     Parts p({300000, 300000});
@@ -665,6 +697,177 @@ BOOST_AUTO_TEST_CASE(staged_chain_checked)
     fs::remove_all(d.data / "txleveldb");
     WriteTxDb(d.data / "txleveldb", 499, DATABASE_VERSION);
     BOOST_CHECK(Bootstrap::CheckStaged(d.stage, d.data));
+}
+
+namespace {
+
+std::string SignManifest(const CKey& key, const std::string& manifest)
+{
+    CDataStream ss(SER_GETHASH, 0);
+    ss << strMessageMagic;
+    ss << manifest;
+    std::vector<unsigned char> vchSig;
+    BOOST_REQUIRE(key.SignCompact(Hash(ss.begin(), ss.end()), vchSig));
+    return EncodeBase64(&vchSig[0], vchSig.size());
+}
+
+uint256 PutIndex(leveldb::DB* db, int nHeight, const uint256& hashPrev, int nSalt)
+{
+    uint256 hash = Hash(BEGIN(nHeight), END(nHeight), BEGIN(nSalt), END(nSalt));
+    CDiskBlockIndex di;
+    di.nHeight = nHeight;
+    di.hashPrev = hashPrev;
+    CDataStream k(SER_DISK, CLIENT_VERSION), v(SER_DISK, CLIENT_VERSION);
+    k << std::make_pair(std::string("blockindex"), hash);
+    v << di;
+    db->Put(leveldb::WriteOptions(), leveldb::Slice(&k[0], k.size()), leveldb::Slice(&v[0], v.size()));
+    return hash;
+}
+
+// Heights 0..nTip on one chain plus a sibling at height 2; returns the main-chain hashes
+std::vector<uint256> WriteChain(const fs::path& dir, int nTip)
+{
+    fs::create_directories(dir);
+    leveldb::Options options;
+    options.create_if_missing = true;
+    leveldb::DB* db = nullptr;
+    BOOST_REQUIRE(leveldb::DB::Open(options, dir.string(), &db).ok());
+    std::vector<uint256> v;
+    uint256 prev = 0;
+    for (int h = 0; h <= nTip; h++) {
+        prev = PutIndex(db, h, prev, 1);
+        v.push_back(prev);
+    }
+    PutIndex(db, 2, v[1], 2);
+    CDataStream k(SER_DISK, CLIENT_VERSION), val(SER_DISK, CLIENT_VERSION);
+    k << std::string("hashBestChain");
+    val << v.back();
+    db->Put(leveldb::WriteOptions(), leveldb::Slice(&k[0], k.size()), leveldb::Slice(&val[0], val.size()));
+    delete db;
+    return v;
+}
+
+}
+
+BOOST_AUTO_TEST_CASE(manifest_signature_checked_against_pinned_key)
+{
+    CKey key, other;
+    key.MakeNewKey(true);
+    other.MakeNewKey(true);
+    const std::string pub = HexStr(key.GetPubKey().Raw());
+    const std::string manifest = "# height 100\n# tip " + std::string(64, 'a') + "\n" + std::string(64, 'b') + "  innovabootstrap.zip\n";
+    const std::string sig = SignManifest(key, manifest);
+    BOOST_CHECK(Bootstrap::VerifyManifestSignature(manifest, sig, pub));
+    BOOST_CHECK(Bootstrap::VerifyManifestSignature(manifest, sig + "\n", pub));
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest + "x", sig, pub));
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, SignManifest(other, manifest), pub));
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, sig, ""));
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, sig, "zz"));
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, "", pub));
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, "!!!", pub));
+    // The shipped key is a placeholder until set, so nothing verifies against it.
+    BOOST_CHECK(!Bootstrap::VerifyManifestSignature(manifest, sig, Bootstrap::BOOTSTRAP_MANIFEST_PUBKEY));
+}
+
+BOOST_AUTO_TEST_CASE(manifest_tip_parsed)
+{
+    const std::string h(64, 'A');
+    BOOST_CHECK_EQUAL(Bootstrap::ParseManifestTip("# tip " + h + "\n"), std::string(64, 'a'));
+    BOOST_CHECK_EQUAL(Bootstrap::ParseManifestTip("# height 5\n"), "");
+    BOOST_CHECK_EQUAL(Bootstrap::ParseManifestTip("# tip abc\n"), "");
+}
+
+BOOST_AUTO_TEST_CASE(manifest_url_must_be_official_release)
+{
+    BOOST_CHECK(Bootstrap::IsOfficialReleaseUrl("https://github.com/INNOVA-FOUNDATION/INNOVA/releases/latest/download/innovabootstrap.sha256"));
+    BOOST_CHECK(Bootstrap::IsOfficialReleaseUrl("https://github.com/innova-foundation/innova/releases/download/v5.2.0.5/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("https://github.com/someone/INNOVA/releases/download/v1/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("https://github.com/INNOVA-FOUNDATION/INNOVA-fork/releases/download/v1/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("https://objects.githubusercontent.com/x/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("https://github.com/INNOVA-FOUNDATION/INNOVA/releases/download/../../../evil/x/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("https://github.com/INNOVA-FOUNDATION/INNOVA/releases/download/v1/innovabootstrap.sha256?x=1"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("http://github.com/INNOVA-FOUNDATION/INNOVA/releases/download/v1/innovabootstrap.sha256"));
+    BOOST_CHECK(!Bootstrap::IsOfficialReleaseUrl("https://github.com/INNOVA-FOUNDATION/INNOVA/blob/master/x"));
+}
+
+BOOST_AUTO_TEST_CASE(staged_chain_gated_on_tip_and_checkpoints)
+{
+    Dirs d;
+    const fs::path db = d.root / "chain";
+    const std::vector<uint256> v = WriteChain(db, 6);
+    const std::string tip = v[6].GetHex();
+    std::map<int, uint256> cp;
+    cp[0] = v[0];
+    cp[4] = v[4];
+    BOOST_CHECK(Bootstrap::CheckStagedChain(db, cp, tip));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, cp, ""));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, cp, v[5].GetHex()));
+    std::map<int, uint256> wrong = cp;
+    wrong[4] = v[3];
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, wrong, tip));
+    std::map<int, uint256> lower = cp;
+    lower[2] = uint256(7);
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, lower, tip));
+    std::map<int, uint256> above = cp;
+    above[9] = uint256(8);
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, above, tip));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(db, std::map<int, uint256>(), tip));
+    BOOST_CHECK(!Bootstrap::CheckStagedChain(d.root / "nochain", cp, tip));
+}
+
+BOOST_AUTO_TEST_CASE(dump_destination_confined_to_datadir)
+{
+    Dirs d;
+    fs::path out;
+    BOOST_CHECK(Bootstrap::ConfineToDataDir(d.data, "dump.dat", out));
+    BOOST_CHECK(out == fs::canonical(d.data) / "dump.dat");
+    BOOST_CHECK(Bootstrap::ConfineToDataDir(d.data, d.data.string(), out));
+    BOOST_CHECK(out == fs::canonical(d.data) / "bootstrap.dat");
+    BOOST_CHECK(Bootstrap::ConfineToDataDir(d.data, "smsgDB/x.dat", out));
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, "../escape.dat", out));
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, (d.root / "escape.dat").string(), out));
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, "wallet.dat", out));
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, "blk0001.dat", out));
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, "nodir/x.dat", out));
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, "", out));
+#ifndef WIN32
+    fs::create_symlink(d.root, d.data / "link");
+    BOOST_CHECK(!Bootstrap::ConfineToDataDir(d.data, "link/escape.dat", out));
+#endif
+    Put(d.data / "bootstrap.dat", "old");
+    BOOST_CHECK(Bootstrap::ConfineToDataDir(d.data, "bootstrap.dat", out));
+}
+
+BOOST_AUTO_TEST_CASE(reindex_stages_block_files_and_resumes)
+{
+    Dirs d;
+    BOOST_CHECK_EQUAL(Bootstrap::ReadReindexState(d.data), "");
+    // A crash after the first move: the state says stage, one file already aside.
+    fs::create_directories(d.data / Bootstrap::REINDEX_DIRNAME);
+    Put(d.data / Bootstrap::REINDEX_DIRNAME / Bootstrap::REINDEX_STATE, "stage\n");
+    fs::rename(d.data / "blk0002.dat", d.data / Bootstrap::REINDEX_DIRNAME / "blk0002.dat");
+    std::string strError;
+    BOOST_REQUIRE(Bootstrap::StageReindex(d.data, strError));
+    BOOST_CHECK_EQUAL(Bootstrap::ReadReindexState(d.data), "import");
+    std::vector<fs::path> v = Bootstrap::ReindexFiles(d.data);
+    BOOST_REQUIRE_EQUAL(v.size(), 3u);
+    BOOST_CHECK_EQUAL(v[0].filename().string(), "blk0001.dat");
+    BOOST_CHECK_EQUAL(v[2].filename().string(), "blk0003.dat");
+    BOOST_CHECK_EQUAL(Get(v[1]), "old2");
+    BOOST_CHECK(!fs::exists(d.data / "blk0001.dat"));
+    BOOST_CHECK(!fs::exists(d.data / "txleveldb"));
+    BOOST_CHECK(d.NoDerived());
+    d.CheckKept();
+    // Import in progress: new block files are never moved aside again.
+    Put(d.data / "blk0001.dat", "rebuilt");
+    BOOST_CHECK(Bootstrap::StageReindex(d.data, strError));
+    BOOST_CHECK_EQUAL(Get(d.data / "blk0001.dat"), "rebuilt");
+    BOOST_CHECK_EQUAL(Bootstrap::ReindexFiles(d.data).size(), 3u);
+    BOOST_CHECK(Bootstrap::FinishReindex(d.data));
+    BOOST_CHECK(!fs::exists(d.data / Bootstrap::REINDEX_DIRNAME));
+    BOOST_CHECK(fs::exists(d.data / Bootstrap::RESCAN_FILENAME));
+    BOOST_CHECK_EQUAL(Bootstrap::ReadReindexState(d.data), "");
+    d.CheckKept();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
