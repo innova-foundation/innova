@@ -154,6 +154,9 @@ rpc 1 name_commit dns:target.inn false >/dev/null
 mine 0 3
 sync_pair 0 1
 R1="$(rpc 0 name_reveal dns:target.inn A=198.51.100.3 30)"
+R1TX="$(echo "$R1" | field txid)"
+for _ in $(seq 1 60); do rpc 1 getrawmempool | grep -q "$R1TX" && break; sleep 1; done
+rpc 1 getrawmempool | grep -q "$R1TX" || fail "reveal did not reach node1"
 expect_err "confirmations\|pending\|unexpired" rpc 1 name_reveal dns:target.inn A=203.0.113.9 30
 mine 0 2
 sync_pair 0 1
