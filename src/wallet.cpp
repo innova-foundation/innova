@@ -5924,22 +5924,37 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                    nCredit, pindexPrev->nHeight + 1, FORK_HEIGHT_NULLSTAKE);
         if (fTryNullStake && pindexPrev->nHeight + 1 >= FORK_HEIGHT_NULLSTAKE)
         {
-            LOCK(cs_shielded);
-
-            if (mapShieldedSpendingKeys.empty())
-                return false;
-
-            const CShieldedPaymentAddress& zAddr = mapShieldedSpendingKeys.begin()->first;
-            const CShieldedSpendingKey& sk = mapShieldedSpendingKeys.begin()->second;
+            // Work on a snapshot so cs_shielded is never held while cs_main is taken.
+            CShieldedPaymentAddress zAddr;
+            CShieldedSpendingKey sk;
+            std::vector<CShieldedWalletNote> vStakeNotes;
+            {
+                LOCK(cs_shielded);
+                if (mapShieldedSpendingKeys.empty())
+                    return false;
+                zAddr = mapShieldedSpendingKeys.begin()->first;
+                sk = mapShieldedSpendingKeys.begin()->second;
+                vStakeNotes = vShieldedNotes;
+            }
+            auto writeBackNote = [this](const CShieldedWalletNote& n) {
+                LOCK(cs_shielded);
+                for (CShieldedWalletNote& w : vShieldedNotes)
+                    if (w.txhash == n.txhash && w.nPosition == n.nPosition)
+                    {
+                        w.note.vchBlind = n.note.vchBlind;
+                        w.fSpent = w.fSpent || n.fSpent;
+                        break;
+                    }
+            };
 
             CShieldedFullViewingKey fvk;
             if (!DeriveShieldedFullViewingKey(sk, fvk))
                 return false;
 
             if (fDebug)
-                printf("CreateCoinStake() : NullStake trying %d shielded notes\n", (int)vShieldedNotes.size());
+                printf("CreateCoinStake() : NullStake trying %d shielded notes\n", (int)vStakeNotes.size());
 
-            for (size_t ni = 0; ni < vShieldedNotes.size(); ni++)
+            for (size_t ni = 0; ni < vStakeNotes.size(); ni++)
             {
                 // abort if chain tip changed (stale pindexPrev)
                 {
@@ -5948,7 +5963,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                         return false;
                 }
 
-                CShieldedWalletNote& wnote = vShieldedNotes[ni];
+                CShieldedWalletNote& wnote = vStakeNotes[ni];
                 if (fDebug)
                     printf("CreateCoinStake() : NullStake note[%d] spent=%d value=%" PRId64 " height=%d\n",
                            (int)ni, wnote.fSpent, wnote.note.nValue, wnote.nHeight);
@@ -6067,7 +6082,10 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                         CShieldedSpendDescription stakeSpend;
 
                         if (wnote.note.vchBlind.empty())
+                        {
                             wnote.note.GenerateBlindingFactor();
+                            writeBackNote(wnote);
+                        }
 
                         if (!wnote.note.GetPedersenCommitment(stakeSpend.cv))
                             continue;
@@ -6322,6 +6340,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                                    wnote.note.nValue, nReward);
 
                         wnote.fSpent = true;
+                        writeBackNote(wnote);
 
                         OPENSSL_cleanse(&fvk, sizeof(fvk));
 

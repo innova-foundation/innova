@@ -787,13 +787,13 @@ BOOST_AUTO_TEST_CASE(sync_round_claimed_height_dropped_once_rounds_are_idle)
 
 BOOST_AUTO_TEST_CASE(threads_still_running_are_named)
 {
-    boost::array<int, THREAD_MAX> vnSaved = vnThreadsRunning;
-    vnThreadsRunning.assign(0);
+    int vnSaved[THREAD_MAX];
+    for (int n = 0; n < THREAD_MAX; n++) { vnSaved[n] = vnThreadsRunning[n]; vnThreadsRunning[n] = 0; }
     BOOST_CHECK(ThreadsStillRunning().empty());
     vnThreadsRunning[THREAD_MESSAGEHANDLER] = 2;
     vnThreadsRunning[THREAD_RPCHANDLER] = 1;
     BOOST_CHECK_EQUAL(ThreadsStillRunning(), "ThreadMessageHandler x2, ThreadsRPCServer");
-    vnThreadsRunning.assign(0);
+    for (int n = 0; n < THREAD_MAX; n++) vnThreadsRunning[n] = 0;
     for (int n = 0; n < THREAD_MAX; n++)
     {
         vnThreadsRunning[n] = 1;
@@ -801,7 +801,7 @@ BOOST_AUTO_TEST_CASE(threads_still_running_are_named)
         BOOST_CHECK(ThreadsStillRunning().find(',') == std::string::npos);
         vnThreadsRunning[n] = 0;
     }
-    vnThreadsRunning = vnSaved;
+    for (int n = 0; n < THREAD_MAX; n++) vnThreadsRunning[n] = vnSaved[n];
 }
 
 namespace {

@@ -17,6 +17,7 @@ typedef int pid_t; /* define for windows compatiblity */
 
 #include <map>
 #include <vector>
+#include <atomic>
 #include <string>
 #include <algorithm>
 #include <iterator>
@@ -242,8 +243,8 @@ extern bool fNoSmsg;
 extern bool fDisableStealth;
 extern bool fPrintToConsole;
 extern bool fPrintToDebugger;
-extern bool fRequestShutdown;
-extern bool fShutdown;
+extern std::atomic<bool> fRequestShutdown;
+extern std::atomic<bool> fShutdown;
 extern bool fDaemon;
 extern bool fServer;
 extern bool fCommandLine;

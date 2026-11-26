@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-extern bool fRequestShutdown;
+extern std::atomic<bool> fRequestShutdown;
 
 BOOST_AUTO_TEST_SUITE(mempool_rbf_tests)
 

@@ -9,6 +9,8 @@
 #include "threadsafety.h"
 
 #include <boost/thread/condition_variable.hpp>
+#include <string>
+#include <vector>
 #include <boost/thread/locks.hpp>
 #include <boost/thread/mutex.hpp>
 #include <boost/thread/recursive_mutex.hpp>
@@ -84,6 +86,16 @@ typedef AnnotatedMixin<boost::recursive_mutex> CCriticalSection;
 /** Wrapped boost mutex: supports waiting but not recursive locking */
 typedef AnnotatedMixin<boost::mutex> CWaitableCriticalSection;
 
+// Global lock order, outermost first:
+//   cs_main -> cs_wallet -> cs_shielded -> cs_smsg -> cs_vNodes -> CNode::cs_vSend
+// A lock may be taken only while holding locks ranked before it. Try-locks are
+// exempt, and so is a held cs_vSend: the message handler try-locks its peer's
+// cs_vSend before SendMessages, so no other thread may block on a peer's
+// cs_vSend while holding cs_smsg. DEBUG_LOCKORDER builds report any blocking
+// acquire that breaks the order.
+int LockOrderRank(const std::string& strName);
+bool LockOrderViolation(const std::vector<std::string>& vHeld, const std::string& strNext, std::string* pstrWhy = NULL);
+
 #ifdef DEBUG_LOCKORDER
 void EnterCritical(const char* pszName, const char* pszFile, int nLine, void* cs, bool fTry = false);
 // Marks the pending top-of-stack entry as taken. EnterCritical runs before the
@@ -92,13 +104,16 @@ void EnterCriticalAcquired();
 void LeaveCritical();
 std::string LocksHeld();
 void AssertLockHeldInternal(const char* pszName, const char* pszFile, int nLine, void *cs);
+void AssertLockNotHeldInternal(const char* pszName, const char* pszFile, int nLine, void *cs);
 #else
 void static inline EnterCritical(const char* pszName, const char* pszFile, int nLine, void* cs, bool fTry = false) {}
 void static inline EnterCriticalAcquired() {}
 void static inline LeaveCritical() {}
 void static inline AssertLockHeldInternal(const char* pszName, const char* pszFile, int nLine, void *cs) {}
+void static inline AssertLockNotHeldInternal(const char* pszName, const char* pszFile, int nLine, void *cs) {}
 #endif
 #define AssertLockHeld(cs) AssertLockHeldInternal(#cs, __FILE__, __LINE__, &cs)
+#define AssertLockNotHeld(cs) AssertLockNotHeldInternal(#cs, __FILE__, __LINE__, &cs)
 
 #ifdef DEBUG_LOCKCONTENTION
 void PrintLockContention(const char* pszName, const char* pszFile, int nLine);

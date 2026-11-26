@@ -94,7 +94,7 @@ static CNode* pnodeSync = NULL;
 static CCriticalSection cs_pnodeSync;  // Protects pnodeSync pointer
 CAddress addrSeenByPeer(CService("0.0.0.0", 0), nLocalServices);
 uint64_t nLocalHostNonce = 0;
-boost::array<int, THREAD_MAX> vnThreadsRunning;
+std::array<std::atomic<int>, THREAD_MAX> vnThreadsRunning{};
 static std::vector<ListenSocket> vhListenSocket;
 CAddrMan addrman;
 
@@ -2273,7 +2273,7 @@ void static ThreadStakeMiner(void* parg)
         vnThreadsRunning[THREAD_STAKE_MINER]--;
         PrintException(NULL, "ThreadStakeMiner()");
     }
-    printf("ThreadStakeMiner exiting, %d threads remaining\n", vnThreadsRunning[THREAD_STAKE_MINER]);
+    printf("ThreadStakeMiner exiting, %d threads remaining\n", vnThreadsRunning[THREAD_STAKE_MINER].load());
 }
 
 bool ShouldAddFixedSeeds(size_t nAddrman, int nOutbound, int64_t nSinceStart,

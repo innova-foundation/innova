@@ -1084,6 +1084,110 @@ bool SecMsgDB::EraseSmesg(unsigned char* chKey)
     return false;
 };
 
+void SecureMsgPushIgnores(const std::vector<std::pair<uint32_t, int64_t> >& vIgnore)
+{
+    if (vIgnore.empty())
+        return;
+    AssertLockNotHeld(cs_smsg);
+    LOCK(cs_vNodes);
+    for (const auto& ig : vIgnore)
+    {
+        for (CNode* pnode : vNodes)
+        {
+            if (pnode->smsgData.nPeerId != ig.first)
+                continue;
+            pnode->smsgData.ignoreUntil = ig.second;
+
+            std::vector<unsigned char> vchData(8);
+            memcpy(&vchData[0], &ig.second, 8);
+            pnode->PushMessage("smsgIgnore", vchData);
+
+            if (fDebugSmsg)
+                printf("This node will ignore peer %u until %" PRId64".\n", ig.first, ig.second);
+            break;
+        };
+    };
+}
+
+void SecureMsgBucketTick(int64_t now)
+{
+    int64_t cutoffTime = now - SMSG_RETENTION;
+    int64_t currentBucket = now - (now % SMSG_BUCKET_LEN);
+
+    std::vector<std::pair<uint32_t, int64_t> > vIgnore;
+    {
+        LOCK(cs_smsg);
+        std::map<int64_t, SecMsgBucket>::iterator it;
+        it = smsgBuckets.begin();
+
+        while (it != smsgBuckets.end())
+        {
+            //if (fDebugSmsg)
+            //    printf("Checking bucket %" PRId64", size %" PRIszu" \n", it->first, it->second.getTokenCount());
+            if (it->first < cutoffTime)
+            {
+                if (fDebugSmsg)
+                    printf("Removing bucket %" PRId64" \n", it->first);
+                std::string fileName = boost::lexical_cast<std::string>(it->first) + "_01.dat";
+                fs::path fullPath = GetDataDir() / "smsgStore" / fileName;
+                if (fs::exists(fullPath))
+                {
+                    try {
+                        fs::remove(fullPath);
+                    } catch (const fs::filesystem_error& ex)
+                    {
+                        printf("Error removing bucket file %s.\n", ex.what());
+                    };
+                } else
+                    printf("Path %s does not exist \n", fullPath.string().c_str());
+
+                // -- look for a wl file, it stores incoming messages when wallet is locked
+                fileName = boost::lexical_cast<std::string>(it->first) + "_01_wl.dat";
+                fullPath = GetDataDir() / "smsgStore" / fileName;
+                if (fs::exists(fullPath))
+                {
+                    try {
+                        fs::remove(fullPath);
+                    } catch (const fs::filesystem_error& ex)
+                    {
+                        printf("Error removing wallet locked file %s.\n", ex.what());
+                    };
+                };
+
+                smsgBuckets.erase(it++);
+            } else
+            {
+                // -- tick down nLockCount, so will eventually expire if peer never sends data
+                if (it->second.nLockCount > 0)
+                {
+                    it->second.nLockCount--;
+
+                    if (it->second.nLockCount == 0)     // lock timed out
+                    {
+                        uint32_t    nPeerId     = it->second.nLockPeerId;
+                        int64_t     ignoreUntil = GetTime() + SMSG_TIME_IGNORE;
+
+                        if (fDebugSmsg)
+                            printf("Lock on bucket %" PRId64" for peer %u timed out.\n", it->first, nPeerId);
+                        vIgnore.push_back(std::make_pair(nPeerId, ignoreUntil));
+                        it->second.nLockPeerId = 0;
+                    }; // if (it->second.nLockCount == 0)
+                };
+
+                if (it->first < currentBucket && it->second.nLockCount == 0)
+                {
+                    it->second.compact(it->first);
+                }
+
+                ++it;
+            }; // ! if (it->first < cutoffTime)
+        };
+    }; // LOCK(cs_smsg);
+
+    // cs_vNodes and cs_vSend are taken only after cs_smsg is released
+    SecureMsgPushIgnores(vIgnore);
+}
+
 void ThreadSecureMsg(void* parg)
 {
     // -- bucket management thread
@@ -1116,94 +1220,7 @@ void ThreadSecureMsg(void* parg)
         if (fDebugSmsg)
             printf("SecureMsgThread %" PRId64" \n", now);
 
-        int64_t cutoffTime = now - SMSG_RETENTION;
-        int64_t currentBucket = now - (now % SMSG_BUCKET_LEN);
-
-        {
-            LOCK(cs_smsg);
-            std::map<int64_t, SecMsgBucket>::iterator it;
-            it = smsgBuckets.begin();
-
-            while (it != smsgBuckets.end())
-            {
-                //if (fDebugSmsg)
-                //    printf("Checking bucket %" PRId64", size %" PRIszu" \n", it->first, it->second.getTokenCount());
-                if (it->first < cutoffTime)
-                {
-                    if (fDebugSmsg)
-                        printf("Removing bucket %" PRId64" \n", it->first);
-                    std::string fileName = boost::lexical_cast<std::string>(it->first) + "_01.dat";
-                    fs::path fullPath = GetDataDir() / "smsgStore" / fileName;
-                    if (fs::exists(fullPath))
-                    {
-                        try {
-                            fs::remove(fullPath);
-                        } catch (const fs::filesystem_error& ex)
-                        {
-                            printf("Error removing bucket file %s.\n", ex.what());
-                        };
-                    } else
-                        printf("Path %s does not exist \n", fullPath.string().c_str());
-
-                    // -- look for a wl file, it stores incoming messages when wallet is locked
-                    fileName = boost::lexical_cast<std::string>(it->first) + "_01_wl.dat";
-                    fullPath = GetDataDir() / "smsgStore" / fileName;
-                    if (fs::exists(fullPath))
-                    {
-                        try {
-                            fs::remove(fullPath);
-                        } catch (const fs::filesystem_error& ex)
-                        {
-                            printf("Error removing wallet locked file %s.\n", ex.what());
-                        };
-                    };
-
-                    smsgBuckets.erase(it++);
-                } else
-                {
-                    // -- tick down nLockCount, so will eventually expire if peer never sends data
-                    if (it->second.nLockCount > 0)
-                    {
-                        it->second.nLockCount--;
-
-                        if (it->second.nLockCount == 0)     // lock timed out
-                        {
-                            uint32_t    nPeerId     = it->second.nLockPeerId;
-                            int64_t     ignoreUntil = GetTime() + SMSG_TIME_IGNORE;
-
-                            if (fDebugSmsg)
-                                printf("Lock on bucket %" PRId64" for peer %u timed out.\n", it->first, nPeerId);
-                            // -- look through the nodes for the peer that locked this bucket
-                            LOCK(cs_vNodes);
-                            for (CNode* pnode : vNodes)
-                            {
-                                if (pnode->smsgData.nPeerId != nPeerId)
-                                    continue;
-                                pnode->smsgData.ignoreUntil = ignoreUntil;
-
-                                // -- alert peer that they are being ignored
-                                std::vector<unsigned char> vchData;
-                                vchData.resize(8);
-                                memcpy(&vchData[0], &ignoreUntil, 8);
-                                pnode->PushMessage("smsgIgnore", vchData);
-
-                                if (fDebugSmsg)
-                                    printf("This node will ignore peer %u until %" PRId64".\n", nPeerId, ignoreUntil);
-                                break;
-                            };
-                            it->second.nLockPeerId = 0;
-                        }; // if (it->second.nLockCount == 0)
-                    };
-
-                    if (it->first < currentBucket && it->second.nLockCount == 0)
-                    {
-                        it->second.compact(it->first);
-                    }
-
-                    ++it;
-                }; // ! if (it->first < cutoffTime)
-            };
-        }; // LOCK(cs_smsg);
+        SecureMsgBucketTick(now);
     };
 
     printf("ThreadSecureMsg exited.\n");
@@ -1844,25 +1861,25 @@ bool SecureMsgDisable()
         };
         smsgBuckets.clear();
 
-        // -- tell each smsg enabled peer that this node is disabling
-        {
-            LOCK(cs_vNodes);
-            BOOST_FOREACH(CNode* pnode, vNodes)
-            {
-                if (!pnode->smsgData.fEnabled)
-                    continue;
-
-                pnode->PushMessage("smsgDisabled");
-                pnode->smsgData.fEnabled = false;
-            };
-        }
-
         if (SecureMsgWriteIni() != 0)
             printf("Failed to save smsg.ini\n");
 
         smsgAddresses.clear();
 
     }; // LOCK(cs_smsg);
+
+    // -- tell each smsg enabled peer that this node is disabling
+    {
+        LOCK(cs_vNodes);
+        BOOST_FOREACH(CNode* pnode, vNodes)
+        {
+            if (!pnode->smsgData.fEnabled)
+                continue;
+
+            pnode->PushMessage("smsgDisabled");
+            pnode->smsgData.fEnabled = false;
+        };
+    }
 
     if (!WaitForSmsgThreads(SMSG_THREAD_STOP_WAIT_MS))
         printf("SecureMsgDisable: timed out waiting for threads to stop.\n");
