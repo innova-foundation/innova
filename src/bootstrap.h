@@ -26,25 +26,37 @@ static const std::string GITHUB_API_RELEASES = "https://api.github.com/repos/inn
 // sha256sum-format list of the split parts (innovabootstrap.zip.001, ...) and the joined zip
 static const std::string BOOTSTRAP_MANIFEST = "innovabootstrap.sha256";
 
-// Detached signature beside the manifest: base64 of `signmessage` over the manifest bytes
-static const std::string BOOTSTRAP_SIGNATURE_SUFFIX = ".sig";
-
-// Hex public key that signs release manifests. Placeholder: empty refuses every mainnet
-// manifest until the release key is set. -bootstrapmanifestpubkey applies off mainnet only.
-static const std::string BOOTSTRAP_MANIFEST_PUBKEY_PLACEHOLDER = "";
-static const std::string BOOTSTRAP_MANIFEST_PUBKEY = BOOTSTRAP_MANIFEST_PUBKEY_PLACEHOLDER;
-
 // Resolves strDest inside dataDir (relative paths against it); refuses existing non-dump files
 bool ConfineToDataDir(const boost::filesystem::path& dataDir, const std::string& strDest, boost::filesystem::path& out);
 
 // Release assets of the official repository only
 bool IsOfficialReleaseUrl(const std::string& url);
 
-// True when strSig is a compact signature by strPubKeyHex over the manifest bytes
-// The manifest key for this network. Mainnet uses only the built-in key; false, with
-// strErr set, when the build has none.
-bool ResolveManifestKey(bool fMainnet, const std::string& strOverride, std::string& strKey, std::string& strErr);
-bool VerifyManifestSignature(const std::string& manifest, const std::string& strSig, const std::string& strPubKeyHex);
+// SHA-256 of each part and of the joined zip, from the release manifest or the release API
+struct ReleaseChecksums {
+    std::string strBase;                         // release download dir, ends in '/'
+    std::map<std::string, std::string> mapParts; // innovabootstrap.zip.NNN -> hex
+    std::string strZipHash;                      // empty when only the API digests are known
+    std::string strTip;
+    int nHeight = -1;
+    bool fFromApi = false;
+};
+
+// sha256sum lines plus '# height' and '# tip'; false on any malformed or unexpected line
+bool ParseManifest(const std::string& manifest, ReleaseChecksums& out);
+
+// assets[].digest of one official release; strTag empty = the release's own tag
+bool ParseReleaseDigests(const std::string& json, const std::string& strTag, ReleaseChecksums& out);
+
+// api.github.com release for an official manifest URL, empty otherwise; strTag gets its tag
+std::string ReleaseApiUrl(const std::string& manifestUrl, std::string& strTag);
+
+// The manifest at manifestUrl, or when it is absent the release API digests
+bool ResolveChecksums(const std::string& manifestUrl, ReleaseChecksums& out);
+
+// Replaces every HTTP GET of a string body (tests); empty restores the network
+typedef std::function<bool(const std::string& url, std::string& body)> FetchHook;
+void SetFetchHook(FetchHook hook);
 
 // '# tip <hash>' in the manifest, empty if absent or malformed
 std::string ParseManifestTip(const std::string& manifest);
@@ -125,9 +137,13 @@ private:
 };
 std::string FormatEta(int64_t nSecs);
 
-// The staged best chain must end at strTipHash and pass every checkpoint at or below its tip
+// The staged best chain must end at strTipHash (if set), at a checkpoint unless fAnyTip, and
+// carry every checkpoint at or below its tip
+// -bootstrapallowuncheckpointed, honoured on testnet and regtest only
+bool AllowUncheckpointedTip();
+
 bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
-                      const std::string& strTipHash);
+                      const std::string& strTipHash, bool fAnyTip = false);
 
 // Refuses a staged chain that is unreadable, below DATABASE_VERSION, or not above the local tip
 bool CheckStaged(const boost::filesystem::path& stage, const boost::filesystem::path& dataDir);
