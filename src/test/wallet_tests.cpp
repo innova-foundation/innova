@@ -1277,4 +1277,30 @@ BOOST_AUTO_TEST_CASE(backup_refuses_live_wallet_file)
     boost::filesystem::remove_all(dir);
 }
 
+BOOST_AUTO_TEST_CASE(send_amount_total_stays_in_money_range)
+{
+    CScript script;
+    script << OP_TRUE;
+    std::vector<std::pair<CScript, int64_t> > v;
+    int64_t nTotal = -1;
+    v.push_back(std::make_pair(script, 5 * COIN));
+    v.push_back(std::make_pair(script, 7 * COIN));
+    BOOST_CHECK(SumSendAmounts(v, nTotal));
+    BOOST_CHECK_EQUAL(nTotal, 12 * COIN);
+
+    v.assign(2, std::make_pair(script, (int64_t)MAX_MONEY));
+    BOOST_CHECK(!SumSendAmounts(v, nTotal));
+
+    v.assign(6000, std::make_pair(script, (int64_t)MAX_MONEY));
+    BOOST_CHECK(!SumSendAmounts(v, nTotal));
+
+    v.assign(1, std::make_pair(script, (int64_t)MAX_MONEY + 1));
+    BOOST_CHECK(!SumSendAmounts(v, nTotal));
+
+    v.clear();
+    v.push_back(std::make_pair(script, 10 * COIN));
+    v.push_back(std::make_pair(script, -1 * COIN));
+    BOOST_CHECK(!SumSendAmounts(v, nTotal));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
