@@ -139,6 +139,9 @@ std::string FormatEta(int64_t nSecs);
 
 // The staged best chain must end at strTipHash (if set), at a checkpoint unless fAnyTip, and
 // carry every checkpoint at or below its tip
+// -bootstrapallowuncheckpointed, honoured on testnet and regtest only
+bool AllowUncheckpointedTip();
+
 bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
                       const std::string& strTipHash, bool fAnyTip = false);
 

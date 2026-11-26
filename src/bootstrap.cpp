@@ -260,6 +260,11 @@ static bool ReadDiskIndex(leveldb::DB* db, const uint256& hash, CDiskBlockIndex&
     return true;
 }
 
+bool AllowUncheckpointedTip()
+{
+    return (fTestNet || fRegTest) && GetBoolArg("-bootstrapallowuncheckpointed", false);
+}
+
 bool CheckStagedChain(const boost::filesystem::path& txdbDir, const std::map<int, uint256>& checkpoints,
                       const std::string& strTipHash, bool fAnyTip)
 {
@@ -1904,7 +1909,7 @@ static bool ExtractStaged(const boost::filesystem::path& zipPath,
     if (fOk) {
         SyncTree(stage);
         printf("Bootstrap: unpacked and synced in %.1fs\n", (GetTimeMillis() - nStart) / 1000.0);
-        const bool fAnyTip = (fTestNet || fRegTest) && GetBoolArg("-bootstrapallowuncheckpointed", false);
+        const bool fAnyTip = AllowUncheckpointedTip();
         fOk = CheckStaged(stage, dataDir) &&
               CheckStagedChain(stage / "txleveldb",
                                fTestNet ? Checkpoints::mapCheckpointsTestnet : Checkpoints::mapCheckpoints,

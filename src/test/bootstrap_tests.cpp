@@ -948,10 +948,14 @@ BOOST_AUTO_TEST_CASE(release_digests_refused_when_unusable)
     // No digest, a non-sha256 digest, another tag, another repository, no parts
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innovabootstrap.zip.001", "") + "]}", "", sums));
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innovabootstrap.zip.001", "sha1:" + std::string(40, 'a')) + "]}", "", sums));
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innovabootstrap.zip.001", "blake3:" + Sha("a")) + "]}", "", sums));
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + part + "]}", "v9", sums));
     std::string foreign = part;
     boost::replace_all(foreign, "INNOVA-FOUNDATION/INNOVA", "someone/INNOVA");
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + foreign + "]}", "", sums));
+    std::string sameLength = part;
+    boost::replace_all(sameLength, "INNOVA-FOUNDATION/INNOVA", "INNOVA-FOUNDATIOX/INNOVA");
+    BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + sameLength + "]}", "", sums));
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + Asset("innova.tar.gz", "sha256:" + Sha("a")) + "]}", "", sums));
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("{\"assets\":[" + part + "," + part + "]}", "", sums));
     BOOST_CHECK(!Bootstrap::ParseReleaseDigests("", "", sums));
@@ -1039,6 +1043,24 @@ BOOST_AUTO_TEST_CASE(reindex_stages_block_files_and_resumes)
     BOOST_CHECK(fs::exists(d.data / Bootstrap::RESCAN_FILENAME));
     BOOST_CHECK_EQUAL(Bootstrap::ReadReindexState(d.data), "");
     d.CheckKept();
+}
+
+BOOST_AUTO_TEST_CASE(uncheckpointed_tip_override_off_mainnet_only)
+{
+    const bool fTest = fTestNet, fReg = fRegTest;
+    mapArgs["-bootstrapallowuncheckpointed"] = "1";
+    fTestNet = false;
+    fRegTest = false;
+    BOOST_CHECK(!Bootstrap::AllowUncheckpointedTip());
+    fTestNet = true;
+    BOOST_CHECK(Bootstrap::AllowUncheckpointedTip());
+    fTestNet = false;
+    fRegTest = true;
+    BOOST_CHECK(Bootstrap::AllowUncheckpointedTip());
+    mapArgs.erase("-bootstrapallowuncheckpointed");
+    BOOST_CHECK(!Bootstrap::AllowUncheckpointedTip());
+    fTestNet = fTest;
+    fRegTest = fReg;
 }
 
 BOOST_AUTO_TEST_SUITE_END()
