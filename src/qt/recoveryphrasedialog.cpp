@@ -1,4 +1,5 @@
 #include "recoveryphrasedialog.h"
+#include <QScopeGuard>
 
 #include "guiutil.h"
 #include "iv5rpcbridge.h"
@@ -45,6 +46,7 @@ RecoveryPhraseDialog::RecoveryPhraseDialog(Mode mode, QWidget* parent)
     mono.setStyleHint(QFont::TypeWriter);
     m_words->setFont(mono);
     m_words->setMinimumHeight(90);
+    m_words->setUndoRedoEnabled(false);
     if (m_mode == ShowPhrase)
     {
         m_words->setReadOnly(true);
@@ -166,13 +168,15 @@ void RecoveryPhraseDialog::copyToClipboard()
 {
     if (!m_revealed)
         return;
-    QApplication::clipboard()->setText(m_words->toPlainText());
-    m_status->setText(tr("Copied. Clear your clipboard when you are done -- other "
-                         "applications can read it."));
+    GUIUtil::setClipboardSecret(m_words->toPlainText());
+    m_status->setText(tr("Copied. The clipboard clears itself in a minute; other "
+                         "applications can read it until then."));
 }
 
 void RecoveryPhraseDialog::restore()
 {
+    // The typed phrase leaves the widget whatever the outcome.
+    auto wipeOnExit = qScopeGuard([this]() { wipe(); });
     QString strError;
     if (!requireUnlocked(strError))
     {

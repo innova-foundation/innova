@@ -4,6 +4,8 @@
 #include <QObject>
 #include <vector>
 #include <map>
+#include <functional>
+#include <memory>
 
 #include "allocators.h" /* for SecureString */
 #include "wallet.h"
@@ -86,9 +88,6 @@ public:
 
     bool haveWatchOnly() const;
 
-    qint64 getWatchBalance() const;
-    qint64 getWatchUnconfirmedBalance() const;
-    qint64 getWatchImmatureBalance() const;
 
     // Privacy/Shielded operations
     /** Legacy (pre-2008) shielded pool balance. Retained for wallets holding legacy notes. */
@@ -109,7 +108,6 @@ public:
     qint64 getCachedPrivateHeldBalance() const { return cachedPrivateHeldBalance; }
     qint64 getCachedPrivateWatchOnlyBalance() const { return cachedPrivateWatchOnlyBalance; }
 
-    qint64 getShieldedBalance() const;
     /** Spendable balance held in the v2008 privacy pool. */
     qint64 getPrivateBalance() const;
     qint64 getPrivatePendingBalance() const;
@@ -117,7 +115,6 @@ public:
     qint64 getPrivateHeldBalance() const;
     qint64 getPrivateWatchOnlyBalance() const;
     QString getNewShieldedAddress();
-    QStringList getShieldedAddresses() const;
     /** Execute a whitelisted RPC command and return the result string. Returns empty on error. */
     QString executeRPC(const QString& method, const std::vector<std::string>& params, QString& errorOut);
 
@@ -126,7 +123,6 @@ public:
 
     /** Silent Payment address management */
     QString getNewSilentPaymentAddress();
-    QStringList getSilentPaymentAddresses() const;
 
     /** Shield coins — calls z_shield internally. Auto-creates z-address if toAddr is empty. */
     StatusCode shieldCoins(const QString& fromAddr, const QString& amount, QString& resultOut);
@@ -154,8 +150,20 @@ public:
         QString reason; // wallet failure reason for "TransactionCreationFailed", may be empty
     };
 
-    // Send coins to a list of recipients
-    SendCoinsReturn sendCoins(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl=NULL);
+    struct PendingSend
+    {
+        explicit PendingSend(CWallet* w) : keyChange(w), nFee(0) {}
+        CWalletTx wtx;
+        CReserveKey keyChange;
+        int64_t nFee;
+    };
+
+    // Build and sign off the GUI thread, ask the fee, then commit off the GUI thread.
+    // done() runs in the GUI thread.
+    void sendCoinsAsync(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl,
+                        std::function<void(SendCoinsReturn)> done);
+    SendCoinsReturn prepareSend(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl, PendingSend& pending);
+    SendCoinsReturn commitSend(const QList<SendCoinsRecipient> &recipients, PendingSend& pending);
 
     // Register new name or update it
     // Requires unlocked wallet; can throw exception instead of returning error
@@ -195,8 +203,22 @@ public:
 
     bool getPubKey(const CKeyID &address, CPubKey& vchPubKeyOut) const;
     bool isMine(CBitcoinAddress address);
-    void getOutputs(const std::vector<COutPoint>& vOutpoints, std::vector<COutput>& vOutputs);
-    void listCoins(std::map<QString, std::vector<COutput> >& mapCoins) const;
+    struct CoinRow
+    {
+        QString group;
+        QString address;
+        qint64 nValue = 0;
+        qint64 nTime = 0;
+        int nDepth = 0;
+        bool fImmature = false;
+        bool fUncompressed = false;
+        uint256 hash;
+        unsigned int n = 0;
+    };
+    // Takes cs_main and cs_wallet; call off the GUI thread.
+    std::vector<CoinRow> snapshotCoins() const;
+    void setCoinCache(const std::vector<CoinRow>& rows);
+    bool cachedCoin(const COutPoint& outpoint, CoinRow& rowOut) const;
     bool isLockedCoin(uint256 hash, unsigned int n) const;
     void lockCoin(COutPoint& output);
     void unlockCoin(COutPoint& output);
@@ -219,6 +241,7 @@ private:
     bool fHaveWatchOnly;
 
     // Cache some values to be able to detect changes
+    std::map<COutPoint, CoinRow> cachedCoins;
     qint64 cachedBalance;
     qint64 cachedSpendableBalance;
     qint64 cachedLockedBalance;

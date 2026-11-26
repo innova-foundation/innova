@@ -330,12 +330,12 @@ QThreadPool* Pool();
 // Separate pool for calls that build proofs, so a long proof never queues the reads.
 QThreadPool* ProvePool();
 bool IsProvingMethod(const QString& method);
-// Waits for queued reads and refuses new ones; called before the core shuts down.
+// Pool for signing, backups and other slow writes.
+QThreadPool* LongPool();
+// Waits for queued work and refuses new work; called before the core shuts down.
 void WaitIdle();
 bool Closed();
 
-// Runs work() on the pool and hands its result to done() in ctx's thread. Nothing runs
-// if ctx is gone by then.
 template <typename Work, typename Done>
 void RunAsyncOn(QThreadPool* pool, QObject* ctx, Work work, Done done)
 {
@@ -350,10 +350,19 @@ void RunAsyncOn(QThreadPool* pool, QObject* ctx, Work work, Done done)
     watcher->setFuture(QtConcurrent::run(pool, work));
 }
 
+// Runs work() on the read pool and hands its result to done() in ctx's thread. Nothing
+// runs if ctx is gone by then.
 template <typename Work, typename Done>
 void RunAsync(QObject* ctx, Work work, Done done)
 {
     RunAsyncOn(Pool(), ctx, work, done);
+}
+
+// As RunAsync, on the slow-work pool.
+template <typename Work, typename Done>
+void RunLongAsync(QObject* ctx, Work work, Done done)
+{
+    RunAsyncOn(LongPool(), ctx, work, done);
 }
 
 struct CallReply
@@ -368,6 +377,17 @@ template <typename Done>
 void CallAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
 {
     RunAsyncOn(IsProvingMethod(method) ? ProvePool() : Pool(), ctx, [method, params]() {
+        CallReply r;
+        r.fOk = Call(method, params, r.result, r.error);
+        return r;
+    }, done);
+}
+
+// CallAsync on the slow-work pool.
+template <typename Done>
+void CallLongAsync(QObject* ctx, const QString& method, const QStringList& params, Done done)
+{
+    RunLongAsync(ctx, [method, params]() {
         CallReply r;
         r.fOk = Call(method, params, r.result, r.error);
         return r;

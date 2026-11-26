@@ -3,6 +3,13 @@
 
 #include "core.h"
 
+static const int MAX_SPLIT_BLOCK_OUTPUTS = 1000;
+
+inline bool IsValidSplitBlockCount(int n)
+{
+    return n >= 1 && n <= MAX_SPLIT_BLOCK_OUTPUTS;
+}
+
 /** Coin Control Features. */
 class CCoinControl
 {

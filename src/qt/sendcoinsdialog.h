@@ -2,6 +2,8 @@
 #define SENDCOINSDIALOG_H
 
 #include <QDialog>
+
+#include "walletmodel.h"
 #include <QString>
 #include <QComboBox>
 #include <QLabel>
@@ -57,6 +59,9 @@ private:
     Ui::SendCoinsDialog *ui;
     WalletModel *model;
     bool fNewRecipientAllowed;
+
+private:
+    void sendFinished(const WalletModel::SendCoinsReturn& sendstatus);
 
 private slots:
     void on_sendButton_clicked();

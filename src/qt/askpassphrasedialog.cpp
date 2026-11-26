@@ -7,6 +7,8 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <openssl/crypto.h>
 
 extern bool fWalletUnlockStakingOnly;
 
@@ -78,6 +80,17 @@ void AskPassphraseDialog::setModel(WalletModel *model)
     this->model = model;
 }
 
+// Copies a field into a SecureString and wipes the plain temporaries on the way.
+static void ReadPassphrase(QLineEdit* edit, SecureString& out)
+{
+    QString text = edit->text();
+    QByteArray utf8 = text.toUtf8();
+    out.assign(utf8.constData(), utf8.size());
+    OPENSSL_cleanse(utf8.data(), utf8.size());
+    if (!text.isEmpty())
+        OPENSSL_cleanse(text.data(), text.size() * sizeof(QChar));
+}
+
 void AskPassphraseDialog::accept()
 {
     SecureString oldpass, newpass1, newpass2;
@@ -86,11 +99,9 @@ void AskPassphraseDialog::accept()
     oldpass.reserve(MAX_PASSPHRASE_SIZE);
     newpass1.reserve(MAX_PASSPHRASE_SIZE);
     newpass2.reserve(MAX_PASSPHRASE_SIZE);
-    // TODO: get rid of this .c_str() by implementing SecureString::operator=(std::string)
-    // Alternately, find a way to make this input mlock()'d to begin with.
-    oldpass.assign(ui->passEdit1->text().toStdString().c_str());
-    newpass1.assign(ui->passEdit2->text().toStdString().c_str());
-    newpass2.assign(ui->passEdit3->text().toStdString().c_str());
+    ReadPassphrase(ui->passEdit1, oldpass);
+    ReadPassphrase(ui->passEdit2, newpass1);
+    ReadPassphrase(ui->passEdit3, newpass2);
 
     secureClearPassFields();
 

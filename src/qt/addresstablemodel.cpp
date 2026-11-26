@@ -65,12 +65,12 @@ public:
 
     void refreshAddressTable()
     {
-        cachedAddressTable.clear();
+        // Never waits on the wallet: a busy wallet keeps the previous table.
+        QList<AddressTableEntry> previous = cachedAddressTable;
         {
-            // Use TRY_LOCK to avoid blocking the GUI thread during IBD.
-            // If lock unavailable, the table stays empty until next refresh.
             TRY_LOCK(wallet->cs_wallet, lockWallet);
             if (!lockWallet) return;
+            cachedAddressTable.clear();
             BOOST_FOREACH(const PAIRTYPE(CTxDestination, std::string)& item, wallet->mapAddressBook)
             {
                 const CBitcoinAddress& address = item.first;
@@ -104,7 +104,15 @@ public:
             // Load shielded (z-) and Silent Payment addresses (safely — may not exist in all wallets)
             try {
                 QSettings settings;
-                LOCK(wallet->cs_shielded);
+                TRY_LOCK(wallet->cs_shielded, lockShielded);
+                if (!lockShielded)
+                {
+                    for (const AddressTableEntry& e : previous)
+                        if (e.addressTypeStr == "Shielded" || e.addressTypeStr == "Silent Payment")
+                            cachedAddressTable.append(e);
+                }
+                else
+                {
                 for (const auto& pair : wallet->mapShieldedSpendingKeys)
                 {
                     try {
@@ -131,6 +139,7 @@ public:
                                               label, qAddr, false, "Silent Payment"));
                         }
                     } catch (...) {}
+                }
                 }
             } catch (...) {} // cs_shielded may not exist in older wallets
         }
@@ -543,10 +552,7 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex &parent
  */
 QString AddressTableModel::labelForAddress(const QString &address) const
 {
-    LOCK(wallet->cs_wallet);
-    QString label = labelForAddressLocked(address);
-    labelCache.insert(address, label);
-    return label;
+    return labelForAddressCached(address);
 }
 
 // Paint paths only: never waits on the wallet, may return a cached label.

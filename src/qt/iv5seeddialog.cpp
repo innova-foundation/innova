@@ -1,4 +1,5 @@
 #include "iv5seeddialog.h"
+#include "guiutil.h"
 
 #include "bitcoinunits.h"
 #include "iv5rpcbridge.h"
@@ -87,6 +88,7 @@ Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
     exportHelp->setWordWrap(true);
     exportLayout->addWidget(exportHelp);
     m_exported = new QPlainTextEdit();
+    m_exported->setUndoRedoEnabled(false);
     m_exported->setReadOnly(true);
     QFont mono("Monospace");
     mono.setStyleHint(QFont::TypeWriter);
@@ -147,6 +149,7 @@ Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
     vkExportRow->addWidget(m_vkCopy);
     viewLayout->addLayout(vkExportRow);
     m_vkExported = new QPlainTextEdit();
+    m_vkExported->setUndoRedoEnabled(false);
     m_vkExported->setReadOnly(true);
     m_vkExported->setFont(mono);
     m_vkExported->setMaximumHeight(60);
@@ -394,9 +397,9 @@ void Iv5SeedDialog::copySeed()
 {
     if (m_exported->toPlainText().isEmpty())
         return;
-    QApplication::clipboard()->setText(m_exported->toPlainText());
-    m_status->setText(tr("Copied. Clear your clipboard when you are done; other "
-                         "applications can read it."));
+    GUIUtil::setClipboardSecret(m_exported->toPlainText());
+    m_status->setText(tr("Copied. The clipboard clears itself in a minute; other "
+                         "applications can read it until then."));
 }
 
 void Iv5SeedDialog::importSeed()
@@ -514,9 +517,9 @@ void Iv5SeedDialog::copyViewingKey()
 {
     if (m_vkExported->toPlainText().isEmpty())
         return;
-    QApplication::clipboard()->setText(m_vkExported->toPlainText());
-    m_status->setText(tr("Copied. Clear your clipboard when you are done; other "
-                         "applications can read it."));
+    GUIUtil::setClipboardSecret(m_vkExported->toPlainText());
+    m_status->setText(tr("Copied. The clipboard clears itself in a minute; other "
+                         "applications can read it until then."));
 }
 
 void Iv5SeedDialog::importViewingKey()

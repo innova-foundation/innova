@@ -231,6 +231,7 @@ private:
     int ipfsState;                 // -1 unchecked, 0 unreachable, 1 reachable
     bool fUploading;
     QMap<QString, QString> mapBookLabels;
+    QString cachedOwnAddress;
     QMap<QString, QPixmap> mapAvatarCache;
     QString lastRowSender;         // grouping state of the last message row
     qint64 lastRowTime;

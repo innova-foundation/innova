@@ -5,6 +5,7 @@
  * The Bitcoin Developers 2011-2012
  */
 #include "bitcoingui.h"
+#include <QPointer>
 #include "iv5rpcbridge.h"
 #include "finality.h"
 #include "smessage.h"
@@ -1649,6 +1650,12 @@ void BitcoinGUI::dropEvent(QDropEvent *event)
 
 void BitcoinGUI::handleURI(QString strURI)
 {
+    // Another program handed this over; the user decides whether it becomes a recipient.
+    showNormalIfMinimized();
+    if (QMessageBox::question(this, tr("Payment request"),
+            tr("Another program asked to add this payment to the send page:\n\n%1\n\nAdd it?").arg(strURI.left(512)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
     // URI has to be valid
     if (sendCoinsPage->handleURI(strURI))
     {
@@ -1803,13 +1810,21 @@ void BitcoinGUI::backupWallet()
     QString saveDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     QString filename = QFileDialog::getSaveFileName(this, tr("Backup Wallet"), saveDir, tr("Wallet Data (*.dat)"));
 
-    if(!filename.isEmpty()) {
-        if(!walletModel->backupWallet(filename)) {
-            QMessageBox::warning(this, tr("Backup Failed"), tr("There was an error trying to save your wallet data to %1.").arg(filename));
+    if(filename.isEmpty() || !walletModel)
+        return;
+    // The copy waits for the wallet file to be free; do that off the GUI thread.
+    WalletModel *m = walletModel;
+    QPointer<BitcoinGUI> self(this);
+    Iv5Rpc::RunLongAsync(this, [m, filename]() { return m->backupWallet(filename); },
+                     [self, filename](bool fOk) {
+        if (!self)
+            return;
+        if(!fOk) {
+            QMessageBox::warning(self, tr("Backup Failed"), tr("There was an error trying to save your wallet data to %1.").arg(filename));
         } else {
-            QMessageBox::warning(this, tr("Backup Successful!"), tr("Successfully saved your wallet data to %1.").arg(filename));
+            QMessageBox::information(self, tr("Backup Successful!"), tr("Successfully saved your wallet data to %1.").arg(filename));
         }
-    }
+    });
 }
 
 namespace
@@ -1854,7 +1869,7 @@ void BitcoinGUI::consolidateConfirm(int nCount)
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    Iv5Rpc::RunAsync(this, []() {
+    Iv5Rpc::RunLongAsync(this, []() {
         ConsolidateResult r;
         if (fShutdown)
             return r;

@@ -791,6 +791,17 @@ QThreadPool* ProvePool()
     return pool;
 }
 
+QThreadPool* LongPool()
+{
+    static QThreadPool* pool = NULL;
+    if (!pool)
+    {
+        pool = new QThreadPool();
+        pool->setMaxThreadCount(2);
+    }
+    return pool;
+}
+
 bool IsProvingMethod(const QString& method)
 {
     static const char* kProving[] = {
@@ -813,6 +824,7 @@ bool Closed()
 void WaitIdle()
 {
     fPoolClosed = true;
+    LongPool()->waitForDone();
     Pool()->waitForDone();
     ProvePool()->waitForDone();
 }

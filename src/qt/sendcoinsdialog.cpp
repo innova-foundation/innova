@@ -24,6 +24,9 @@
 #include <QSettings>
 #include <QWidget>
 #include <QApplication>
+#include <QIntValidator>
+#include <QPointer>
+#include <memory>
 
 SendCoinsDialog::SendCoinsDialog(QWidget *parent) :
     QDialog(parent),
@@ -50,6 +53,7 @@ SendCoinsDialog::SendCoinsDialog(QWidget *parent) :
 
     // UTXO Splitter
     connect(ui->splitBlockCheckBox, SIGNAL(stateChanged(int)), this, SLOT(splitBlockChecked(int)));
+    ui->splitBlockLineEdit->setValidator(new QIntValidator(1, MAX_SPLIT_BLOCK_OUTPUTS, this));
     connect(ui->splitBlockLineEdit, SIGNAL(textChanged(const QString &)), this, SLOT(splitBlockLineEditChanged(const QString &)));
 
     // Coin Control
@@ -130,19 +134,19 @@ void SendCoinsDialog::on_sendButton_clicked()
     for(int i = 0; i < ui->entries->count(); ++i)
     {
         SendCoinsEntry *entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
-        //UTXO splitter - address should be our own
-        CBitcoinAddress address = entry->getValue().address.toStdString();
-        if(!model->isMine(address) && ui->splitBlockCheckBox->checkState() == Qt::Checked)
-        {
-            CoinControlDialog::coinControl->fSplitBlock = false;
-            ui->splitBlockCheckBox->setCheckState(Qt::Unchecked);
-            QMessageBox::warning(this, tr("Send Coins"),
-                tr("The split UTXOs tool does not work when sending to outside addresses. Try again!"),
-                QMessageBox::Ok, QMessageBox::Ok);
-            return;
-        }
         if(entry)
         {
+            //UTXO splitter - address should be our own
+            CBitcoinAddress address = entry->getValue().address.toStdString();
+            if(!model->isMine(address) && ui->splitBlockCheckBox->checkState() == Qt::Checked)
+            {
+                CoinControlDialog::coinControl->fSplitBlock = false;
+                ui->splitBlockCheckBox->setCheckState(Qt::Unchecked);
+                QMessageBox::warning(this, tr("Send Coins"),
+                    tr("The split UTXOs tool does not work when sending to outside addresses. Try again!"),
+                    QMessageBox::Ok, QMessageBox::Ok);
+                return;
+            }
             if(entry->validate())
             {
                 recipients.append(entry->getValue());
@@ -173,20 +177,33 @@ void SendCoinsDialog::on_sendButton_clicked()
     }
 
     if (CoinControlDialog::coinControl->fSplitBlock)
-        CoinControlDialog::coinControl->nSplitBlock = int(ui->splitBlockLineEdit->text().toInt());
+    {
+        bool fOk = false;
+        int nSplit = ui->splitBlockLineEdit->text().toInt(&fOk);
+        if (!fOk || !IsValidSplitBlockCount(nSplit))
+        {
+            QMessageBox::warning(this, tr("Send Coins"),
+                tr("The UTXO split count must be between 1 and %1.").arg(MAX_SPLIT_BLOCK_OUTPUTS),
+                QMessageBox::Ok, QMessageBox::Ok);
+            return;
+        }
+        CoinControlDialog::coinControl->nSplitBlock = nSplit;
+    }
 
     // Format confirmation message
     QStringList formatted;
-    QString recipientElement;
     foreach(const SendCoinsRecipient &rcp, recipients)
     {
         formatted.append(tr("<b>%1</b> to %2 (%3)").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, rcp.amount), rcp.label.toHtmlEscaped(), rcp.address));
     }
+    QString strSplit;
+    if (CoinControlDialog::coinControl->fSplitBlock && model->getOptionsModel() && model->getOptionsModel()->getCoinControlFeatures())
+        strSplit = tr("<br>The amount is split into %1 outputs.").arg(CoinControlDialog::coinControl->nSplitBlock);
 
     fNewRecipientAllowed = false;
 
     QMessageBox::StandardButton retval = QMessageBox::question(this, tr("Confirm send coins"),
-                          tr("Are you sure you want to send %1?").arg(formatted.join(tr(" and "))),
+                          tr("Are you sure you want to send %1?").arg(formatted.join(tr(" and "))) + strSplit,
           QMessageBox::Yes|QMessageBox::Cancel,
           QMessageBox::Cancel);
 
@@ -196,26 +213,29 @@ void SendCoinsDialog::on_sendButton_clicked()
         return;
     }
 
-    WalletModel::UnlockContext ctx(model->requestUnlock());
-    if(!ctx.isValid())
+    std::shared_ptr<WalletModel::UnlockContext> ctx = std::make_shared<WalletModel::UnlockContext>(model->requestUnlock());
+    if(!ctx->isValid())
     {
         // Unlock wallet was cancelled
         fNewRecipientAllowed = true;
         return;
     }
 
-    if(fSplitBlock)
-    {
-        recipientElement.append(tr(" split into %1 outputs using the UTXO splitter.").arg(CoinControlDialog::coinControl->nSplitBlock));
-    }
+    const CCoinControl* cc = NULL;
+    if (model->getOptionsModel() && model->getOptionsModel()->getCoinControlFeatures())
+        cc = CoinControlDialog::coinControl;
 
-    WalletModel::SendCoinsReturn sendstatus;
+    ui->sendButton->setEnabled(false);
+    QPointer<SendCoinsDialog> self(this);
+    model->sendCoinsAsync(recipients, cc, [self, ctx](WalletModel::SendCoinsReturn r) {
+        if (self)
+            self->sendFinished(r);
+    });
+}
 
-    if (!model->getOptionsModel() || !model->getOptionsModel()->getCoinControlFeatures())
-        sendstatus = model->sendCoins(recipients);
-    else
-        sendstatus = model->sendCoins(recipients, CoinControlDialog::coinControl);
-
+void SendCoinsDialog::sendFinished(const WalletModel::SendCoinsReturn& sendstatus)
+{
+    ui->sendButton->setEnabled(true);
     switch(sendstatus.status)
     {
     case WalletModel::InvalidAddress:
