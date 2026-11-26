@@ -236,6 +236,27 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
     BOOST_CHECK(mapOrphanTransactionsByPrev.empty());
 }
 
+BOOST_AUTO_TEST_CASE(DoS_orphan_lookup_adds_no_entries)
+{
+    LimitOrphanTxSize(0);
+    BOOST_CHECK(mapOrphanTransactionsByPrev.empty());
+    for (int i = 0; i < 100; ++i)
+        BOOST_CHECK(OrphanTxChildren(GetRandHash()).empty());
+    BOOST_CHECK(mapOrphanTransactionsByPrev.empty());
+
+    CTransaction tx;
+    tx.vin.resize(1);
+    tx.vin[0].prevout.n = 0;
+    tx.vin[0].prevout.hash = GetRandHash();
+    tx.vout.resize(1);
+    tx.vout[0].nValue = 1 * CENT;
+    BOOST_CHECK(AddOrphanTx(tx));
+    const std::vector<uint256> v = OrphanTxChildren(tx.vin[0].prevout.hash);
+    BOOST_CHECK(v.size() == 1 && v[0] == tx.GetHash());
+    LimitOrphanTxSize(0);
+    BOOST_CHECK(mapOrphanTransactionsByPrev.empty());
+}
+
 BOOST_AUTO_TEST_CASE(DoS_checkSig)
 {
     LimitOrphanTxSize(0);

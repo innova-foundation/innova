@@ -5,6 +5,7 @@
 #ifndef BITCOIN_NET_H
 #define BITCOIN_NET_H
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <array>
@@ -252,6 +253,37 @@ public:
 
 
 
+
+// Addr messages a peer may send: refills at ADDR_TOKENS_PER_SECOND up to ADDR_TOKEN_BUCKET_MAX;
+// a getaddr this node sends grants a full bucket.
+static const double ADDR_TOKENS_PER_SECOND = 0.1;
+static const double ADDR_TOKEN_BUCKET_MAX = 1000.0;
+
+class CAddrTokenBucket
+{
+public:
+    CAddrTokenBucket() : dTokens(1.0), nLastUs(0) {}
+    void Refill(int64_t nNowUs)
+    {
+        if (nLastUs != 0 && nNowUs > nLastUs && dTokens < ADDR_TOKEN_BUCKET_MAX)
+            dTokens = std::min(ADDR_TOKEN_BUCKET_MAX, dTokens + (nNowUs - nLastUs) * ADDR_TOKENS_PER_SECOND / 1e6);
+        if (nNowUs > nLastUs)
+            nLastUs = nNowUs;
+    }
+    bool Take()
+    {
+        if (dTokens < 1.0)
+            return false;
+        dTokens -= 1.0;
+        return true;
+    }
+    void Grant(double d) { dTokens += d; }
+    double Tokens() const { return dTokens; }
+
+private:
+    double dTokens;
+    int64_t nLastUs;
+};
 
 // Body cap before the peer's version is known, and the receive buffer growth step.
 static const unsigned int MAX_PREHANDSHAKE_MESSAGE_SIZE = 64 * 1024;
@@ -505,6 +537,7 @@ public:
     std::vector<CAddress> vAddrToSend;
     mruset<CAddress> setAddrKnown;
     bool fGetAddr;
+    CAddrTokenBucket addrTokens;
     bool fWantsAddrV2;
     std::set<uint256> setKnown;
 

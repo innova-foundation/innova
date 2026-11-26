@@ -1125,16 +1125,27 @@ bool AddOrphanTx(const CTransaction& tx)
 
 void static EraseOrphanTx(uint256 hash)
 {
-    if (!mapOrphanTransactions.count(hash))
+    map<uint256, CTransaction>::iterator itTx = mapOrphanTransactions.find(hash);
+    if (itTx == mapOrphanTransactions.end())
         return;
-    const CTransaction& tx = mapOrphanTransactions[hash];
-    for (const CTxIn& txin : tx.vin)
+    for (const CTxIn& txin : itTx->second.vin)
     {
-        mapOrphanTransactionsByPrev[txin.prevout.hash].erase(hash);
-        if (mapOrphanTransactionsByPrev[txin.prevout.hash].empty())
-            mapOrphanTransactionsByPrev.erase(txin.prevout.hash);
+        map<uint256, set<uint256> >::iterator itPrev = mapOrphanTransactionsByPrev.find(txin.prevout.hash);
+        if (itPrev == mapOrphanTransactionsByPrev.end())
+            continue;
+        itPrev->second.erase(hash);
+        if (itPrev->second.empty())
+            mapOrphanTransactionsByPrev.erase(itPrev);
     }
-    mapOrphanTransactions.erase(hash);
+    mapOrphanTransactions.erase(itTx);
+}
+
+std::vector<uint256> OrphanTxChildren(const uint256& hashPrev)
+{
+    map<uint256, set<uint256> >::const_iterator it = mapOrphanTransactionsByPrev.find(hashPrev);
+    if (it == mapOrphanTransactionsByPrev.end())
+        return std::vector<uint256>();
+    return std::vector<uint256>(it->second.begin(), it->second.end());
 }
 
 unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans)
@@ -21837,6 +21848,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
             pfrom->PushMessage("getaddr");
             pfrom->fGetAddr = true;
+            pfrom->addrTokens.Grant(ADDR_TOKEN_BUCKET_MAX);
             addrman.Good(pfrom->addr);
         } else {
             if (((CNetAddr)pfrom->addr) == (CNetAddr)addrFrom)
@@ -21938,10 +21950,17 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         vector<CAddress> vAddrOk;
         int64_t nNow = GetAdjustedTime();
         int64_t nSince = nNow - 10 * 60;
+        unsigned int nRateLimited = 0;
+        pfrom->addrTokens.Refill(GetTimeMicros());
         for (CAddress& addr : vAddr)
         {
             if (fShutdown)
                 return true;
+            if (!pfrom->addrTokens.Take())
+            {
+                ++nRateLimited;
+                continue;
+            }
             if (addr.nTime <= 100000000 || addr.nTime > nNow + 10 * 60)
                 addr.nTime = nNow - 5 * 24 * 60 * 60;
             pfrom->AddAddressKnown(addr);
@@ -21979,6 +21998,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (fReachable)
                 vAddrOk.push_back(addr);
         }
+        if (nRateLimited > 0 && fDebugNet)
+            printf("addr: dropped %u over the rate limit, peer=%s\n", nRateLimited, pfrom->addr.ToString().c_str());
         addrman.Add(vAddrOk, pfrom->addr, 2 * 60 * 60);
         if (vAddr.size() < 1000)
             pfrom->fGetAddr = false;
@@ -22636,13 +22657,13 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             // Recursively process any orphan transactions that depended on this one
             for (unsigned int i = 0; i < vWorkQueue.size(); i++)
             {
-                uint256 hashPrev = vWorkQueue[i];
-                for (set<uint256>::iterator mi = mapOrphanTransactionsByPrev[hashPrev].begin();
-                     mi != mapOrphanTransactionsByPrev[hashPrev].end();
-                     ++mi)
+                const std::vector<uint256> vChildren = OrphanTxChildren(vWorkQueue[i]);
+                for (const uint256& orphanTxHash : vChildren)
                 {
-                    const uint256& orphanTxHash = *mi;
-                    CTransaction& orphanTx = mapOrphanTransactions[orphanTxHash];
+                    map<uint256, CTransaction>::iterator itOrphan = mapOrphanTransactions.find(orphanTxHash);
+                    if (itOrphan == mapOrphanTransactions.end())
+                        continue;
+                    CTransaction& orphanTx = itOrphan->second;
                     bool fMissingInputs2 = false;
 
                     if (orphanTx.AcceptToMemoryPool(txdb, true, &fMissingInputs2))

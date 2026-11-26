@@ -1652,6 +1652,8 @@ static const size_t HEADER_FETCH_LOOKAHEAD = 512;
 void ReleaseExpiredBlockRequests(CNode* pnode);
 // Drops block ask records older, or dated further ahead, than the in-flight timeout.
 void PruneStaleBlockAskRecords(int64_t nNowUs);
+// Orphan txs spending an output of hashPrev; never adds a map entry.
+std::vector<uint256> OrphanTxChildren(const uint256& hashPrev);
 // Unanswered non-block asks expire after this long.
 static const int64_t TX_ASK_EXPIRY_SECONDS = 120;
 // Drops non-block ask records older than TX_ASK_EXPIRY_SECONDS, or dated further ahead than it.
