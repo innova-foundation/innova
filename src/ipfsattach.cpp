@@ -382,13 +382,36 @@ std::string IpfsSetupHint()
            " (-ipfsapi), or set -ipfsfallback to a pinning service's API. See docs/ipfs.md.";
 }
 
+static std::string WithPort(const std::string& s)
+{
+    if (s.empty() || s == "0")
+        return "";
+    const bool fV6 = !s.empty() && s[0] == '[';
+    if ((fV6 && s.find("]:") != std::string::npos) || (!fV6 && s.find(':') != std::string::npos))
+        return s;
+    return s + ":9089";
+}
+
+std::string IpfsProxy()
+{
+    if (mapArgs.count("-ipfsproxy"))
+        return WithPort(mapArgs["-ipfsproxy"]);
+    if (mapArgs.count("-tor") && mapArgs["-tor"] != "0")
+        return WithPort(mapArgs["-tor"]);
+    if (mapArgs.count("-proxy"))
+        return WithPort(mapArgs["-proxy"]);
+    if (GetBoolArg("-nativetor"))
+        return "127.0.0.1:9089";
+    return "";
+}
+
 void IpfsApplyArgs()
 {
 #ifdef USE_IPFS
     ipfs::http::TransportOptions o;
     o.connect_timeout_s = std::max<int64_t>(1, GetArg("-ipfsconnecttimeout", 15));
     o.total_timeout_s = std::max<int64_t>(1, GetArg("-ipfstimeout", 600));
-    o.proxy = GetArg("-ipfsproxy", GetArg("-onion", GetArg("-tor", GetArg("-proxy", ""))));
+    o.proxy = IpfsProxy();
     ipfs::http::SetTransportOptions(o);
 #endif
 }
@@ -460,6 +483,12 @@ bool IpfsAttachDownload(const std::string& cid, uint64_t expectBytes, const std:
     if (!CidOk(cid))
     {
         sError = "Malformed CID.";
+        return false;
+    }
+    if (expectBytes > IpfsAttachCipherSize(IpfsMaxFileBytes(), std::string(IPFS_ATTACH_NAME_MAX, 'x'),
+                                           std::string(IPFS_ATTACH_MIME_MAX, 'x')))
+    {
+        sError = "The attachment is larger than the -ipfsmaxfile limit.";
         return false;
     }
     IpfsApplyArgs();

@@ -504,6 +504,43 @@ BOOST_AUTO_TEST_CASE(non_loopback_goes_through_proxy)
     BOOST_CHECK_MESSAGE(IpfsAttachUpload(d("f"), cid, NULL, err), err);
 }
 
+BOOST_AUTO_TEST_CASE(proxy_follows_tor_settings)
+{
+    ArgGuard g;
+    const char* ks[] = {"-ipfsproxy", "-tor", "-proxy", "-nativetor"};
+    for (int i = 0; i < 4; ++i)
+        g.Set(ks[i], "");
+    for (int i = 0; i < 4; ++i)
+        mapArgs.erase(ks[i]);
+    BOOST_CHECK_EQUAL(IpfsProxy(), "");
+    mapArgs["-nativetor"] = "1";
+    BOOST_CHECK_EQUAL(IpfsProxy(), "127.0.0.1:9089");
+    mapArgs["-proxy"] = "10.0.0.1";
+    BOOST_CHECK_EQUAL(IpfsProxy(), "10.0.0.1:9089");
+    mapArgs["-tor"] = "0";
+    BOOST_CHECK_EQUAL(IpfsProxy(), "10.0.0.1:9089");
+    mapArgs["-tor"] = "127.0.0.1:9050";
+    BOOST_CHECK_EQUAL(IpfsProxy(), "127.0.0.1:9050");
+    mapArgs["-ipfsproxy"] = "0";
+    BOOST_CHECK_EQUAL(IpfsProxy(), "");
+}
+
+BOOST_AUTO_TEST_CASE(download_refuses_record_above_max_file)
+{
+    FakeIpfs ipfs(FAKE_OK);
+    ArgGuard g;
+    g.Set("-ipfsapi", ipfs.Endpoint());
+    g.Set("-ipfsmaxfile", "1");
+    TmpDir d;
+    std::string err;
+    const uint64_t over = IpfsAttachCipherSize((1ULL << 20) + 1, std::string(IPFS_ATTACH_NAME_MAX, 'x'),
+                                               std::string(IPFS_ATTACH_MIME_MAX, 'x'));
+    BOOST_CHECK(!IpfsAttachDownload("bafkfake1", over, d("ct"), NULL, err));
+    BOOST_CHECK(err.find("-ipfsmaxfile") != std::string::npos);
+    BOOST_CHECK(!IpfsAttachDownload("bafkfake1", ~0ULL, d("ct"), NULL, err));
+    BOOST_CHECK(err.find("-ipfsmaxfile") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(nyx_attachment_record_end_to_end)
 {
     TmpDir d;

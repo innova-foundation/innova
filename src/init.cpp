@@ -848,7 +848,7 @@ std::string HelpMessage()
         "  -hyperfilelocal        " + _("Enable Hyperfile IPFS commands (default: 1)") + "\n" +
         "  -ipfsapi=<host:port>   " + _("IPFS HTTP API for Nyx file attachments, normally a local kubo node (default: 127.0.0.1:5001)") + "\n" +
         "  -ipfsfallback=<url>    " + _("IPFS API used when -ipfsapi is unreachable, e.g. a pinning service (default: none)") + "\n" +
-        "  -ipfsproxy=<ip:port>   " + _("SOCKS5 proxy for non-loopback IPFS endpoints (default: -onion, -tor or -proxy)") + "\n" +
+        "  -ipfsproxy=<ip:port>   " + _("SOCKS5 proxy for non-loopback IPFS endpoints (default: -tor, else -proxy, else the bundled tor with -nativetor; 0 = none)") + "\n" +
         "  -ipfstimeout=<n>       " + _("Total seconds allowed for one IPFS request (default: 600)") + "\n" +
         "  -ipfsconnecttimeout=<n> " + _("Seconds allowed to connect to an IPFS endpoint (default: 15)") + "\n" +
         "  -ipfsmaxfile=<n>       " + _("Largest file attachment in MiB (default: 100)") + "\n" +

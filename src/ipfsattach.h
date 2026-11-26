@@ -56,6 +56,8 @@ std::string IpfsApiEndpoint();
 std::string IpfsFallbackEndpoint();
 uint64_t IpfsMaxFileBytes();
 /** Applies -ipfs* timeouts and proxy to the IPFS transport. */
+/** SOCKS5 for non-loopback IPFS: -ipfsproxy, -tor, -proxy, else the bundled tor with -nativetor. */
+std::string IpfsProxy();
 void IpfsApplyArgs();
 std::string IpfsSetupHint();
 
