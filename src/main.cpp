@@ -5748,42 +5748,38 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
 
     if (tx.IsShielded())
     {
+        // Collect first: a recursive remove can erase entries an iterator still points at.
+        std::set<uint256> setDoomed;
         for (const CShieldedSpendDescription& spend : tx.vShieldedSpend)
-        {
-            for (std::map<uint256, CTransaction>::iterator mi = mapTx.begin(); mi != mapTx.end(); )
+            for (std::map<uint256, CTransaction>::const_iterator mi = mapTx.begin(); mi != mapTx.end(); ++mi)
             {
                 const CTransaction& txPool = mi->second;
-                if (txPool.GetHash() == tx.GetHash()) { ++mi; continue; }
-                if (!txPool.IsShielded()) { ++mi; continue; }
-
-                bool fConflict = false;
+                if (mi->first == tx.GetHash() || !txPool.IsShielded())
+                    continue;
                 for (const CShieldedSpendDescription& poolSpend : txPool.vShieldedSpend)
-                {
                     if (poolSpend.nullifier == spend.nullifier)
                     {
-                        fConflict = true;
+                        setDoomed.insert(mi->first);
                         break;
                     }
-                }
-                if (fConflict)
-                {
-                    CTransaction txToRemove = txPool;
-                    ++mi;
-                    remove(txToRemove, true);
-                }
-                else
-                {
-                    ++mi;
-                }
             }
+        for (const uint256& hashDoomed : setDoomed)
+        {
+            std::map<uint256, CTransaction>::const_iterator mi = mapTx.find(hashDoomed);
+            if (mi == mapTx.end())
+                continue;
+            const CTransaction txToRemove = mi->second;
+            remove(txToRemove, true);
         }
     }
 
-    if (tx.IsPrivacyVNext())
+    // Callers pass connected txs, so the proofs are not re-verified here.
+    if (tx.IsPrivacyVNext() &&
+        (!mapPrivacyVNextNullifier.empty() || !mapPrivacyVNextAttestation.empty()))
     {
         PrivacyVNextStateEffects effects;
         const PrivacyVNextPayloadValidation validation =
-            ExtractPrivacyVNextPayloadEffects(
+            ExtractPrivacyVNextConnectedPayloadEffects(
                 static_cast<uint32_t>(tx.nVersion),
                 tx.privacyVNext.vchPayload, effects);
         if (!validation.IsValid())
