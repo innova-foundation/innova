@@ -10,6 +10,7 @@
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
 
+#include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
 #include <fstream>
 #include <vector>
@@ -398,10 +399,24 @@ std::string IpfsProxy()
         return WithPort(mapArgs["-ipfsproxy"]);
     if (mapArgs.count("-tor") && mapArgs["-tor"] != "0")
         return WithPort(mapArgs["-tor"]);
-    if (mapArgs.count("-proxy"))
-        return WithPort(mapArgs["-proxy"]);
+    if (mapArgs.count("-proxy") && !mapArgs["-proxy"].empty())
+    {
+        const std::string p = WithPort(mapArgs["-proxy"]);
+        return !p.empty() && GetArg("-socks", 5) == 4 ? "socks4a://" + p : p;
+    }
     if (GetBoolArg("-nativetor"))
         return "127.0.0.1:9089";
+    // Same rule as the bootstrap: -onlynet without ipv4/ipv6 is Tor-only, so fail closed.
+    if (mapMultiArgs.count("-onlynet") && !mapMultiArgs["-onlynet"].empty())
+    {
+        for (std::string n : mapMultiArgs["-onlynet"])
+        {
+            boost::to_lower(n);
+            if (n == "ipv4" || n == "ipv6")
+                return "";
+        }
+        return "refuse";
+    }
     return "";
 }
 

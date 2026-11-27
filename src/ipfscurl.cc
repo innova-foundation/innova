@@ -96,7 +96,7 @@ bool UrlIsLoopback(const std::string& url) {
   std::string h = url;
   const size_t scheme = h.find("://");
   if (scheme != std::string::npos) h = h.substr(scheme + 3);
-  h = h.substr(0, h.find('/'));
+  h = h.substr(0, h.find_first_of("/?#"));
   const size_t at = h.rfind('@');
   if (at != std::string::npos) h = h.substr(at + 1);
   if (!h.empty() && h[0] == '[') {
@@ -319,7 +319,11 @@ void TransportCurl::Perform(const std::string& url, std::iostream* response) {
   curl_easy_setopt(curl_, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)ResponseCap());
   /* Empty proxy also ignores *_proxy environment variables. */
   const bool fProxy = !o.proxy.empty() && !UrlIsLoopback(url);
-  const std::string proxy = fProxy ? "socks5h://" + o.proxy : "";
+  if (fProxy && o.proxy == "refuse")
+    throw std::runtime_error("Tor-only node has no proxy for a non-loopback IPFS endpoint");
+  const std::string proxy = !fProxy ? ""
+                            : o.proxy.find("://") != std::string::npos ? o.proxy
+                                                                     : "socks5h://" + o.proxy;
   curl_easy_setopt(curl_, CURLOPT_PROXY, proxy.c_str());
 
   curl_error_[0] = '\0';

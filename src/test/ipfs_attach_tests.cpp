@@ -407,6 +407,9 @@ BOOST_AUTO_TEST_CASE(loopback_detection)
     BOOST_CHECK(!UrlIsLoopback("http://127.0.0.1.evil.com:5001/"));
     BOOST_CHECK(!UrlIsLoopback("https://user@10.0.0.1/"));
     BOOST_CHECK(!UrlIsLoopback("http://[2001:db8::1]:5001/"));
+    BOOST_CHECK(!UrlIsLoopback("pin.example.com:5001#@127.0.0.1/api/v0/add"));
+    BOOST_CHECK(!UrlIsLoopback("http://pin.example.com?@localhost/api/v0"));
+    BOOST_CHECK(UrlIsLoopback("http://127.0.0.1:5001?x=1"));
 }
 
 BOOST_AUTO_TEST_CASE(mock_ipfs_upload_hides_filename)
@@ -533,6 +536,26 @@ BOOST_AUTO_TEST_CASE(proxy_follows_tor_settings)
     BOOST_CHECK_EQUAL(IpfsProxy(), "127.0.0.1:9050");
     mapArgs["-ipfsproxy"] = "0";
     BOOST_CHECK_EQUAL(IpfsProxy(), "");
+}
+
+BOOST_AUTO_TEST_CASE(proxy_fails_closed_when_tor_only)
+{
+    ArgGuard g;
+    const char* ks[] = {"-ipfsproxy", "-tor", "-proxy", "-nativetor", "-socks"};
+    for (int i = 0; i < 5; ++i)
+        g.Set(ks[i], "");
+    for (int i = 0; i < 5; ++i)
+        mapArgs.erase(ks[i]);
+    const std::vector<std::string> vSaved = mapMultiArgs["-onlynet"];
+    mapMultiArgs["-onlynet"] = std::vector<std::string>(1, "onion");
+    BOOST_CHECK_EQUAL(IpfsProxy(), "refuse");
+    mapMultiArgs["-onlynet"].push_back("IPv4");
+    BOOST_CHECK_EQUAL(IpfsProxy(), "");
+    mapMultiArgs["-onlynet"] = std::vector<std::string>(1, "tor");
+    mapArgs["-proxy"] = "10.0.0.1:1080";
+    mapArgs["-socks"] = "4";
+    BOOST_CHECK_EQUAL(IpfsProxy(), "socks4a://10.0.0.1:1080");
+    mapMultiArgs["-onlynet"] = vSaved;
 }
 
 BOOST_AUTO_TEST_CASE(download_refuses_record_above_max_file)
