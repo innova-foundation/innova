@@ -783,6 +783,8 @@ inline bool IsDAGWorkActiveAtHeight(int nHeight)
 {
     return FORK_HEIGHT_DAG_WORK != PRIVACY_VNEXT_HEIGHT_UNSET && nHeight >= FORK_HEIGHT_DAG_WORK;
 }
+// Equal-work tie from the work fork, shared by every tip and selected-parent rule.
+inline bool EqualWorkTieWins(const uint256& a, const uint256& b) { return a < b; }
 // Post-fork trust is DAG_WORK_BASE + blue work, above every legacy cumulative trust.
 inline uint256 GetDAGWorkBase() { uint256 n = 1; n <<= 200; return n; }
 #define DAG_WORK_BASE (GetDAGWorkBase())
