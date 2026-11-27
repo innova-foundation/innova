@@ -140,15 +140,21 @@ void Iv5HoldsWidget::onHold()
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    QString strReply, strError;
-    if (!Iv5Rpc::Call("z_holdiv5note", QStringList() << strNote << "true", strReply, strError))
-    {
-        m_status->setText(tr("z_holdiv5note refused: %1").arg(strError));
-        return;
-    }
-    m_noteEdit->clear();
-    m_status->setText(tr("Held %1.").arg(strNote));
-    refresh();
+    m_hold->setEnabled(false);
+    m_release->setEnabled(false);
+    Iv5Rpc::CallAsync(this, "z_holdiv5note", QStringList() << strNote << "true",
+        [this, strNote](const Iv5Rpc::CallReply& r) {
+            m_hold->setEnabled(true);
+            m_release->setEnabled(true);
+            if (!r.fOk)
+            {
+                m_status->setText(tr("z_holdiv5note refused: %1").arg(r.error));
+                return;
+            }
+            m_noteEdit->clear();
+            m_status->setText(tr("Held %1.").arg(strNote));
+            refresh();
+        });
 }
 
 void Iv5HoldsWidget::onRelease()
@@ -170,21 +176,27 @@ void Iv5HoldsWidget::onRelease()
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    QString strReply, strError;
-    if (!Iv5Rpc::Call("z_holdiv5note", QStringList() << strNote << "false", strReply, strError))
-    {
-        m_status->setText(tr("z_holdiv5note refused: %1").arg(strError));
-        return;
-    }
-    QString strWarning;
-    if (Iv5Rpc::ReadField(strReply, "warning", strWarning) && !strWarning.isEmpty())
-    {
-        m_status->setText(tr("Released %1. Warning: %2").arg(strNote, strWarning));
-        QMessageBox::warning(this, tr("Release note"), strWarning);
-    }
-    else
-    {
-        m_status->setText(tr("Released %1.").arg(strNote));
-    }
-    refresh();
+    m_hold->setEnabled(false);
+    m_release->setEnabled(false);
+    Iv5Rpc::CallAsync(this, "z_holdiv5note", QStringList() << strNote << "false",
+        [this, strNote](const Iv5Rpc::CallReply& r) {
+            m_hold->setEnabled(true);
+            m_release->setEnabled(true);
+            if (!r.fOk)
+            {
+                m_status->setText(tr("z_holdiv5note refused: %1").arg(r.error));
+                return;
+            }
+            QString strWarning;
+            if (Iv5Rpc::ReadField(r.result, "warning", strWarning) && !strWarning.isEmpty())
+            {
+                m_status->setText(tr("Released %1. Warning: %2").arg(strNote, strWarning));
+                QMessageBox::warning(this, tr("Release note"), strWarning);
+            }
+            else
+            {
+                m_status->setText(tr("Released %1.").arg(strNote));
+            }
+            refresh();
+        });
 }

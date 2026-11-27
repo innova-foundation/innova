@@ -418,13 +418,16 @@ void NullSendMixWidget::onReleaseNote()
     if (reply != QMessageBox::Yes)
         return;
 
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("z_holdiv5note", QStringList() << note << "false", result, error))
-        report(tr("z_holdiv5note %1 false failed").arg(note), error);
-    else
-        report(tr("z_holdiv5note %1 false").arg(note), result);
-    onRefreshNotes();
+    releaseNoteButton->setEnabled(false);
+    Iv5Rpc::CallAsync(this, "z_holdiv5note", QStringList() << note << "false",
+        [this, note](const Iv5Rpc::CallReply& r) {
+            releaseNoteButton->setEnabled(true);
+            if (!r.fOk)
+                report(tr("z_holdiv5note %1 false failed").arg(note), r.error);
+            else
+                report(tr("z_holdiv5note %1 false").arg(note), r.result);
+            onRefreshNotes();
+        });
 }
 
 void NullSendMixWidget::onJoin()
