@@ -7,7 +7,7 @@ Before F (stakers):
 - An epoch after F is certified once at least 2 note votes from different wallets are included. The staking guide published with this release covers install, sync, both options and troubleshooting.
 
 New:
-- IDNS naming (Phase A/B).
+- IDNS: private name records and a local resolver (loopback by default); commit-reveal registration activates at its own later height.
 - Nyx v2 messenger in the wallet, with file attachments stored on IPFS through an optional kubo node over its HTTP API, routed over Tor when the node is Tor-only. See `docs/ipfs.md`.
 
 Changes and fixes:
