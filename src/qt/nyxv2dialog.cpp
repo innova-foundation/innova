@@ -3,6 +3,7 @@
 #include "base58.h"
 #include "emojipicker.h"
 #include "guiutil.h"
+#include "init.h"
 #include "innovarpc.h"
 #include "ipfsattach.h"
 #include "nyxidentity.h"
@@ -1692,7 +1693,7 @@ bool NyxV2Dialog::transfer(const QString& label,
     dlg.setAutoReset(false);
     while (!fDone)
     {
-        if (dlg.wasCanceled() && !ctrl.cancel)
+        if ((dlg.wasCanceled() || ShutdownRequested() || fShutdown) && !ctrl.cancel)
         {
             ctrl.cancel = true;
             dlg.setLabelText(tr("Cancelling..."));

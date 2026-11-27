@@ -6,8 +6,11 @@
 #include "optionsmodel.h"
 #include "walletmodel.h"
 
+#include <memory>
+
 #include <QApplication>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QClipboard>
 #include <QDialogButtonBox>
 #include <QFont>
@@ -27,21 +30,8 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
-namespace
-{
-
-// Busy cursor for the synchronous calls (a rescan can take a while).
-class BusyCursor
-{
-public:
-    BusyCursor() { QApplication::setOverrideCursor(Qt::WaitCursor); }
-    ~BusyCursor() { QApplication::restoreOverrideCursor(); }
-};
-
-} // namespace
-
 Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
-    : QDialog(parent), m_model(0), m_state(0), m_phraseCoverage(0), m_status(0),
+    : QDialog(parent), m_busy(false), m_model(0), m_state(0), m_phraseCoverage(0), m_status(0),
       m_create(0), m_adopt(0), m_export(0), m_copy(0), m_exported(0), m_importHex(0),
       m_importCount(0), m_importRescan(0), m_import(0), m_vkAddress(0), m_vkExport(0),
       m_vkCopy(0), m_vkExported(0), m_vkImport(0), m_vkRescan(0), m_vkStartHeight(0),
@@ -211,6 +201,39 @@ Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
 Iv5SeedDialog::~Iv5SeedDialog()
 {
     wipe();
+}
+
+void Iv5SeedDialog::setBusy(bool fBusy)
+{
+    m_busy = fBusy;
+    if (fBusy)
+    {
+        m_disabled = Iv5Rpc::DisableControls(this);
+        setCursor(Qt::BusyCursor);
+    }
+    else
+    {
+        Iv5Rpc::RestoreControls(m_disabled);
+        m_disabled.clear();
+        unsetCursor();
+    }
+}
+
+void Iv5SeedDialog::reject()
+{
+    if (m_busy)
+        return;
+    QDialog::reject();
+}
+
+void Iv5SeedDialog::closeEvent(QCloseEvent* event)
+{
+    if (m_busy)
+    {
+        event->ignore();
+        return;
+    }
+    QDialog::closeEvent(event);
 }
 
 void Iv5SeedDialog::setModel(WalletModel* model)
@@ -426,7 +449,7 @@ void Iv5SeedDialog::importSeed()
     const bool fRescan = m_importRescan->isChecked();
     if (QMessageBox::question(this, tr("Import IV5 seed"),
             fRescan ? tr("Import this seed and rescan the chain? The rescan can take a while "
-                         "and the window will not respond until it finishes.")
+                         "but the window stays usable.")
                     : tr("Import this seed without a rescan? No notes appear until "
                          "z_rescaniv5 runs."),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
@@ -438,27 +461,29 @@ void Iv5SeedDialog::importSeed()
         m_status->setText(tr("The wallet stayed locked; nothing was imported."));
         return;
     }
-    QString strReply, strError;
-    bool fOk = false;
-    {
-        BusyCursor busy;
-        fOk = Iv5Rpc::Call("z_importiv5seed",
-                           QStringList() << strHex << QString::number(m_importCount->value())
-                                         << (fRescan ? "true" : "false"),
-                           strReply, strError);
-    }
-    if (!fOk)
-    {
-        m_status->setText(tr("z_importiv5seed refused: %1").arg(strError));
-        return;
-    }
-    wipe();
-    QString strNotes;
-    Iv5Rpc::ReadField(strReply, "notes", strNotes);
-    m_status->setText(fRescan
-        ? tr("Imported and rescanned; the wallet now records %1 note(s).").arg(strNotes)
-        : tr("Imported. Run a rescan (z_rescaniv5) before trusting the balance."));
-    refreshStatus();
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    setBusy(true);
+    m_status->setText(fRescan ? tr("Importing and rescanning; this can take a while.")
+                              : tr("Importing..."));
+    Iv5Rpc::CallLongAsync(this, "z_importiv5seed",
+        QStringList() << strHex << QString::number(m_importCount->value())
+                      << (fRescan ? "true" : "false"),
+        [this, unlock, fRescan](const Iv5Rpc::CallReply& r) {
+            setBusy(false);
+            if (!r.fOk)
+            {
+                m_status->setText(tr("z_importiv5seed refused: %1").arg(r.error));
+                return;
+            }
+            wipe();
+            QString strNotes;
+            Iv5Rpc::ReadField(r.result, "notes", strNotes);
+            m_status->setText(fRescan
+                ? tr("Imported and rescanned; the wallet now records %1 note(s).").arg(strNotes)
+                : tr("Imported. Run a rescan (z_rescaniv5) before trusting the balance."));
+            refreshStatus();
+        });
 }
 
 void Iv5SeedDialog::refreshViewingKeys()
@@ -542,27 +567,28 @@ void Iv5SeedDialog::importViewingKey()
         return;
     }
     const bool fRescan = m_vkRescan->isChecked();
-    QString strReply, strError;
-    bool fOk = false;
-    {
-        BusyCursor busy;
-        fOk = Iv5Rpc::Call("z_importiv5viewingkey",
-                           QStringList() << strKey << (fRescan ? "true" : "false")
-                                         << QString::number(m_vkStartHeight->value()),
-                           strReply, strError);
-    }
-    if (!fOk)
-    {
-        m_status->setText(tr("z_importiv5viewingkey refused: %1").arg(strError));
-        return;
-    }
-    m_vkImport->clear();
-    QString strNotes, strReceived;
-    Iv5Rpc::ReadField(strReply, "watch_notes", strNotes);
-    Iv5Rpc::ReadField(strReply, "received", strReceived);
-    m_status->setText(fRescan
-        ? tr("Viewing key imported and rescanned: %1 watch-only note(s), %2 INN received. "
-             "Watch-only notes are never spendable.").arg(strNotes, strReceived)
-        : tr("Viewing key imported. Nothing is shown until a rescan covers the blocks."));
-    refreshViewingKeys();
+    setBusy(true);
+    m_status->setText(fRescan ? tr("Importing the viewing key and rescanning; this can take "
+                                   "a while.")
+                              : tr("Importing the viewing key..."));
+    Iv5Rpc::CallLongAsync(this, "z_importiv5viewingkey",
+        QStringList() << strKey << (fRescan ? "true" : "false")
+                      << QString::number(m_vkStartHeight->value()),
+        [this, fRescan](const Iv5Rpc::CallReply& r) {
+            setBusy(false);
+            if (!r.fOk)
+            {
+                m_status->setText(tr("z_importiv5viewingkey refused: %1").arg(r.error));
+                return;
+            }
+            m_vkImport->clear();
+            QString strNotes, strReceived;
+            Iv5Rpc::ReadField(r.result, "watch_notes", strNotes);
+            Iv5Rpc::ReadField(r.result, "received", strReceived);
+            m_status->setText(fRescan
+                ? tr("Viewing key imported and rescanned: %1 watch-only note(s), %2 INN "
+                     "received. Watch-only notes are never spendable.").arg(strNotes, strReceived)
+                : tr("Viewing key imported. Nothing is shown until a rescan covers the blocks."));
+            refreshViewingKeys();
+        });
 }

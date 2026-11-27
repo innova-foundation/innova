@@ -1,5 +1,6 @@
 #include "recoveryphrasedialog.h"
 #include <QScopeGuard>
+#include <memory>
 
 #include "guiutil.h"
 #include "iv5rpcbridge.h"
@@ -7,6 +8,7 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QDialogButtonBox>
 #include <QFont>
 #include <QLabel>
@@ -17,7 +19,7 @@
 
 RecoveryPhraseDialog::RecoveryPhraseDialog(Mode mode, QWidget* parent)
     : QDialog(parent), m_mode(mode), m_model(0), m_warning(0), m_status(0),
-      m_words(0), m_action(0), m_copy(0), m_revealed(false)
+      m_words(0), m_action(0), m_copy(0), m_revealed(false), m_busy(false)
 {
     setWindowTitle(m_mode == ShowPhrase ? tr("Recovery phrase")
                                         : tr("Restore from a recovery phrase"));
@@ -81,6 +83,39 @@ RecoveryPhraseDialog::RecoveryPhraseDialog(Mode mode, QWidget* parent)
 RecoveryPhraseDialog::~RecoveryPhraseDialog()
 {
     wipe();
+}
+
+void RecoveryPhraseDialog::setBusy(bool fBusy)
+{
+    m_busy = fBusy;
+    if (fBusy)
+    {
+        m_disabled = Iv5Rpc::DisableControls(this);
+        setCursor(Qt::BusyCursor);
+    }
+    else
+    {
+        Iv5Rpc::RestoreControls(m_disabled);
+        m_disabled.clear();
+        unsetCursor();
+    }
+}
+
+void RecoveryPhraseDialog::reject()
+{
+    if (m_busy)
+        return;
+    QDialog::reject();
+}
+
+void RecoveryPhraseDialog::closeEvent(QCloseEvent* event)
+{
+    if (m_busy)
+    {
+        event->ignore();
+        return;
+    }
+    QDialog::closeEvent(event);
 }
 
 void RecoveryPhraseDialog::setModel(WalletModel* model)
@@ -205,28 +240,25 @@ void RecoveryPhraseDialog::restore()
         return;
     }
 
-    QString strReply;
-    QStringList params;
-    params << strPhrase;
-    if (!Iv5Rpc::Call("z_importphrase", params, strReply, strError))
-    {
-        m_status->setText(tr("The restore was refused: %1").arg(strError));
-        return;
-    }
-
-    // The import records the seed; the notes only appear once the chain has been read
-    // against it, so the rescan is part of the same action rather than a second thing to
-    // remember.
-    QString strScan;
-    if (!Iv5Rpc::Call("z_rescaniv5", QStringList(), strScan, strError))
-    {
-        m_status->setText(tr("The seed was restored, but the rescan failed to start: %1\n"
-                             "Run z_rescaniv5 before trusting the balance.").arg(strError));
-        return;
-    }
-
+    // z_importphrase rescans from max(scan gap, Boundary B); nothing shielded is below it.
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
     wipe();
-    m_action->setEnabled(false);
-    m_status->setText(tr("Restored. The chain is being read against this seed; the balance "
-                         "is not complete until that finishes."));
+    setBusy(true);
+    m_status->setText(tr("Restoring and rescanning the chain against this seed. This can "
+                         "take a while; the window stays usable."));
+    Iv5Rpc::CallLongAsync(this, "z_importphrase", QStringList() << strPhrase,
+        [this, unlock](const Iv5Rpc::CallReply& r) {
+            setBusy(false);
+            if (!r.fOk)
+            {
+                m_status->setText(tr("The restore was refused: %1").arg(r.error));
+                return;
+            }
+            m_action->setEnabled(false);
+            QString strNotes;
+            Iv5Rpc::ReadField(r.result, "notes_found", strNotes);
+            m_status->setText(tr("Restored and rescanned; the wallet now records %1 note(s).")
+                                  .arg(strNotes.isEmpty() ? tr("an unknown number of") : strNotes));
+        });
 }

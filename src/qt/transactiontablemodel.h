@@ -72,6 +72,9 @@ private:
     TransactionTablePriv *priv;
     bool fRefreshPending;
     bool fRetryScheduled;
+    int nRetryDelay;
+    qint64 nLastUpdate;
+    qint64 nPendingSince;
     QList<QPair<uint256, int> > vPending;
 
     void scheduleRetry();

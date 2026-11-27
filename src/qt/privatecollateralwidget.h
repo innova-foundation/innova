@@ -47,6 +47,7 @@ private:
     QTimer *progressTimer;
     int nLastAttestableNotes;
     bool fProgressPending;
+    bool fRunPending;
 
     QLineEdit *nodeEndpointEdit;
     QLineEdit *nodePayoutEdit;

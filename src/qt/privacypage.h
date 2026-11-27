@@ -1,7 +1,15 @@
 #ifndef PRIVACYPAGE_H
 #define PRIVACYPAGE_H
 
+#include <QList>
+#include <QPointer>
+#include <QStringList>
 #include <QWidget>
+
+#include <memory>
+
+#include "iv5rpcbridge.h"
+#include "walletmodel.h"
 
 class QLabel;
 class QLineEdit;
@@ -16,7 +24,6 @@ class FinalityStatusWidget;
 class Iv5HoldsWidget;
 class NullSendMixWidget;
 class PrivateCollateralWidget;
-class WalletModel;
 
 /** The v2008 privacy surface: what a transaction discloses, migration into the
  *  pool, NullSend mixing, private collateralnode registration, and finality status.
@@ -41,6 +48,33 @@ private slots:
     void onManageSeedClicked();
 
 private:
+    struct SendManyRun
+    {
+        std::shared_ptr<WalletModel::UnlockContext> unlock;
+        QStringList vAddresses;
+        QStringList vAmounts;
+        int nMask = -1;
+        int nSent = 0;
+        QStringList vTxids;
+        QString error;
+    };
+    struct MigrateRun
+    {
+        std::shared_ptr<WalletModel::UnlockContext> unlock;
+        int nCalls = 0;
+        double dShielded = 0.0;
+        int nSent = 0;
+        int nFreeSent = 0;
+        bool fComplete = false;
+        bool fDone = false;
+        Iv5Rpc::MigrateReport last;
+        QString error;
+    };
+
+    void beginOp();
+    void endOp();
+    void sendManyStep(std::shared_ptr<SendManyRun> run);
+    void migrateStep(std::shared_ptr<MigrateRun> run);
     void setupUI();
     void refreshBalances();
     QWidget* buildSendTab();
@@ -48,6 +82,8 @@ private:
     QWidget* buildAddressTab();
 
     WalletModel *model;
+    bool fOpInFlight;
+    QList<QPointer<QWidget> > opDisabled;
 
     QLabel *availabilityLabel;
     QLabel *labelPoolBalance;

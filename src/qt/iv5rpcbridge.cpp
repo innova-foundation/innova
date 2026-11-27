@@ -13,6 +13,12 @@
 #include "json/json_spirit_reader_template.h"
 
 #include <QObject>
+#include <QAbstractButton>
+#include <QAbstractSpinBox>
+#include <QComboBox>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QThreadPool>
 #include <string>
 #include <vector>
@@ -773,6 +779,34 @@ QString MixJob::StateName() const
         }
     }
     return QObject::tr("state %1").arg(strState);
+}
+
+QList<QPointer<QWidget> > DisableControls(QWidget* root)
+{
+    QList<QPointer<QWidget> > out;
+    if (root == 0)
+        return out;
+    const QList<QWidget*> all = root->findChildren<QWidget*>();
+    for (QWidget* w : all)
+    {
+        if (!w->isEnabled())
+            continue;
+        if (qobject_cast<QAbstractButton*>(w) || qobject_cast<QLineEdit*>(w) ||
+            qobject_cast<QPlainTextEdit*>(w) || qobject_cast<QTextEdit*>(w) ||
+            qobject_cast<QAbstractSpinBox*>(w) || qobject_cast<QComboBox*>(w))
+        {
+            w->setEnabled(false);
+            out << QPointer<QWidget>(w);
+        }
+    }
+    return out;
+}
+
+void RestoreControls(const QList<QPointer<QWidget> >& controls)
+{
+    for (const QPointer<QWidget>& w : controls)
+        if (w)
+            w->setEnabled(true);
 }
 
 QThreadPool* Pool()

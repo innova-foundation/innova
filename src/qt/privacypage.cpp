@@ -15,8 +15,9 @@
 #include "wallet.h"
 #include "walletmodel.h"
 
+#include <memory>
+
 #include <QApplication>
-#include <QEventLoop>
 #include <QPointer>
 #include <QTimer>
 #include <QClipboard>
@@ -56,9 +57,32 @@ QWidget* ScrollableTab(QWidget* content)
 
 PrivacyPage::PrivacyPage(QWidget *parent) :
     QWidget(parent),
-    model(0)
+    model(0),
+    fOpInFlight(false)
 {
     setupUI();
+}
+
+// One send or migration at a time: each spends notes or coins the next would also pick.
+void PrivacyPage::beginOp()
+{
+    fOpInFlight = true;
+    QList<QWidget*> controls;
+    controls << sendButton << sendManyButton << migrateAllButton << migrateButton
+             << migrateSimpleRadio << migrateAdvancedRadio;
+    for (QWidget* w : controls)
+        if (w && w->isEnabled())
+        {
+            w->setEnabled(false);
+            opDisabled << QPointer<QWidget>(w);
+        }
+}
+
+void PrivacyPage::endOp()
+{
+    fOpInFlight = false;
+    Iv5Rpc::RestoreControls(opDisabled);
+    opDisabled.clear();
 }
 
 void PrivacyPage::setupUI()
@@ -472,42 +496,43 @@ void PrivacyPage::onSendClicked()
     if (reply != QMessageBox::Yes)
         return;
 
-    if (model == 0)
+    if (model == 0 || fOpInFlight)
         return;
     WalletModel::UnlockContext ctx(model->requestUnlock());
     if (!ctx.isValid())
         return;
-
-    statusLabel->setText(tr("Building the payment..."));
-    sendButton->setEnabled(false);
-    QApplication::processEvents();
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
 
     QStringList params;
     params << to << amount << QString::number(nMask);
     // The receiver-disclosure warning was shown and confirmed above; say so to the RPC.
     if (Iv5Rpc::MaskDisclosesReceiver(nMask))
         params << "false" << "true";
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("z_iv5transfer", params, result, error))
-    {
-        sendButton->setEnabled(true);
-        statusLabel->setText(tr("Payment refused"));
-        QMessageBox::warning(this, tr("Send"), error);
-        return;
-    }
-    sendButton->setEnabled(true);
 
-    QString txid;
-    if (!Iv5Rpc::ReadField(result, "txid", txid))
-        txid = tr("(the node did not return a txid)");
-    statusLabel->setText(tr("Sent: %1").arg(txid));
-    sendAmountEdit->clear();
-    refreshBalances();
-    QMessageBox box(QMessageBox::Information, tr("Send"),
-                    tr("Payment sent.\n\nTransaction ID: %1").arg(txid), QMessageBox::Ok, this);
-    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
-    box.exec();
+    beginOp();
+    statusLabel->setText(tr("Building the payment..."));
+    Iv5Rpc::CallAsync(this, "z_iv5transfer", params,
+        [this, unlock](const Iv5Rpc::CallReply& r) {
+            endOp();
+            if (!r.fOk)
+            {
+                statusLabel->setText(tr("Payment refused"));
+                QMessageBox::warning(this, tr("Send"), r.error);
+                return;
+            }
+            QString txid;
+            if (!Iv5Rpc::ReadField(r.result, "txid", txid))
+                txid = tr("(the node did not return a txid)");
+            statusLabel->setText(tr("Sent: %1").arg(txid));
+            sendAmountEdit->clear();
+            refreshBalances();
+            QMessageBox box(QMessageBox::Information, tr("Send"),
+                            tr("Payment sent.\n\nTransaction ID: %1").arg(txid),
+                            QMessageBox::Ok, this);
+            box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+            box.exec();
+        });
 }
 
 void PrivacyPage::onSendManyClicked()
@@ -582,62 +607,70 @@ void PrivacyPage::onSendManyClicked()
     if (reply != QMessageBox::Yes)
         return;
 
+    if (fOpInFlight)
+        return;
     WalletModel::UnlockContext ctx(model->requestUnlock());
     if (!ctx.isValid())
         return;
 
-    sendManyButton->setEnabled(false);
-    sendButton->setEnabled(false);
+    std::shared_ptr<SendManyRun> run = std::make_shared<SendManyRun>();
+    run->unlock = std::make_shared<WalletModel::UnlockContext>(ctx);
+    run->vAddresses = vAddresses;
+    run->vAmounts = vAmounts;
+    run->nMask = nMask;
+    beginOp();
+    sendManyStep(run);
+}
 
-    int nSent = 0;
-    QString error;
-    QStringList vTxids;
-    for (int i = 0; i < vAddresses.size(); ++i)
+void PrivacyPage::sendManyStep(std::shared_ptr<SendManyRun> run)
+{
+    const int i = run->nSent;
+    if (i >= run->vAddresses.size() || !run->error.isEmpty())
     {
-        statusLabel->setText(tr("Sending payment %1 of %2...")
-                                 .arg(i + 1).arg(vAddresses.size()));
-        QApplication::processEvents();
-
-        QStringList params;
-        params << vAddresses.at(i) << vAmounts.at(i);
-        if (nMask >= 0)
+        endOp();
+        refreshBalances();
+        if (run->error.isEmpty())
         {
-            params << QString::number(nMask);
-            if (Iv5Rpc::MaskDisclosesReceiver(nMask))
-                params << "false" << "true";
+            statusLabel->setText(tr("Sent"));
+            sendManyEdit->clear();
+            QMessageBox::information(this, tr("Pay several recipients"),
+                tr("Sent %1 payment(s).\n\n%2").arg(run->nSent).arg(run->vTxids.join("\n")));
         }
-
-        QString result;
-        if (!Iv5Rpc::Call("z_iv5transfer", params, result, error))
+        else
         {
-            error = tr("payment %1 to %2 was refused: %3")
-                        .arg(i + 1).arg(vAddresses.at(i)).arg(error);
-            break;
+            statusLabel->setText(tr("Stopped after %1").arg(run->nSent));
+            QMessageBox::warning(this, tr("Pay several recipients"),
+                tr("Sent %1 of %2, then stopped.\n\n%3\n\n%4")
+                    .arg(run->nSent).arg(run->vAddresses.size()).arg(run->error)
+                    .arg(run->vTxids.join("\n")));
         }
-        QString txid;
-        if (Iv5Rpc::ReadField(result, "txid", txid))
-            vTxids << txid.left(16);
-        ++nSent;
+        return;
     }
 
-    sendManyButton->setEnabled(true);
-    sendButton->setEnabled(true);
-    refreshBalances();
-
-    if (error.isEmpty())
+    statusLabel->setText(tr("Sending payment %1 of %2...").arg(i + 1).arg(run->vAddresses.size()));
+    QStringList params;
+    params << run->vAddresses.at(i) << run->vAmounts.at(i);
+    if (run->nMask >= 0)
     {
-        statusLabel->setText(tr("Sent"));
-        sendManyEdit->clear();
-        QMessageBox::information(this, tr("Pay several recipients"),
-            tr("Sent %1 payment(s).\n\n%2").arg(nSent).arg(vTxids.join("\n")));
+        params << QString::number(run->nMask);
+        if (Iv5Rpc::MaskDisclosesReceiver(run->nMask))
+            params << "false" << "true";
     }
-    else
-    {
-        statusLabel->setText(tr("Stopped after %1").arg(nSent));
-        QMessageBox::warning(this, tr("Pay several recipients"),
-            tr("Sent %1 of %2, then stopped.\n\n%3\n\n%4")
-                .arg(nSent).arg(vAddresses.size()).arg(error).arg(vTxids.join("\n")));
-    }
+    Iv5Rpc::CallAsync(this, "z_iv5transfer", params, [this, run, i](const Iv5Rpc::CallReply& r) {
+        if (!r.fOk)
+        {
+            run->error = tr("payment %1 to %2 was refused: %3")
+                             .arg(i + 1).arg(run->vAddresses.at(i)).arg(r.error);
+        }
+        else
+        {
+            QString txid;
+            if (Iv5Rpc::ReadField(r.result, "txid", txid))
+                run->vTxids << txid.left(16);
+            ++run->nSent;
+        }
+        sendManyStep(run);
+    });
 }
 
 void PrivacyPage::onMigrateModeChanged()
@@ -760,95 +793,101 @@ void PrivacyPage::onMigrateAllClicked()
         }
     }
 
+    if (fOpInFlight)
+        return;
     // z_migratetopool sweeps one address per transaction and skips addresses below the
     // fee; its bound is per call, so keep calling while it reports more work.
-    migrateAllButton->setEnabled(false);
-    migrateSimpleRadio->setEnabled(false);
-    migrateAdvancedRadio->setEnabled(false);
+    std::shared_ptr<MigrateRun> run = std::make_shared<MigrateRun>();
+    run->unlock = std::make_shared<WalletModel::UnlockContext>(ctx);
+    beginOp();
     migrateAllProgress->setRange(0, 0);
     migrateAllProgress->setFormat(tr("Starting..."));
     migrateAllProgress->setVisible(true);
+    migrateStep(run);
+}
 
+void PrivacyPage::migrateStep(std::shared_ptr<MigrateRun> run)
+{
     const int nMaxCalls = 100;
-    double dShielded = 0.0;
-    int nSent = 0;
-    int nFreeSent = 0;
-    bool fComplete = false;
-    Iv5Rpc::MigrateReport last;
-    QString error;
-
-    for (int nCall = 0; nCall < nMaxCalls; ++nCall)
+    if (!run->fDone && run->nCalls < nMaxCalls)
     {
-        statusLabel->setText(tr("Migrating, %1 sent so far...").arg(nSent));
-        QApplication::processEvents();
+        ++run->nCalls;
+        statusLabel->setText(tr("Migrating, %1 sent so far...").arg(run->nSent));
+        Iv5Rpc::CallAsync(this, "z_migratetopool", QStringList(),
+            [this, run](const Iv5Rpc::CallReply& r) {
+                if (!r.fOk)
+                {
+                    run->error = r.error;
+                    run->fDone = true;
+                    migrateStep(run);
+                    return;
+                }
+                Iv5Rpc::MigrateReport report;
+                if (!Iv5Rpc::ParseMigrateReport(r.result, report))
+                {
+                    run->error = tr("z_migratetopool returned an unreadable reply");
+                    run->fDone = true;
+                    migrateStep(run);
+                    return;
+                }
+                run->dShielded += report.dShielded;
+                run->nSent += report.nSent;
+                run->fComplete = report.fComplete;
+                run->last = report;
+                run->nFreeSent += report.nFreeSent;
+                migrateAllSummary->setText(tr("Sent %1 transaction(s) (%2 free), %3 moved.")
+                                               .arg(run->nSent).arg(run->nFreeSent)
+                                               .arg(run->dShielded, 0, 'f', 8));
 
-        QString result;
-        if (!Iv5Rpc::Call("z_migratetopool", QStringList(), result, error))
-            break;
+                // One transaction per remaining address is a lower bound; large addresses take more.
+                QString remaining;
+                const int nRemaining = Iv5Rpc::ReadField(r.result, "addresses_remaining", remaining)
+                                           ? qMax(0, remaining.toInt()) : 0;
+                const int nTotal = qMax(1, run->nSent + nRemaining);
+                migrateAllProgress->setRange(0, nTotal);
+                migrateAllProgress->setValue(qMin(run->nSent, nTotal));
+                migrateAllProgress->setFormat(tr("%1 of %2 transactions").arg(run->nSent).arg(nTotal));
 
-        Iv5Rpc::MigrateReport report;
-        if (!Iv5Rpc::ParseMigrateReport(result, report))
-        {
-            error = tr("z_migratetopool returned an unreadable reply");
-            break;
-        }
-        dShielded += report.dShielded;
-        nSent += report.nSent;
-        fComplete = report.fComplete;
-        last = report;
-
-        nFreeSent += report.nFreeSent;
-        migrateAllSummary->setText(tr("Sent %1 transaction(s) (%2 free), %3 moved.")
-                                       .arg(nSent).arg(nFreeSent).arg(dShielded, 0, 'f', 8));
-
-        // One transaction per remaining address is a lower bound; large addresses take more.
-        QString remaining;
-        const int nRemaining = Iv5Rpc::ReadField(result, "addresses_remaining", remaining)
-                                   ? qMax(0, remaining.toInt()) : 0;
-        const int nTotal = qMax(1, nSent + nRemaining);
-        migrateAllProgress->setRange(0, nTotal);
-        migrateAllProgress->setValue(qMin(nSent, nTotal));
-        migrateAllProgress->setFormat(tr("%1 of %2 transactions").arg(nSent).arg(nTotal));
-
-        if (!report.fMore)
-            break;
-        // Free sends are paced to the relay limit; wait out the reported delay.
-        if (report.nSent == 0 && report.nFreeRetryAfter > 0)
-        {
-            statusLabel->setText(tr("Waiting %1 s for the free migration relay limit...")
-                                     .arg(report.nFreeRetryAfter));
-            QPointer<PrivacyPage> self(this);
-            QEventLoop wait;
-            QTimer::singleShot(report.nFreeRetryAfter * 1000, &wait, SLOT(quit()));
-            connect(this, SIGNAL(destroyed()), &wait, SLOT(quit()));
-            wait.exec();
-            if (!self)
-                return;
-        }
+                if (!report.fMore)
+                {
+                    run->fDone = true;
+                    migrateStep(run);
+                    return;
+                }
+                // Free sends are paced to the relay limit; wait out the reported delay.
+                if (report.nSent == 0 && report.nFreeRetryAfter > 0)
+                {
+                    statusLabel->setText(tr("Waiting %1 s for the free migration relay limit...")
+                                             .arg(report.nFreeRetryAfter));
+                    QTimer::singleShot(report.nFreeRetryAfter * 1000, this,
+                                       [this, run]() { migrateStep(run); });
+                    return;
+                }
+                migrateStep(run);
+            });
+        return;
     }
 
-    migrateAllButton->setEnabled(true);
+    endOp();
     migrateAllProgress->setVisible(false);
-    migrateSimpleRadio->setEnabled(true);
-    migrateAdvancedRadio->setEnabled(true);
     refreshBalances();
 
     const QString moved = tr("Moved %1 into the pool across %2 transaction(s), %3 of them "
                              "free.")
-                              .arg(dShielded, 0, 'f', 8).arg(nSent).arg(nFreeSent);
+                              .arg(run->dShielded, 0, 'f', 8).arg(run->nSent).arg(run->nFreeSent);
     migrateAllSummary->setText(moved);
 
-    if (!error.isEmpty())
+    if (!run->error.isEmpty())
     {
-        statusLabel->setText(nSent > 0 ? tr("Migration stopped") : tr("Migration refused"));
+        statusLabel->setText(run->nSent > 0 ? tr("Migration stopped") : tr("Migration refused"));
         QMessageBox::warning(this, tr("Migrate everything"),
-                             tr("%1\n\nThen it stopped: %2").arg(moved).arg(error));
+                             tr("%1\n\nThen it stopped: %2").arg(moved).arg(run->error));
         return;
     }
 
-    const QString leftovers = DescribeMigrateLeftovers(last);
-    statusLabel->setText(fComplete ? tr("Migrated") : tr("Migration incomplete"));
-    if (fComplete && leftovers.isEmpty())
+    const QString leftovers = DescribeMigrateLeftovers(run->last);
+    statusLabel->setText(run->fComplete ? tr("Migrated") : tr("Migration incomplete"));
+    if (run->fComplete && leftovers.isEmpty())
     {
         QMessageBox::information(this, tr("Migrate everything"),
             tr("%1\n\nNothing transparent is left.").arg(moved));
@@ -875,7 +914,7 @@ void PrivacyPage::onMigrateClicked()
     if (reply != QMessageBox::Yes)
         return;
 
-    if (model == 0)
+    if (model == 0 || fOpInFlight)
         return;
     WalletModel::UnlockContext ctx(model->requestUnlock());
     if (!ctx.isValid())
@@ -891,29 +930,30 @@ void PrivacyPage::onMigrateClicked()
     if (!maxInputs.isEmpty())
         params << maxInputs;
 
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    beginOp();
     statusLabel->setText(tr("Migrating..."));
-    QApplication::processEvents();
-
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("z_shieldall", params, result, error))
-    {
-        statusLabel->setText(tr("Migration refused"));
-        QMessageBox::warning(this, tr("Migrate to the pool"), error);
-        return;
-    }
-
-    statusLabel->setText(tr("Migrated"));
-    refreshBalances();
-    QString txid, shielded, inputs;
-    Iv5Rpc::ReadField(result, "txid", txid);
-    Iv5Rpc::ReadField(result, "shielded", shielded);
-    Iv5Rpc::ReadField(result, "inputs", inputs);
-    QMessageBox box(QMessageBox::Information, tr("Migrate to the pool"),
-                    tr("Moved %1 INN from %2 output(s) into the pool.\n\nTransaction ID: %3")
-                        .arg(shielded).arg(inputs).arg(txid), QMessageBox::Ok, this);
-    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
-    box.exec();
+    Iv5Rpc::CallAsync(this, "z_shieldall", params, [this, unlock](const Iv5Rpc::CallReply& r) {
+        endOp();
+        if (!r.fOk)
+        {
+            statusLabel->setText(tr("Migration refused"));
+            QMessageBox::warning(this, tr("Migrate to the pool"), r.error);
+            return;
+        }
+        statusLabel->setText(tr("Migrated"));
+        refreshBalances();
+        QString txid, shielded, inputs;
+        Iv5Rpc::ReadField(r.result, "txid", txid);
+        Iv5Rpc::ReadField(r.result, "shielded", shielded);
+        Iv5Rpc::ReadField(r.result, "inputs", inputs);
+        QMessageBox box(QMessageBox::Information, tr("Migrate to the pool"),
+                        tr("Moved %1 INN from %2 output(s) into the pool.\n\nTransaction ID: %3")
+                            .arg(shielded).arg(inputs).arg(txid), QMessageBox::Ok, this);
+        box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        box.exec();
+    });
 }
 
 void PrivacyPage::onNewAddressClicked()

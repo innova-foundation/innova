@@ -2,6 +2,8 @@
 #define RECOVERYPHRASEDIALOG_H
 
 #include <QDialog>
+#include <QList>
+#include <QPointer>
 
 class WalletModel;
 
@@ -25,6 +27,12 @@ public:
 
     void setModel(WalletModel* model);
 
+public slots:
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
 private slots:
     void reveal();
     void restore();
@@ -33,6 +41,7 @@ private slots:
 private:
     void wipe();
     bool requireUnlocked(QString& errorOut);
+    void setBusy(bool fBusy);
 
     Mode m_mode;
     WalletModel* m_model;
@@ -42,6 +51,8 @@ private:
     QPushButton* m_action;
     QPushButton* m_copy;
     bool m_revealed;
+    bool m_busy;
+    QList<QPointer<QWidget> > m_disabled;
 };
 
 #endif // RECOVERYPHRASEDIALOG_H

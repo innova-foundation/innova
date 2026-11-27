@@ -13,6 +13,8 @@
 #include "ui_interface.h"
 #include "iv5rpcbridge.h"
 
+#include <memory>
+
 #include <boost/filesystem.hpp>
 
 #include <QSortFilterProxyModel>
@@ -21,6 +23,7 @@
 #include <QScrollBar>
 #include <QFileDialog>
 #include <QTimer>
+#include <QPointer>
 #include <QClipboard>
 #include <QPushButton>
 #include <QInputDialog>
@@ -449,13 +452,23 @@ void ManageNamesPage::on_submitNameButton_clicked()
         params << name;
         if (txType == "name_reveal")
             params << QString::fromStdString(stringFromVch(vchValue)) << QString::number(days);
-        QString result, error;
-        if (!Iv5Rpc::Call(txType, params, result, error))
-        {
-            QMessageBox::warning(this, tr("Name operation failed"), error);
-            return;
-        }
-        QMessageBox::information(this, txType, result);
+        std::shared_ptr<WalletModel::UnlockContext> unlock =
+            std::make_shared<WalletModel::UnlockContext>(ctx);
+        QPointer<QWidget> button = qobject_cast<QWidget*>(sender());
+        if (button)
+            button->setEnabled(false);
+        Iv5Rpc::RunAsyncOn(Iv5Rpc::ProvePool(), this, [txType, params]() {
+            Iv5Rpc::CallReply r;
+            r.fOk = Iv5Rpc::Call(txType, params, r.result, r.error);
+            return r;
+        }, [this, txType, unlock, button](const Iv5Rpc::CallReply& r) {
+            if (button)
+                button->setEnabled(true);
+            if (!r.fOk)
+                QMessageBox::warning(this, tr("Name operation failed"), r.error);
+            else
+                QMessageBox::information(this, txType, r.result);
+        });
         return;
     }
 

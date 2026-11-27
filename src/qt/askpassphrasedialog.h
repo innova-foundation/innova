@@ -28,6 +28,7 @@ public:
     ~AskPassphraseDialog();
 
     void accept();
+    void reject();
 
     void setModel(WalletModel *model);
 
@@ -36,6 +37,7 @@ private:
     Mode mode;
     WalletModel *model;
     bool fCapsLock;
+    bool fBusy;
 
 private slots:
     void textChanged();
