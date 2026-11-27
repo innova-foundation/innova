@@ -589,7 +589,7 @@ CBlockIndex* CDAGManager::SelectBestDAGTip() const
         {
             if (IsDAGWorkActiveAtHeight(pindex->nHeight) &&
                 IsDAGWorkActiveAtHeight(pBest->nHeight))
-                fBetter = hashTip < pBest->GetBlockHash();
+                fBetter = EqualWorkTieWins(hashTip, pBest->GetBlockHash());
             else if (pindex->nHeight >= FORK_HEIGHT_EPOCH_STATE_V3 &&
                 pBest->nHeight >= FORK_HEIGHT_EPOCH_STATE_V3)
             {
@@ -4436,7 +4436,7 @@ uint256 CDAGManager::GetDAGWorkSelectedParent(
         else if (dit != mapDAGData.end() && dit->second.nDAGScore != 0)
             nScore = dit->second.nDAGScore;
         if (hashBest == 0 || nScore > nBestScore ||
-            (nScore == nBestScore && vParents[i] < hashBest))
+            (nScore == nBestScore && EqualWorkTieWins(vParents[i], hashBest)))
         {
             hashBest = vParents[i];
             nBestScore = nScore;

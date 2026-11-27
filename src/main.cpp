@@ -19608,7 +19608,7 @@ bool BeatsBestTip(const CBlockIndex* pindex)
         return pindex->nChainTrust > nBestChainTrust;
     return IsDAGWorkActiveAtHeight(pindex->nHeight) &&
            IsDAGWorkActiveAtHeight(pindexBest->nHeight) &&
-           pindex->GetBlockHash() < pindexBest->GetBlockHash();
+           EqualWorkTieWins(pindex->GetBlockHash(), pindexBest->GetBlockHash());
 }
 
 // Tip order: trust, then lower hash when both are post-fork, else height then hash.
@@ -19619,7 +19619,7 @@ bool BetterTip(const CBlockIndex* a, const CBlockIndex* b)
     if (!(IsDAGWorkActiveAtHeight(a->nHeight) && IsDAGWorkActiveAtHeight(b->nHeight)) &&
         a->nHeight != b->nHeight)
         return a->nHeight > b->nHeight;
-    return a->GetBlockHash() < b->GetBlockHash();
+    return EqualWorkTieWins(a->GetBlockHash(), b->GetBlockHash());
 }
 
 bool CBlockIndex::IsSuperMajority(int minVersion, const CBlockIndex* pstart, unsigned int nRequired, unsigned int nToCheck)
