@@ -23188,7 +23188,20 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             LOCK(cs_main);
             if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
             {
-                std::vector<uint256> vTips = g_dagManager.GetDAGTips();
+                // Valid tips within the merge window, highest first, capped at what a peer accepts.
+                std::vector<std::pair<int, uint256> > vByHeight;
+                for (const uint256& hashTip : g_dagManager.GetDAGTips())
+                {
+                    std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashTip);
+                    if (mi == mapBlockIndex.end() || !mi->second || mi->second->IsInvalid() ||
+                        mi->second->nHeight + DAG_MERGE_DEPTH < nBestHeight)
+                        continue;
+                    vByHeight.push_back(std::make_pair(mi->second->nHeight, hashTip));
+                }
+                std::sort(vByHeight.rbegin(), vByHeight.rend());
+                std::vector<uint256> vTips;
+                for (size_t i = 0; i < vByHeight.size() && i < (size_t)(MAX_DAG_PARENTS * 3); i++)
+                    vTips.push_back(vByHeight[i].second);
                 pfrom->PushMessage("dagtips", vTips);
             }
         }
@@ -23197,18 +23210,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             std::vector<uint256> vTips;
             vRecv >> vTips;
 
+            // Older peers reply uncapped: the excess is ignored, not penalised.
             if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 3))
+                vTips.resize(MAX_DAG_PARENTS * 3);
+            LOCK(cs_main);
+            for (const uint256& hashTip : vTips)
             {
-                pfrom->Misbehaving(20, "dagtips message too large");
-            }
-            else
-            {
-                LOCK(cs_main);
-                for (const uint256& hashTip : vTips)
-                {
-                    if (!mapBlockIndex.count(hashTip))
-                        pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
-                }
+                if (!mapBlockIndex.count(hashTip) && !mapOrphanBlocks.count(hashTip))
+                    pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
             }
         }
 
@@ -23571,6 +23580,16 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         }
     }
 
+
+    // A competing leaf is announced once; a node that missed it never gets it from header
+    // sync, and fork choice then runs on a different leaf set. Ask each peer for its tips.
+    if (pto->fSuccessfullyConnected && !fImporting && !fReindex && pindexBest &&
+        pindexBest->nHeight >= FORK_HEIGHT_DAG && !IsInitialBlockDownload() &&
+        GetTime() - pto->nLastDAGTipsAsk >= DAG_TIPS_ASK_INTERVAL)
+    {
+        pto->nLastDAGTipsAsk = GetTime();
+        pto->PushMessage("getdagtips");
+    }
 
     //
     // getblocks: handled OUTSIDE cs_main to prevent IBD stall when GUI
