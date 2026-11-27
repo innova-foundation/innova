@@ -71,7 +71,7 @@ public:
     /* Query entire wallet anew from core.
      */
     // False when the core held a lock; the model retries.
-    bool refreshWallet()
+    bool refreshWallet(QList<TransactionRecord>& out)
     {
         OutputDebugStringF("refreshWallet\n");
         {
@@ -79,11 +79,11 @@ public:
             if (!lockMain) return false;
             TRY_LOCK(wallet->cs_wallet, lockWallet);
             if (!lockWallet) return false;
-            cachedWallet.clear();
+            out.clear();
             for(std::map<uint256, CWalletTx>::iterator it = wallet->mapWallet.begin(); it != wallet->mapWallet.end(); ++it)
             {
                 if(TransactionRecord::showTransaction(it->second))
-                    cachedWallet.append(TransactionRecord::decomposeTransaction(wallet, it->second));
+                    out.append(TransactionRecord::decomposeTransaction(wallet, it->second));
             }
         }
         return true;
@@ -245,11 +245,13 @@ TransactionTableModel::TransactionTableModel(CWallet* wallet, WalletModel *paren
         walletModel(parent),
         priv(new TransactionTablePriv(wallet, this)),
         fRefreshPending(false),
-        fRetryScheduled(false)
+        fRetryScheduled(false),
+        nRetryDelay(250),
+        nLastUpdate(0)
 {
     columns << QString() << tr("Date") << tr("Type") << tr("Address") << tr("Narration") << tr("Amount") << tr("Finality");
 
-    fRefreshPending = !priv->refreshWallet();
+    fRefreshPending = !priv->refreshWallet(priv->cachedWallet);
     if (fRefreshPending)
         scheduleRetry();
 
@@ -269,6 +271,7 @@ void TransactionTableModel::updateTransaction(const QString &hash, int status)
     // Queued updates go first so they apply in order.
     if (fRefreshPending || !vPending.isEmpty() || !priv->updateWallet(updated, status))
     {
+        nLastUpdate = QDateTime::currentMSecsSinceEpoch();
         vPending.append(qMakePair(updated, status));
         // A long lock hold (rescan) queues many; one reset is cheaper than many inserts.
         if (vPending.size() > 256)
@@ -285,7 +288,7 @@ void TransactionTableModel::scheduleRetry()
     if (fRetryScheduled)
         return;
     fRetryScheduled = true;
-    QTimer::singleShot(250, this, SLOT(retryPending()));
+    QTimer::singleShot(nRetryDelay, this, SLOT(retryPending()));
 }
 
 // Updates that met a busy cs_main or cs_wallet are applied later, not dropped.
@@ -294,14 +297,20 @@ void TransactionTableModel::retryPending()
     fRetryScheduled = false;
     if (fRefreshPending)
     {
-        beginResetModel();
-        fRefreshPending = !priv->refreshWallet();
-        endResetModel();
-        if (fRefreshPending)
+        // Rebuild once the burst has gone quiet, not on every retry while it lasts.
+        QList<TransactionRecord> vRecords;
+        if (QDateTime::currentMSecsSinceEpoch() - nLastUpdate < 1000 ||
+            !priv->refreshWallet(vRecords))
         {
+            nRetryDelay = qMin(nRetryDelay * 2, 4000);
             scheduleRetry();
             return;
         }
+        beginResetModel();
+        priv->cachedWallet.swap(vRecords);
+        endResetModel();
+        fRefreshPending = false;
+        nRetryDelay = 250;
         vPending.clear();
         return;
     }
@@ -312,10 +321,12 @@ void TransactionTableModel::retryPending()
         if (!priv->updateWallet(vRetry[i].first, vRetry[i].second))
         {
             vPending += vRetry.mid(i);
+            nRetryDelay = qMin(nRetryDelay * 2, 4000);
             scheduleRetry();
             return;
         }
     }
+    nRetryDelay = 250;
 }
 
 void TransactionTableModel::updateConfirmations()
