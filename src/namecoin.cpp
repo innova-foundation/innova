@@ -150,6 +150,31 @@ int64_t NameBlocksToSeconds(int64_t nFromHeight, int64_t nToHeight)
 }
 
 // Calculate at which block will expire.
+bool TrimNameHistory(CNameRecord& nameRec)
+{
+    if (nameRec.vtxPos.size() <= NAMEINDEX_CHAIN_SIZE)
+        return true;
+    // Cut at the newest registration at or before the excess, so the front stays a
+    // name_new and the one preceding the tail registration survives for disconnect.
+    const int d = nameRec.vtxPos.size() - NAMEINDEX_CHAIN_SIZE;
+    int k = 0;
+    for (int i = d; i > 0; --i)
+    {
+        if (nameRec.vtxPos[i].op == OP_NAME_NEW)
+        {
+            k = i;
+            break;
+        }
+    }
+    if (k == 0)
+        return true;
+    if (nameRec.nLastActiveChainIndex < k)
+        return false;
+    nameRec.vtxPos.erase(nameRec.vtxPos.begin(), nameRec.vtxPos.begin() + k);
+    nameRec.nLastActiveChainIndex -= k;
+    return true;
+}
+
 bool CalculateExpiresAt(CNameRecord& nameRec)
 {
     if (nameRec.deleted())
@@ -927,7 +952,10 @@ bool CNameDB::ScanNames(
         if (ret == DB_NOTFOUND)
             break;
         else if (ret != 0)
+        {
+            pcursor->close();
             return false;
+        }
 
         // Unserialize
         string strType;
@@ -1049,6 +1077,8 @@ bool CNamecoinHooks::CheckNameTxShape(const CTransaction& tx, int nMinedHeight,
     return true;
 }
 
+bool CheckNameTxPos(const vector<CNameIndex> &vtxPos, const CDiskTxPos& txPos);
+
 // Relay/production policy: from F a name_new must reveal a matured commit.
 bool CNamecoinHooks::CheckNameTxInputs(const CTransaction& tx,
                                        const vector<CTxOut>& vPrevOut,
@@ -1067,6 +1097,11 @@ bool CNamecoinHooks::CheckNameTxInputs(const CTransaction& tx,
         strReason = "multiple name inputs";
         return false;
     }
+    if (vPrevPos.size() != vPrevOut.size())
+    {
+        strReason = "input positions are incomplete";
+        return false;
+    }
     if (nti.op != OP_NAME_NEW)
     {
         if (fFound && prev.op == OP_NAME_COMMIT)
@@ -1074,15 +1109,39 @@ bool CNamecoinHooks::CheckNameTxInputs(const CTransaction& tx,
             strReason = "only name_new may spend a name commit";
             return false;
         }
+        // Same predicate connect applies, so nothing unindexable is relayed or mined.
+        if (!fFound || (prev.op != OP_NAME_NEW && prev.op != OP_NAME_UPDATE))
+        {
+            strReason = "name op does not spend a name output";
+            return false;
+        }
+        if (prev.vchName != nti.vchName)
+        {
+            strReason = "name op spends a different name";
+            return false;
+        }
+        CNameDB dbName("r");
+        CNameRecord rec;
+        if (!dbName.ReadName(nti.vchName, rec) ||
+            !CheckNameTxPos(rec.vtxPos, vPrevPos[nInput]))
+        {
+            strReason = "name op does not spend the indexed tail";
+            return false;
+        }
+        if (!NameActive(dbName, nti.vchName, nMinedHeight))
+        {
+            strReason = "name is not active";
+            return false;
+        }
         return true;
+    }
+    if (NameActive(nti.vchName, nMinedHeight))
+    {
+        strReason = "name_new on an active name";
+        return false;
     }
     if (!IsIDNSCommitActive(nMinedHeight))
         return true;
-    if (vPrevPos.size() != vPrevOut.size())
-    {
-        strReason = "input positions are incomplete";
-        return false;
-    }
     return CheckNameReveal(tx, nti, fFound, prev,
                            fFound ? vPrevPos[nInput] : CDiskTxPos(),
                            pindexBest, nMinedHeight, strReason);
@@ -1716,7 +1775,8 @@ Value name_show(const Array& params, bool fHelp)
         if (!file.is_open())
             throw JSONRPCError(RPC_PARSE_ERROR, "Failed to open file. Check if you have permission to open it.");
 
-        file.write((const char*)&nti.vchValue[0], nti.vchValue.size());
+        if (!nti.vchValue.empty())
+            file.write((const char*)nti.vchValue.data(), nti.vchValue.size());
         file.close();
     }
 
@@ -2613,7 +2673,7 @@ Value name_filter(const Array& params, bool fHelp)
     {
         Object oStat;
         oStat.push_back(Pair("blocks",    (int)nBestHeight));
-        oStat.push_back(Pair("count",     (int)oRes2.size()));
+        oStat.push_back(Pair("count",     (int)oRes.size()));
         //oStat.push_back(Pair("sha256sum", SHA256(oRes), true));
         return oStat;
     }
@@ -4857,21 +4917,12 @@ bool PrepareNameIndexConnectTransition(
         if (it->op == OP_NAME_NEW)
             after.nLastActiveChainIndex = after.vtxPos.size() - 1;
 
-        if (after.vtxPos.size() > NAMEINDEX_CHAIN_SIZE &&
-            after.vtxPos.size() - after.nLastActiveChainIndex + 1 <=
-                NAMEINDEX_CHAIN_SIZE)
-        {
-            const int d = after.vtxPos.size() - NAMEINDEX_CHAIN_SIZE;
-            after.vtxPos.erase(after.vtxPos.begin(),
-                               after.vtxPos.begin() + d);
-            after.nLastActiveChainIndex -= d;
-            if (after.nLastActiveChainIndex < 0)
-            {
-                strError = "name-index connect produced an invalid active-chain index";
-                return false;
-            }
-        }
         after.vtxPos.back().op = it->op;
+        if (!TrimNameHistory(after))
+        {
+            strError = "name-index connect produced an invalid active-chain index";
+            return false;
+        }
         if (!CalculateExpiresAt(after))
         {
             strError = "name-index connect could not calculate expiration";

@@ -154,6 +154,8 @@ bool NameResetExpired(const CNameRecord& nameRec, int nAtHeight);
 
 // Recomputes nExpiresAt from the record's rental chain.
 bool CalculateExpiresAt(CNameRecord& nameRec);
+// Trims the front only to a registration, keeping every one a reorg could re-activate.
+bool TrimNameHistory(CNameRecord& nameRec);
 
 /** Recovery cursor for the name index (a separate Berkeley DB), written only after every
  *  name mutation of a committed block succeeds; a missing or mismatched cursor forces a rebuild. */

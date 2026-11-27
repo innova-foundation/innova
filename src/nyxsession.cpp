@@ -716,22 +716,27 @@ bool NyxSession::NeedsHandshake(const uint8_t localCert[32], uint32_t localEpoch
         || (r.fInitiator && !r.fAcked && now - r.created > NYX_HS_RETRY);
 }
 
-bool NyxSeenPrune(std::map<std::string, int64_t>& seen, int64_t now)
+bool NyxSeenPrune(std::map<std::string, NyxSeen>& seen, int64_t now, const std::string& sender)
 {
-    for (std::map<std::string, int64_t>::iterator it = seen.begin(); it != seen.end();)
-        if (now - it->second > NYX_HS_WINDOW)
+    size_t nSender = 0;
+    for (std::map<std::string, NyxSeen>::iterator it = seen.begin(); it != seen.end();)
+        if (now - it->second.ts > NYX_HS_WINDOW)
             seen.erase(it++);
         else
+        {
+            nSender += !sender.empty() && it->second.sender == sender;
             ++it;
-    return seen.size() < NYX_SEEN_MAX;
+        }
+    return seen.size() < NYX_SEEN_MAX && nSender < NYX_SEEN_PER_SENDER;
 }
 
 size_t NyxHeldEvict(const std::vector<NyxHeldTag>& q, const NyxHeldTag& t)
 {
+    // Per-sender counts stay within t's class so spoofs never cost a sender its real items.
     size_t nSender = 0, nUnpinned = 0, firstSender = q.size(), firstUnpinned = q.size();
     for (size_t i = 0; i < q.size(); ++i)
     {
-        if (q[i].sender == t.sender && nSender++ == 0)
+        if (q[i].sender == t.sender && q[i].fUnpinned == t.fUnpinned && nSender++ == 0)
             firstSender = i;
         if (q[i].fUnpinned && nUnpinned++ == 0)
             firstUnpinned = i;
@@ -741,7 +746,11 @@ size_t NyxHeldEvict(const std::vector<NyxHeldTag>& q, const NyxHeldTag& t)
     if (t.fUnpinned && nUnpinned >= NYX_HELD_UNPINNED_MAX)
         return firstUnpinned;
     if (q.size() >= NYX_HELD_MAX)
-        return firstUnpinned < q.size() ? firstUnpinned : 0;
+    {
+        if (firstUnpinned < q.size())
+            return firstUnpinned;
+        return t.fUnpinned ? NYX_HELD_REFUSE : 0;
+    }
     return q.size();
 }
 
@@ -768,6 +777,16 @@ static bool VerifyHs(const NyxCert& certA, const NyxHandshake& hs, const uint8_t
     if (hs.mode == NYX_MODE_PQ)
         return NyxDsaVerify(certA.dsaPk, NyxTagged(NYX_TAG_HS, m), hs.sig);
     return hs.sig.size() == 65 && NyxAddrVerify(hs.addrA, NYX_TAG_HS, m, &hs.sig[0]);
+}
+
+bool NyxHsSignedBy(const NyxCert& certA, const NyxHandshake& hs, const uint8_t ikB[32])
+{
+    if (memcmp(hs.devA, certA.deviceId, 16) != 0 || memcmp(hs.addrA, certA.addrHash, 20) != 0
+        || memcmp(hs.ikA, certA.ik, 32) != 0 || hs.mode != certA.mode)
+        return false;
+    uint8_t T[32];
+    NyxTranscript(hs, ikB, T);
+    return VerifyHs(certA, hs, T);
 }
 
 bool NyxIsOwnCopy(const NyxSession& s, const uint8_t local[20], const NyxBytes& body, const NyxCert& ownCert)

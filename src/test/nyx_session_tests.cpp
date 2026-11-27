@@ -660,20 +660,32 @@ BOOST_AUTO_TEST_CASE(unanswered_sessions_restart_the_handshake)
 
 BOOST_AUTO_TEST_CASE(seen_set_covers_the_acceptance_window)
 {
-    std::map<std::string, int64_t> seen;
+    std::map<std::string, NyxSeen> seen;
     const int64_t now = T0;
-    seen[std::string(32, 'a')] = now + NYX_HS_FUTURE;   // stamped ahead
-    seen[std::string(32, 'b')] = now;
-    BOOST_CHECK(NyxSeenPrune(seen, now + NYX_HS_WINDOW + 1));
+    const std::string a(20, 'A'), b(20, 'B');
+    NyxSeen ahead = {now + NYX_HS_FUTURE, a}, cur = {now, a};
+    seen[std::string(32, 'a')] = ahead;   // stamped ahead
+    seen[std::string(32, 'b')] = cur;
+    BOOST_CHECK(NyxSeenPrune(seen, now + NYX_HS_WINDOW + 1, b));
     BOOST_CHECK_EQUAL(seen.size(), 1U);
     BOOST_CHECK(seen.count(std::string(32, 'a')));
-    BOOST_CHECK(NyxSeenPrune(seen, now + NYX_HS_FUTURE + NYX_HS_WINDOW + 1));
+    BOOST_CHECK(NyxSeenPrune(seen, now + NYX_HS_FUTURE + NYX_HS_WINDOW + 1, b));
     BOOST_CHECK(seen.empty());
+
+    // One sender at its quota is refused; another sender still gets in.
+    for (size_t i = 0; i < NYX_SEEN_PER_SENDER; ++i)
+        seen[std::string((const char*)&i, sizeof(i)) + std::string(32 - sizeof(i), 'q')] = cur;
+    BOOST_CHECK(!NyxSeenPrune(seen, now + 1, a));
+    BOOST_CHECK(NyxSeenPrune(seen, now + 1, b));
+    seen.clear();
 
     // Full of live entries: refused rather than evicting one that could then replay.
     for (size_t i = 0; i < NYX_SEEN_MAX; ++i)
-        seen[std::string((const char*)&i, sizeof(i)) + std::string(32 - sizeof(i), 'x')] = now;
-    BOOST_CHECK(!NyxSeenPrune(seen, now + 1));
+    {
+        NyxSeen e = {now, std::string(20, (char)(i % 251))};
+        seen[std::string((const char*)&i, sizeof(i)) + std::string(32 - sizeof(i), 'x')] = e;
+    }
+    BOOST_CHECK(!NyxSeenPrune(seen, now + 1, b));
     BOOST_CHECK_EQUAL(seen.size(), NYX_SEEN_MAX);
 }
 
@@ -712,6 +724,40 @@ BOOST_AUTO_TEST_CASE(held_queue_caps_per_sender_and_unpinned)
     BOOST_CHECK_EQUAL(nLoud, NYX_HELD_PER_SENDER);
     BOOST_CHECK(q.front().sender == "frozen");
     BOOST_CHECK_LE(q.size(), NYX_HELD_MAX);
+}
+
+BOOST_AUTO_TEST_CASE(held_queue_unauthenticated_never_displaces_authenticated)
+{
+    std::vector<NyxHeldTag> q;
+    for (size_t i = 0; i < NYX_HELD_PER_SENDER; ++i)
+    {
+        NyxHeldTag real = {"victim", false};
+        q.push_back(real);
+    }
+    // Spoofs naming the same sender stay in their own class.
+    for (int i = 0; i < 50; ++i)
+    {
+        NyxHeldTag t = {"victim", true};
+        const size_t e = NyxHeldEvict(q, t);
+        BOOST_REQUIRE(e != NYX_HELD_REFUSE);
+        if (e < q.size())
+            q.erase(q.begin() + e);
+        q.push_back(t);
+    }
+    size_t nReal = 0;
+    for (size_t i = 0; i < q.size(); ++i)
+        nReal += !q[i].fUnpinned;
+    BOOST_CHECK_EQUAL(nReal, NYX_HELD_PER_SENDER);
+
+    // A queue full of authenticated items refuses an unauthenticated one.
+    std::vector<NyxHeldTag> full;
+    for (size_t i = 0; i < NYX_HELD_MAX; ++i)
+    {
+        NyxHeldTag t = {"s" + boost::lexical_cast<std::string>(i), false};
+        full.push_back(t);
+    }
+    NyxHeldTag spoof = {"s0", true};
+    BOOST_CHECK(NyxHeldEvict(full, spoof) == NYX_HELD_REFUSE);
 }
 
 BOOST_AUTO_TEST_CASE(previous_spk_wiped_after_grace)

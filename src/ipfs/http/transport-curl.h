@@ -35,7 +35,8 @@ struct TransportOptions {
   long connect_timeout_s = 15;
   long total_timeout_s = 600;
   uint64_t max_response_bytes = 512ULL * 1024 * 1024;
-  /** SOCKS5 host:port; used for every non-loopback target when set. */
+  /** SOCKS5 host:port or scheme://host:port; used for every non-loopback target
+   *  when set. "refuse" fails every non-loopback target closed. */
   std::string proxy;
 };
 

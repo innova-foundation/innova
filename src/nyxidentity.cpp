@@ -1435,28 +1435,36 @@ std::string NyxInboxKey(const std::string& local, int64_t t, const uint8_t logic
     return key;
 }
 
-// Seen handshake ids of one local address: id32 -> handshake ts.
-static void LoadSeen(const std::string& local, std::map<std::string, int64_t>& m)
+// Seen handshake ids of one local address: 0x02 || (id32 || ts8 || sender20)*.
+// A length that is a multiple of 40 is the older id32 || ts8 form.
+static void LoadSeen(const std::string& local, std::map<std::string, NyxSeen>& m)
 {
     m.clear();
     std::string plain;
     if (!OpenGet(NYX_DB_SEEN + local, plain))
         return;
-    for (size_t off = 0; off + 40 <= plain.size(); off += 40)
+    const bool fV2 = plain.size() % 40 != 0 && !plain.empty() && plain[0] == 0x02;
+    const size_t rec = fV2 ? 60 : 40;
+    for (size_t off = fV2 ? 1 : 0; off + rec <= plain.size(); off += rec)
     {
-        int64_t t;
-        memcpy(&t, plain.data() + off + 32, 8);
-        m[plain.substr(off, 32)] = t;
+        NyxSeen e;
+        memcpy(&e.ts, plain.data() + off + 32, 8);
+        if (fV2)
+            e.sender = plain.substr(off + 40, 20);
+        m[plain.substr(off, 32)] = e;
     }
 }
 
-static bool SaveSeen(const std::string& local, const std::map<std::string, int64_t>& m)
+static bool SaveSeen(const std::string& local, const std::map<std::string, NyxSeen>& m)
 {
-    std::string plain;
-    for (std::map<std::string, int64_t>::const_iterator it = m.begin(); it != m.end(); ++it)
+    std::string plain(1, (char)0x02);
+    for (std::map<std::string, NyxSeen>::const_iterator it = m.begin(); it != m.end(); ++it)
     {
         plain += it->first;
-        plain.append((const char*)&it->second, 8);
+        plain.append((const char*)&it->second.ts, 8);
+        std::string s = it->second.sender;
+        s.resize(20, '\0');
+        plain += s;
     }
     return SealPut(NYX_DB_SEEN + local, plain);
 }
@@ -1792,8 +1800,16 @@ static int SessRx(const std::string& local, const NyxBytes& body, std::string& w
         why = "initiator not pinned yet";
         return NYX_RX_HOLD;
     }
+    // Held before the full check: counts as authenticated only if a pinned device signed it.
+    const auto holdAuth = [&]() {
+        const NyxPinDevice* pdHeld = NULL;
+        tag.fUnpinned = !fSelf && !(PinDevice(*p, hs.devA, now, &pdHeld) && pdHeld
+                                    && memcmp(hs.certHashA, pdHeld->certHash, 32) == 0
+                                    && NyxHsSignedBy(pdHeld->cert, hs, d->ik));
+    };
     if (p->fFrozen || p->fResetPending)
     {
+        holdAuth();
         why = "initiator keyring frozen or reset pending";
         return NYX_RX_HOLD;
     }
@@ -1804,6 +1820,7 @@ static int SessRx(const std::string& local, const NyxBytes& body, std::string& w
     }
     if (hs.epochA > p->kr.epoch || (hs.epochA == p->kr.epoch && hs.seqA > p->kr.seq))
     {
+        holdAuth();
         SecureMsgPoGet(std::vector<unsigned char>(peer.begin(), peer.end()));
         why = "initiator keyring ahead of the pin";
         return NYX_RX_HOLD;
@@ -1848,7 +1865,7 @@ static int SessRx(const std::string& local, const NyxBytes& body, std::string& w
     }
     else
     {
-        std::map<std::string, int64_t> seen;
+        std::map<std::string, NyxSeen> seen;
         LoadSeen(local, seen);
         const std::string sid((const char*)hsId, 32);
         if (seen.count(sid))
@@ -1856,7 +1873,7 @@ static int SessRx(const std::string& local, const NyxBytes& body, std::string& w
             why = "handshake replay";
             return NYX_RX_DROP;
         }
-        if (!NyxSeenPrune(seen, now))
+        if (!NyxSeenPrune(seen, now, peer))
         {
             why = "too many recent handshakes";
             return NYX_RX_DROP;
@@ -1876,7 +1893,10 @@ static int SessRx(const std::string& local, const NyxBytes& body, std::string& w
             why = "handshake message refused (" + boost::lexical_cast<std::string>(dr) + ")";
             return NYX_RX_DROP;
         }
-        seen[sid] = (int64_t)hs.ts;
+        NyxSeen e;
+        e.ts = (int64_t)hs.ts;
+        e.sender = peer;
+        seen[sid] = e;
         SaveSeen(local, seen);
         s.Push(r);
         if (opk != NYX_OPK_NONE)
@@ -1903,13 +1923,16 @@ static void Hold(const std::string& local, const NyxBytes& body, const std::stri
     NyxHeld h;
     h.local = local;
     h.body = body;
-    h.until = GetTime() + (why.find("frozen") != std::string::npos ? NYX_HELD_FROZEN : NYX_HELD_UNPINNED);
+    h.until = GetTime() + (why.find("frozen") != std::string::npos && !tag.fUnpinned ? NYX_HELD_FROZEN
+                                                                                     : NYX_HELD_UNPINNED);
     h.why = why;
     h.tag = tag;
     std::vector<NyxHeldTag> q;
     for (size_t i = 0; i < vHeld.size(); ++i)
         q.push_back(vHeld[i].tag);
     const size_t e = NyxHeldEvict(q, tag);
+    if (e == NYX_HELD_REFUSE)
+        return;
     if (e < vHeld.size())
         vHeld.erase(vHeld.begin() + e);
     vHeld.push_back(h);
@@ -1931,7 +1954,10 @@ static void RetryHeld(std::vector<NyxBytes>& vPub)
         NyxHeldTag tag;
         const int r = SessRx(v[i].local, v[i].body, why, vPub, tag);
         if (r == NYX_RX_HOLD)
+        {
+            v[i].tag = tag;
             vHeld.push_back(v[i]);
+        }
         else if (r == NYX_RX_DROP)
             RxLog("held message dropped: " + why);
     }

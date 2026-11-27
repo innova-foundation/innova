@@ -24,6 +24,7 @@ static const int64_t NYX_HS_FUTURE = 60;
 static const int64_t NYX_HS_RETRY = 60 * 60;          // unacked initiator starts a new handshake
 static const uint32_t NYX_RESYNC_SENDS = 32;         // sends with no reply before a new handshake
 static const size_t NYX_SEEN_MAX = 4096;
+static const size_t NYX_SEEN_PER_SENDER = 128;
 static const size_t NYX_HELD_MAX = 32;
 static const size_t NYX_HELD_PER_SENDER = 4;
 static const size_t NYX_HELD_UNPINNED_MAX = 8;
@@ -227,16 +228,26 @@ int NyxRouteEnvelope(const NyxEnvelope& env, const uint8_t local[20], const uint
  *  under a sending key of s (ratchet, or the tail of a handshake s made) but s did not produce it. */
 bool NyxIsOwnCopy(const NyxSession& s, const uint8_t local[20], const NyxBytes& body, const NyxCert& ownCert);
 
-/** Seen handshake ids -> handshake ts. Drops entries past the acceptance window; false when still full. */
-bool NyxSeenPrune(std::map<std::string, int64_t>& seen, int64_t now);
+struct NyxSeen
+{
+    int64_t ts;
+    std::string sender;   // initiator addr20; empty for entries stored before it was kept
+};
+/** Seen handshake ids. Drops entries past the acceptance window; false when still full,
+ *  or when sender already holds NYX_SEEN_PER_SENDER of them. */
+bool NyxSeenPrune(std::map<std::string, NyxSeen>& seen, int64_t now, const std::string& sender);
 
 struct NyxHeldTag
 {
     std::string sender;
-    bool fUnpinned;
+    bool fUnpinned;       // not authenticated: sender unpinned, or its signature not checked
 };
-/** Index to evict before queueing t, q.size() when none is needed. */
+static const size_t NYX_HELD_REFUSE = (size_t)-1;
+/** Index to evict before queueing t, q.size() when none is needed, NYX_HELD_REFUSE when t
+ *  must not be queued. An unauthenticated item never displaces an authenticated one. */
 size_t NyxHeldEvict(const std::vector<NyxHeldTag>& q, const NyxHeldTag& t);
+/** True when hs carries a valid signature by certA for responder identity key ikB. */
+bool NyxHsSignedBy(const NyxCert& certA, const NyxHandshake& hs, const uint8_t ikB[32]);
 
 struct NyxLocalSide
 {
