@@ -1171,6 +1171,38 @@ BOOST_AUTO_TEST_CASE(a_spend_and_an_attestation_of_one_note_never_wait_together)
     BOOST_CHECK_EQUAL(mempool.size(), 1U);
 
     mempool.clear();
+
+    // A confirmed spend that never passed accept() still drops the pending attestation.
+    ReserveInMempool(attestation, attestationEffects);
+    BOOST_REQUIRE_EQUAL(mempool.size(), 1U);
+    BOOST_CHECK(mempool.removeConflicts(spend));
+    BOOST_CHECK_EQUAL(mempool.size(), 0U);
+    BOOST_CHECK_EQUAL(mempool.mapPrivacyVNextAttestation.count(watched), 0U);
+
+    // A confirmed spend drops a pending spend of the same note.
+    std::vector<unsigned char> otherPayload;
+    outs[0].nAmount = kTier - 200;
+    BOOST_REQUIRE_MESSAGE(
+        BuildPrivacyVNextTransferPayload(
+            LocalNetwork(), 7, LocalGenesis(), note.keys.outgoingViewSecret,
+            note.finalizedRoot, note.nTreeSize, NoTransparentSide(), 200,
+            spends, outs, otherPayload, error),
+        error);
+    PrivacyVNextStateEffects otherEffects;
+    BOOST_REQUIRE(ExtractPrivacyVNextPayloadEffects(
+                      INNOVA_PRIVACY_VNEXT_TRANSACTION_VERSION, otherPayload,
+                      otherEffects)
+                      .IsValid());
+    BOOST_REQUIRE(otherEffects.keyImages[0] == spendEffects.keyImages[0]);
+    CTransaction other = CarryingTx(otherPayload, 1500000022);
+    BOOST_REQUIRE(other.GetHash() != spend.GetHash());
+    ReserveInMempool(other, otherEffects);
+    BOOST_CHECK(mempool.removeConflicts(spend));
+    BOOST_CHECK_EQUAL(mempool.size(), 0U);
+    BOOST_CHECK(!mempool.HasPendingPrivacyVNextSpend(watched));
+    BOOST_CHECK(!fRequestShutdown);
+
+    mempool.clear();
 }
 
 // Operation 9's member key must survive the decoder byte for byte; the consensus

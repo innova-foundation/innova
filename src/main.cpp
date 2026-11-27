@@ -5791,11 +5791,13 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
             StartShutdown();
             return error("CTxMemPool::removeConflicts: accepted IV5 payload cannot be decoded");
         }
+        std::vector<uint256> vSpent;
         for (size_t i = 0; i < effects.keyImages.size(); ++i)
         {
             uint256 keyImage;
             memcpy(keyImage.begin(), effects.keyImages[i].data(),
                    effects.keyImages[i].size());
+            vSpent.push_back(keyImage);
             std::map<uint256, CShieldedNullifierSpent>::const_iterator spentIt =
                 mapPrivacyVNextNullifier.find(keyImage);
             if (spentIt == mapPrivacyVNextNullifier.end() ||
@@ -5809,6 +5811,8 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
                 remove(txToRemove, true);
             }
         }
+        // A pending attestation of a note this tx spent can no longer connect.
+        EvictPrivacyVNextAttestationsSpentBy(vSpent, tx.GetHash());
         // A spend of an attested note is legitimate and deregisters the node,
         // but a second attestation of the same note is not, so only a pending
         // attestation is evicted here and never a pending spend.
