@@ -20075,14 +20075,36 @@ static bool RepairBlockData(const CBlock& block, CBlockIndex* pindex)
     if (pindex->nBlockPos < 8)
         return error("RepairBlockData() : invalid block position");
     const uint256 hash = pindex->GetBlockHash();
-    if (block.GetHash() != hash || !block.CheckBlock(true, true, false))
-        return error("RepairBlockData() : merkle root mismatch for %s", hash.ToString().substr(0,20).c_str());
+    if (block.GetHash() != hash || !block.CheckBlock(true, true, true))
+        return error("RepairBlockData() : %s fails its block checks", hash.ToString().substr(0,20).c_str());
     // nSize is the network serialization.
     const unsigned int nNetSize = ::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION);
     if (pindex->nSize != 0 && nNetSize != pindex->nSize)
         return error("RepairBlockData() : %s is %u bytes, its slot holds %u",
                      hash.ToString().substr(0,20).c_str(), nNetSize, pindex->nSize);
     const unsigned int nSize = ::GetSerializeSize(block, SER_DISK, CLIENT_VERSION);
+    if (pindex->nSize == 0)
+    {
+        // No recorded size: the stored prefix must agree, or the slot must be past EOF or zeroed.
+        FILE* in = OpenBlockFile(pindex->nFile, 0, "rb");
+        if (in)
+        {
+            unsigned char prefix[8];
+            const bool fRead = fseek(in, pindex->nBlockPos - 8, SEEK_SET) == 0 &&
+                               fread(prefix, 1, 8, in) == 8;
+            fclose(in);
+            if (fRead)
+            {
+                static const unsigned char zero[8] = {0};
+                unsigned int nStored = 0;
+                memcpy(&nStored, prefix + 4, 4);
+                if (memcmp(prefix, zero, 8) != 0 &&
+                    (memcmp(prefix, pchMessageStart, 4) != 0 || nStored != nSize))
+                    return error("RepairBlockData() : %s does not fit its unsized slot",
+                                 hash.ToString().substr(0,20).c_str());
+            }
+        }
+    }
     {
         FILE* output = OpenBlockFile(pindex->nFile, 0, "rb+");
         if (!output && !fs::exists(GetDataDir() / strprintf("blk%04u.dat", pindex->nFile)))
@@ -20147,7 +20169,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         if (p->IsInMainChain() || !BeatsBestTip(p))
             return true;
         CTxDB txdb;
-        if (!pblock->CheckBlock(true, true, false) || !pblock->SetBestChain(txdb, p))
+        if (!pblock->CheckBlock(true, true, true) || !pblock->SetBestChain(txdb, p))
             return false;
         return true;
     }
