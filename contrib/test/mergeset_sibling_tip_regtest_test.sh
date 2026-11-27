@@ -387,6 +387,57 @@ for ((r=1; r<=ROUNDS; r++)); do
     wait_same_tip && success "the nodes converge at height $(height 0)" || fail "no convergence"
 done
 
+header "3. A template outrun by the tip"
+# A block solved on a template the tip has since outrun: a side block or a soft BIP22 reason,
+# never an RPC error a pool counts against the coin.
+TIP0="$(best_hash 0)"
+HELD="$(rpc 0 regtestminedagblock "$TIP0" hold 2>&1)"
+HEX="$(jget "$HELD" hex)"
+mine_one 0 || fail "node0 could not move its tip"
+if [ -n "$HEX" ]; then
+    RES="$(rpc 0 submitblock "$HEX" 2>&1)"
+    case "$RES" in
+        ""|null|stale-prevblk|stale-template|inconclusive)
+            success "a block on the previous tip gets a soft answer (${RES:-null})" ;;
+        *) fail "a block on the previous tip got: $RES" ;;
+    esac
+else
+    fail "could not build a block on the tip: $(echo "$HELD" | head -2)"
+fi
+if template_ok 0; then
+    success "the next template builds on the new tip"
+else
+    fail "no template after the tip moved"
+fi
+NEXT="$(rpc 0 regtestminedagblock "$(best_hash 0)" 2>&1)"
+if [ "$(jget "$NEXT" accepted)" = "true" ] && [ "$(jget "$NEXT" best)" = "true" ]; then
+    success "a block on the fresh template is accepted as the tip"
+else
+    fail "block on the fresh template: $(echo "$NEXT" | head -3)"
+fi
+
+header "4. Post-DAG proof-of-stake across sibling tips"
+# After the DAG fork stakers only vote; no proof-of-stake block may appear on any branch.
+POS=0
+for n in 0 1 2; do
+    TOP="$(height "$n")"
+    for ((h=START_HEIGHT; h<=TOP; h++)); do
+        BH="$(block_hash "$n" "$h")"
+        FL="$(jget "$(rpc "$n" getblock "$BH" 2>/dev/null)" flags)"
+        echo "$FL" | grep -q "proof-of-stake" && POS=$((POS + 1))
+    done
+done
+[ "$POS" -eq 0 ] && success "no proof-of-stake block on any node past the DAG fork" ||
+    fail "$POS proof-of-stake blocks past the DAG fork"
+F0="$(jget "$(rpc 0 getfinalityinfo 2>/dev/null)" finalized_height)"
+F1="$(jget "$(rpc 1 getfinalityinfo 2>/dev/null)" finalized_height)"
+F2="$(jget "$(rpc 2 getfinalityinfo 2>/dev/null)" finalized_height)"
+if [ "$F0" = "$F1" ] && [ "$F1" = "$F2" ]; then
+    success "finalized height agrees on all nodes after the sibling reorgs (${F0:-none})"
+else
+    fail "finalized height differs: $F0 / $F1 / $F2"
+fi
+
 header "Results"
 echo "Passed: $PASSED"
 echo "Failed: $FAILED"

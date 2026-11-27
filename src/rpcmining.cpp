@@ -14,6 +14,7 @@
 #include "subsidy.h"
 #include "dag.h"
 #include "dagknight_consensus.h"
+#include "dagknight_shadow.h"
 #include "base58.h"
 
 static CCriticalSection cs_getwork;
@@ -1154,7 +1155,8 @@ Value regtestminedagblock(const Array& params, bool fHelp)
             "Regtest only: mine one PoW block committing exactly these DAG parents (first = primary).\n"
             "mode: local (default) processes it here; auto puts the DAGKnight selected parent first and drops\n"
             "parents above it; autorelay does that and relays only; wrong puts another parent first and relays;\n"
-            "relay sends it to every peer without processing it here; both processes it and sends it.\n");
+            "relay sends it to every peer without processing it here; both processes it and sends it;\n"
+            "hold returns it unprocessed.\n");
     if (!fRegTest)
         throw JSONRPCError(RPC_METHOD_NOT_FOUND, "regtest only");
     std::vector<uint256> vParents;
@@ -1238,6 +1240,8 @@ Value regtestminedagblock(const Array& params, bool fHelp)
         ssBlock << *pblock;
         o.push_back(Pair("hex", HexStr(ssBlock.begin(), ssBlock.end())));
     }
+    if (strMode == "hold")
+        return o;
     if (strMode == "relay" || strMode == "autorelay" || strMode == "wrong")
     {
         LOCK(cs_vNodes);
@@ -1283,9 +1287,21 @@ Value submitblock(const Array& params, bool fHelp)
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Block decode failed");
     }
 
+    // A template outrun by the tip is stale, not invalid: BIP22 reasons so a pool refetches.
+    uint256 hashBestAtSubmit;
+    {
+        LOCK(cs_main);
+        hashBestAtSubmit = hashBestChain;
+        std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(block.hashPrevBlock);
+        if (mi != mapBlockIndex.end() && mi->second && !block.vtx.empty() &&
+            !IsDAGKnightConsensusActiveAtHeight(mi->second->nHeight + 1) &&
+            !MergesetTemplateParentsValid(&block, mi->second))
+            return "stale-template";
+    }
+
     bool fAccepted = ProcessBlock(NULL, &block);
     if (!fAccepted)
-        return "rejected";
+        return block.hashPrevBlock != hashBestAtSubmit ? "stale-prevblk" : "rejected";
 
     return Value::null;
 }
