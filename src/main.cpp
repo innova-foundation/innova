@@ -17388,7 +17388,10 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew,
 
     // Delete redundant memory transactions
     for (CTransaction& tx : vtx)
+    {
         mempool.remove(tx);
+        mempool.removeConflicts(tx);
+    }
     RemoveMergesetAcceptedFromMempool(txdb, pindexNew);
 
     // Remove txs from DAG sibling blocks
