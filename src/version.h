@@ -32,7 +32,7 @@ static const int DATABASE_VERSION = 21212;
 // network protocol versioning
 //
 
-static const int PROTOCOL_VERSION = 52100;
+static const int PROTOCOL_VERSION = 52105;
 
 // peers at or above this may exchange Nyx v2 objects (smsg relay only)
 static const int NYX_V2_PROTO = 52100;
