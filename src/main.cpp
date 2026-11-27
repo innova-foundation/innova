@@ -1932,7 +1932,17 @@ int64_t ApplyBlockSizePenaltyBytes(int64_t nReward, unsigned int nBlockBytes,
     int64_t nPenalty = GetBlockSizePenalty(nBlockBytes, nMedian);
     if (nPenalty > 0 && nReward > 0)
     {
-        int64_t nPenaltyAmount = (nReward * nPenalty) / COIN;
+        int64_t nPenaltyAmount;
+        if (pindexPrev->nHeight + 1 >= GetRules5205Height())
+        {
+            nPenaltyAmount = (int64_t)(((__int128)nReward * nPenalty) / COIN);
+            if (nPenaltyAmount > nReward) nPenaltyAmount = nReward;
+        }
+        else
+        {
+            // Pre-fork: the shipped code divides the wrapped product unsigned.
+            nPenaltyAmount = (int64_t)(((uint64_t)nReward * (uint64_t)nPenalty) / (uint64_t)COIN);
+        }
         nReward -= nPenaltyAmount;
         if (nReward < 0) nReward = 0;
     }
