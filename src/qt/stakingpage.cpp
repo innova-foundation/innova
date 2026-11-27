@@ -12,6 +12,8 @@
 #include "iv5rpcbridge.h"
 #include "finality.h"
 
+#include <memory>
+
 #include <QLabel>
 #include <QComboBox>
 #include <QPushButton>
@@ -23,6 +25,7 @@
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QTimer>
+#include <QPointer>
 #include <QMessageBox>
 #include <QFont>
 #include <QScrollArea>
@@ -565,9 +568,26 @@ void StakingPage::updateFinalityVoteStatus()
     QString strLane = lane == FINALITY_VOTE_LANE_ANONYMOUS ? tr("Private (note)")
                     : (lane == FINALITY_VOTE_LANE_IDENTITY ? tr("Transparent") : tr("None"));
     const int64_t nFloor = GetFinalityMinVoteWeight(nHeight + 1);
-    int nEligible = 0;
-    int nDelay = 0;
-    const int nDesignated = pwalletMain->CountOwnedDesignatedVoteNotes(nFloor, nHeight, nEligible, nDelay);
+    // The count derives a key image per note; recompute only when its inputs change.
+    {
+        TRY_LOCK(pwalletMain->cs_shielded, lockShielded);
+        if (!lockShielded)
+            return;
+        const size_t nNotes = pwalletMain->GetPrivacyVNextNoteCount();
+        if (!fVoteCountValid || nVoteCountHeight != nHeight || nVoteCountNotes != nNotes ||
+            nVoteCountFloor != nFloor)
+        {
+            nVoteCountDesignated = pwalletMain->CountOwnedDesignatedVoteNotes(
+                nFloor, nHeight, nVoteCountEligible, nVoteCountDelay);
+            nVoteCountHeight = nHeight;
+            nVoteCountNotes = nNotes;
+            nVoteCountFloor = nFloor;
+            fVoteCountValid = true;
+        }
+    }
+    const int nEligible = nVoteCountEligible;
+    const int nDelay = nVoteCountDelay;
+    const int nDesignated = nVoteCountDesignated;
     QString strStatus;
     if (pwalletMain->IsLocked())
         strStatus = tr("wallet locked");
@@ -831,23 +851,34 @@ void StakingPage::onShieldCoinsClicked()
     if (!ctx.isValid())
         return;
 
-    QString fromAddr = (amountStr == "*") ? "*" : "";
-    QString resultOut;
-    WalletModel::StatusCode status = model->shieldCoins(fromAddr, amountStr, resultOut);
-
-    if (status == WalletModel::OK)
-    {
-        QMessageBox::information(this, tr("Shield Coins"),
-            tr("Coins shielded successfully!\n\n%1\n\n"
-               "Your shielded balance will update after confirmation.").arg(resultOut));
-        editShieldAmount->clear();
-        updateStakingStatus();
-    }
-    else
-    {
-        QMessageBox::warning(this, tr("Shield Coins"),
-            tr("Failed to shield coins:\n\n%1").arg(resultOut));
-    }
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    QPointer<QWidget> button = qobject_cast<QWidget*>(sender());
+    if (button)
+        button->setEnabled(false);
+    const QString fromAddr = (amountStr == "*") ? "*" : "";
+    WalletModel* m = model;
+    Iv5Rpc::RunAsyncOn(Iv5Rpc::ProvePool(), this, [m, fromAddr, amountStr]() {
+        Iv5Rpc::CallReply r;
+        r.fOk = m->shieldCoins(fromAddr, amountStr, r.result) == WalletModel::OK;
+        return r;
+    }, [this, unlock, button](const Iv5Rpc::CallReply& r) {
+        if (button)
+            button->setEnabled(true);
+        if (r.fOk)
+        {
+            QMessageBox::information(this, tr("Shield Coins"),
+                tr("Coins shielded successfully!\n\n%1\n\n"
+                   "Your shielded balance will update after confirmation.").arg(r.result));
+            editShieldAmount->clear();
+            updateStakingStatus();
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Shield Coins"),
+                tr("Failed to shield coins:\n\n%1").arg(r.result));
+        }
+    });
 }
 
 void StakingPage::onNullColdDelegateClicked()
@@ -877,15 +908,26 @@ void StakingPage::onNullColdDelegateClicked()
         WalletModel::UnlockContext ctx(model->requestUnlock());
         if (!ctx.isValid())
             return;
-        bool ok = false;
-        QStringList args; args << stakerAddr << amountStr;
-        QString result = GUIUtil::executeRpc("n_delegatestake", args, ok);
-        if (ok)
-            QMessageBox::information(this, tr("Private Cold Staking"),
-                tr("Delegation submitted.\n\n%1").arg(result));
-        else
-            QMessageBox::warning(this, tr("Private Cold Staking"),
-                tr("Delegation failed:\n\n%1").arg(result));
+        std::shared_ptr<WalletModel::UnlockContext> unlock =
+            std::make_shared<WalletModel::UnlockContext>(ctx);
+        QPointer<QWidget> button = qobject_cast<QWidget*>(sender());
+        if (button)
+            button->setEnabled(false);
+        const QStringList args = QStringList() << stakerAddr << amountStr;
+        Iv5Rpc::RunAsyncOn(Iv5Rpc::ProvePool(), this, [args]() {
+            Iv5Rpc::CallReply r;
+            r.result = GUIUtil::executeRpc("n_delegatestake", args, r.fOk);
+            return r;
+        }, [this, unlock, button](const Iv5Rpc::CallReply& r) {
+            if (button)
+                button->setEnabled(true);
+            if (r.fOk)
+                QMessageBox::information(this, tr("Private Cold Staking"),
+                    tr("Delegation submitted.\n\n%1").arg(r.result));
+            else
+                QMessageBox::warning(this, tr("Private Cold Staking"),
+                    tr("Delegation failed:\n\n%1").arg(r.result));
+        });
     }
 }
 

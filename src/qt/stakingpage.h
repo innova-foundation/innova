@@ -42,6 +42,13 @@ private slots:
     void onPrepareVoteNoteClicked();
 
 private:
+    bool fVoteCountValid = false;
+    int nVoteCountHeight = -1;
+    size_t nVoteCountNotes = 0;
+    int64_t nVoteCountFloor = 0;
+    int nVoteCountDesignated = 0;
+    int nVoteCountEligible = 0;
+    int nVoteCountDelay = 0;
     void updateFinalityVoteStatus();
     void applyBalances(int mode, qint64 nShielded, qint64 nCold);
     void showDelegations(bool fInfo, const Iv5Rpc::ColdStakingInfo& info, const QString& infoError,
