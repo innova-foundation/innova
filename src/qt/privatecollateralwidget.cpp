@@ -2,6 +2,8 @@
 #include "iv5rpcbridge.h"
 #include "walletmodel.h"
 
+#include <memory>
+
 #include <QDateTime>
 #include <QFormLayout>
 #include <QApplication>
@@ -12,6 +14,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -49,6 +52,7 @@ PrivateCollateralWidget::PrivateCollateralWidget(QWidget *parent) :
 
     nLastAttestableNotes = -1;
     fProgressPending = false;
+    fRunPending = false;
     progressTimer = new QTimer(this);
     connect(progressTimer, SIGNAL(timeout()), this, SLOT(onRefreshProgress()));
     progressTimer->start(15000);
@@ -140,6 +144,7 @@ void PrivateCollateralWidget::run(const QStringList& args, bool fNeedsUnlock)
     if (args.isEmpty())
         return;
 
+    std::shared_ptr<WalletModel::UnlockContext> unlock;
     if (fNeedsUnlock)
     {
         if (model == 0)
@@ -155,21 +160,35 @@ void PrivateCollateralWidget::run(const QStringList& args, bool fNeedsUnlock)
                    tr("the wallet stayed locked; nothing was sent"));
             return;
         }
-        QString result;
-        QString error;
-        if (!Iv5Rpc::Call("collateralnode", args, result, error))
-            report(tr("collateralnode %1 failed").arg(args.at(0)), error);
-        else
-            report(tr("collateralnode %1").arg(args.at(0)), result);
-        return;
+        unlock = std::make_shared<WalletModel::UnlockContext>(ctx);
     }
 
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("collateralnode", args, result, error))
-        report(tr("collateralnode %1 failed").arg(args.at(0)), error);
-    else
-        report(tr("collateralnode %1").arg(args.at(0)), result);
+    // Registration and announcement build proofs; one at a time, off the GUI thread.
+    if (fRunPending)
+        return;
+    fRunPending = true;
+    QList<QPushButton*> buttons;
+    buttons << nodePreviewButton << nodeRegisterButton << announceButton << releaseButton
+            << carveNoteButton;
+    QList<QPointer<QWidget> > disabled;
+    for (QPushButton* b : buttons)
+        if (b && b->isEnabled())
+        {
+            b->setEnabled(false);
+            disabled << QPointer<QWidget>(b);
+        }
+    Iv5Rpc::RunAsyncOn(Iv5Rpc::ProvePool(), this, [args]() {
+        Iv5Rpc::CallReply r;
+        r.fOk = Iv5Rpc::Call("collateralnode", args, r.result, r.error);
+        return r;
+    }, [this, args, unlock, disabled](const Iv5Rpc::CallReply& r) {
+        fRunPending = false;
+        Iv5Rpc::RestoreControls(disabled);
+        if (!r.fOk)
+            report(tr("collateralnode %1 failed").arg(args.at(0)), r.error);
+        else
+            report(tr("collateralnode %1").arg(args.at(0)), r.result);
+    });
 }
 
 void PrivateCollateralWidget::onCarveNote()
@@ -197,47 +216,44 @@ void PrivateCollateralWidget::onCarveNote()
         return;
     }
 
+    if (fRunPending)
+        return;
+    fRunPending = true;
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
     carveNoteButton->setEnabled(false);
-    guidedStatusLabel->setText(tr("Getting a destination address..."));
-    QApplication::processEvents();
+    guidedStatusLabel->setText(tr("Getting a destination address and sending 25,000 INN to it..."));
 
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("z_getnewiv5address", QStringList(), result, error))
-    {
+    Iv5Rpc::RunAsyncOn(Iv5Rpc::ProvePool(), this, []() {
+        Iv5Rpc::CallReply r;
+        QString address;
+        if (!Iv5Rpc::Call("z_getnewiv5address", QStringList(), r.result, r.error))
+            return r;
+        if (!Iv5Rpc::ReadField(r.result, "address", address) || address.isEmpty())
+        {
+            r.error = QObject::tr("no address came back");
+            return r;
+        }
+        r.fOk = Iv5Rpc::Call("z_iv5transfer", QStringList() << address << "25000",
+                             r.result, r.error);
+        return r;
+    }, [this, unlock](const Iv5Rpc::CallReply& r) {
+        fRunPending = false;
         carveNoteButton->setEnabled(true);
-        report(tr("Carve a note failed"), error);
-        return;
-    }
-    QString address;
-    if (!Iv5Rpc::ReadField(result, "address", address) || address.isEmpty())
-    {
-        carveNoteButton->setEnabled(true);
-        report(tr("Carve a note failed"), tr("no address came back"));
-        return;
-    }
-
-    guidedStatusLabel->setText(tr("Sending 25,000 INN to %1...").arg(address));
-    QApplication::processEvents();
-
-    QStringList params;
-    params << address << "25000";
-    if (!Iv5Rpc::Call("z_iv5transfer", params, result, error))
-    {
-        carveNoteButton->setEnabled(true);
-        guidedStatusLabel->setText(tr("The carve was refused."));
-        report(tr("Carve a note failed"), error);
-        return;
-    }
-
-    carveNoteButton->setEnabled(true);
-    QString txid;
-    Iv5Rpc::ReadField(result, "txid", txid);
-    guidedStatusLabel->setText(
-        tr("Carve sent (%1). Waiting for it to confirm and become attestable.")
-            .arg(txid.left(16)));
-    onRefreshProgress();
-    report(tr("Carve a note"), result);
+        if (!r.fOk)
+        {
+            guidedStatusLabel->setText(tr("The carve was refused."));
+            report(tr("Carve a note failed"), r.error);
+            return;
+        }
+        QString txid;
+        Iv5Rpc::ReadField(r.result, "txid", txid);
+        guidedStatusLabel->setText(
+            tr("Carve sent (%1). Waiting for it to confirm and become attestable.")
+                .arg(txid.left(16)));
+        onRefreshProgress();
+        report(tr("Carve a note"), r.result);
+    });
 }
 
 namespace
