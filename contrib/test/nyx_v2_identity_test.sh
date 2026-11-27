@@ -50,7 +50,7 @@ for i in $(seq 0 $((N - 1))); do
         echo "regtest=1"; echo "server=1"; echo "daemon=1"; echo "rpcuser=nyx"; echo "rpcpassword=nyxidpass"
         echo "rpcport=${RPCP[$i]}"; echo "port=${P2P[$i]}"; echo "listen=1"; echo "dnsseed=0"; echo "idns=0"
         echo "listenonion=0"; echo "staking=0"; echo "smsg=1"; echo "nyx=1"; echo "nyxv2=1"; echo "printtoconsole=0"
-        for j in $(seq 0 $((i - 1))); do echo "connect=127.0.0.1:${P2P[$j]}"; done
+        for ((j = 0; j < i; j++)); do echo "connect=127.0.0.1:${P2P[$j]}"; done
     } > "$TEST_DIR/n$i/innova.conf"
 done
 for i in $(seq 0 $((N - 1))); do "$INNOVAD" -datadir="$TEST_DIR/n$i" -regtest -daemon; done
