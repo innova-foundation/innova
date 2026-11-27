@@ -2751,6 +2751,7 @@ void ThreadMessageHandler2(void* parg)
         // its orphans has no park and no SendMessages pass left to release them.
         PeriodicOrphanPoolSweep();
         MaybeFinishInitialBlockDownload();
+        PeriodicHeavierTipRetry();
 
         bool fSleep = true;
 

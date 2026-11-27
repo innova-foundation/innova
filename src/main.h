@@ -1367,6 +1367,7 @@ static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;
 bool BeatsBestTip(const CBlockIndex* pindex);
 /** Re-attempt the switch to a heavier valid tip; cs_main held. */
 bool RetryHeavierTip();
+void PeriodicHeavierTipRetry();
 bool DAGKnightFollowVirtual(CTxDB& txdb);
 uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
 uint256 GetLoadedChainTrust(CBlockIndex* pindex);

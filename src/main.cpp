@@ -17928,9 +17928,20 @@ static bool ReselectBestValidChain(CTxDB& txdb)
 bool RetryHeavierTip()
 {
     static int64_t nLastTry = 0;
-    if (GetTime() - nLastTry < 60)
+    if (!pindexBest || GetTime() - nLastTry < 60)
         return false;
     nLastTry = GetTime();
+    if (!DAGKnightForkChoiceActive(pindexBest))
+    {
+        CBlockIndex* pHeavier = SelectBestIndexFromLeaves(pindexBest, [](CBlockIndex* p, const CBlockIndex* pBest) {
+            return p != pBest && !p->IsInvalid() && (p->nFile != 0 || p->nBlockPos != 0) && BeatsBestTip(p);
+        });
+        if (pHeavier == pindexBest)
+            return false;
+        printf("RetryHeavierTip: held tip %s height %d outweighs the best tip %s; reselecting\n",
+               pHeavier->GetBlockHash().ToString().substr(0,20).c_str(), pHeavier->nHeight,
+               pindexBest->GetBlockHash().ToString().substr(0,20).c_str());
+    }
     CBlockIndex* pBefore = pindexBest;
     CTxDB txdb;
     ReselectBestValidChain(txdb);
@@ -23430,6 +23441,16 @@ void SendMessagesGlobal()
     // transactions become unconfirmed and spams other nodes.
     if (!fReindex && !IsInitialBlockDownload())
         ResendWalletTransactions();
+}
+
+// A held heavier tip is reselected at startup and at runtime, not only when mining.
+void PeriodicHeavierTipRetry()
+{
+    if (fImporting || fReindex || StartupRecoveryActive())
+        return;
+    TRY_LOCK(cs_main, lockMain);
+    if (lockMain)
+        RetryHeavierTip();
 }
 
 bool SendMessages(CNode* pto, bool fSendTrickle)
