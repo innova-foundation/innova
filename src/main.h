@@ -1367,6 +1367,7 @@ static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;
 bool BeatsBestTip(const CBlockIndex* pindex);
 /** Re-attempt the switch to a heavier valid tip; cs_main held. */
 bool RetryHeavierTip();
+void PeriodicHeavierTipRetry();
 bool DAGKnightFollowVirtual(CTxDB& txdb);
 uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
 uint256 GetLoadedChainTrust(CBlockIndex* pindex);
@@ -1530,6 +1531,7 @@ void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce);
 // A valid non-tip block from the mergeset fork within COMPETING_RELAY_DEPTH of the tip, so peers can merge it.
 // Below DAG_MERGE_DEPTH so a block still fits the merge window after crossing the network.
 static const int COMPETING_RELAY_DEPTH = 60;
+static const int64_t DAG_TIPS_ASK_INTERVAL = 30;
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;

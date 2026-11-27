@@ -515,6 +515,7 @@ public:
     int64_t nLastGetBlocksTime;
     int64_t nLastOrphanGetBlocksTime;
     int64_t nLastStallRecovery;
+    int64_t nLastDAGTipsAsk;
     int nChainHeight;
     int nBestKnownHeight;
     uint256 hashBestKnownBlock;
@@ -668,6 +669,7 @@ public:
         nLastGetBlocksTime = 0;
         nLastOrphanGetBlocksTime = 0;
         nLastStallRecovery = 0;
+        nLastDAGTipsAsk = 0;
         nChainHeight = -1;
         nBestKnownHeight = -1;
         hashBestKnownBlock = 0;
