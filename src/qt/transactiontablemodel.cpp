@@ -247,11 +247,13 @@ TransactionTableModel::TransactionTableModel(CWallet* wallet, WalletModel *paren
         fRefreshPending(false),
         fRetryScheduled(false),
         nRetryDelay(250),
-        nLastUpdate(0)
+        nLastUpdate(0),
+        nPendingSince(0)
 {
     columns << QString() << tr("Date") << tr("Type") << tr("Address") << tr("Narration") << tr("Amount") << tr("Finality");
 
     fRefreshPending = !priv->refreshWallet(priv->cachedWallet);
+    nPendingSince = QDateTime::currentMSecsSinceEpoch();
     if (fRefreshPending)
         scheduleRetry();
 
@@ -277,6 +279,8 @@ void TransactionTableModel::updateTransaction(const QString &hash, int status)
         if (vPending.size() > 256)
         {
             vPending.clear();
+            if (!fRefreshPending)
+                nPendingSince = nLastUpdate;
             fRefreshPending = true;
         }
         scheduleRetry();
@@ -299,7 +303,8 @@ void TransactionTableModel::retryPending()
     {
         // Rebuild once the burst has gone quiet, not on every retry while it lasts.
         QList<TransactionRecord> vRecords;
-        if (QDateTime::currentMSecsSinceEpoch() - nLastUpdate < 1000 ||
+        const qint64 nNow = QDateTime::currentMSecsSinceEpoch();
+        if ((nNow - nLastUpdate < 1000 && nNow - nPendingSince < 10000) ||
             !priv->refreshWallet(vRecords))
         {
             nRetryDelay = qMin(nRetryDelay * 2, 4000);
