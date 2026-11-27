@@ -873,9 +873,9 @@ BOOST_AUTO_TEST_CASE(reassign_does_not_wait_on_vnodes_under_send_lock)
     BOOST_CHECK_EQUAL(nQueued, 0U);
     BOOST_CHECK_EQUAL(nTo, -1);
 
-    // Uncontended, the same call queues the request.
+    // With cs_vNodes held by this thread (the production order), the same call queues the request.
     {
-        LOCK(stalled.node.cs_vSend);
+        LOCK2(cs_vNodes, stalled.node.cs_vSend);
         nQueued = ReassignStaleBlockRequests(&stalled.node, vStale, nBestHeight, GetTime(), nTo);
     }
     BOOST_CHECK_EQUAL(nQueued, 1U);
