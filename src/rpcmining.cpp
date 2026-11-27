@@ -1367,12 +1367,17 @@ Value finalityvotenote(const Array& params, bool fHelp)
     const size_t nColon = strOutpoint.find(':');
     if (nColon == std::string::npos || nColon != 64)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "outpoint must be txid:index");
+    if (!IsHex(strOutpoint.substr(0, nColon)))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "outpoint txid must be hex");
     const uint256 txhash(strOutpoint.substr(0, nColon));
-    const int nIndex = atoi(strOutpoint.substr(nColon + 1).c_str());
-    if (nIndex < 0)
+    const std::string strIndex = strOutpoint.substr(nColon + 1);
+    if (strIndex.empty() || strIndex.size() > 10 ||
+        strIndex.find_first_not_of("0123456789") != std::string::npos ||
+        strtoull(strIndex.c_str(), NULL, 10) > 0xFFFFFFFFULL)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "bad output index");
+    const uint32_t nIndex = (uint32_t)strtoull(strIndex.c_str(), NULL, 10);
     std::string strError;
-    if (!pwalletMain->SetVoteNoteDesignation(txhash, (uint32_t)nIndex,
+    if (!pwalletMain->SetVoteNoteDesignation(txhash, nIndex,
                                              strAction == "designate", strError))
         throw JSONRPCError(RPC_INVALID_PARAMETER, strError);
     return Value::null;

@@ -126,6 +126,14 @@ bool ComputeWalletShieldedTxPositions(
 
 namespace
 {
+// Wipes a seed copy on every return path.
+struct CDigestWipe
+{
+    PrivacyVNextDigest& d;
+    explicit CDigestWipe(PrivacyVNextDigest& dIn) : d(dIn) {}
+    ~CDigestWipe() { OPENSSL_cleanse(d.data(), d.size()); }
+};
+
 struct CWalletShieldedBlockContext
 {
     int nHeight;
@@ -11422,6 +11430,7 @@ bool CWallet::BuildPrivacyVNextFeeNote(
 
     PrivacyVNextDigest seedDigest;
     std::memcpy(seedDigest.data(), &vchPrivacyVNextSeed[0], 32);
+    const CDigestWipe seedDigestWipe(seedDigest);
     PrivacyVNextDigest genesis;
     const uint256 hashGenesis = GetGenesisBlockHash();
     std::memcpy(genesis.data(), hashGenesis.begin(), 32);
@@ -11742,6 +11751,7 @@ bool CWallet::CreatePrivacyVNextShield(
     // fee -- both cleartext -- does not give either note's value.
     PrivacyVNextDigest seedDigest;
     std::memcpy(seedDigest.data(), &vchPrivacyVNextSeed[0], 32);
+    const CDigestWipe seedDigestWipe(seedDigest);
     PrivacyVNextDigest genesis;
     const uint256 hashGenesis = GetGenesisBlockHash();
     std::memcpy(genesis.data(), hashGenesis.begin(), 32);
@@ -12989,6 +12999,7 @@ static bool PreparePrivacyVNextSpend(
 
     PrivacyVNextDigest seedDigest;
     std::memcpy(seedDigest.data(), &pwallet->vchPrivacyVNextSeed[0], 32);
+    const CDigestWipe seedDigestWipe(seedDigest);
     const uint256 hashGenesis = GetGenesisBlockHash();
     std::memcpy(genesisOut.data(), hashGenesis.begin(), 32);
     nNetworkOut = PrivacyVNextNetworkIdForWallet();
@@ -13047,6 +13058,7 @@ bool CWallet::DerivePrivacyVNextMixRecipient(const std::vector<uint256>& vRoster
     }
     PrivacyVNextDigest seedDigest;
     std::memcpy(seedDigest.data(), &vchPrivacyVNextSeed[0], 32);
+    const CDigestWipe seedDigestWipe(seedDigest);
     PrivacyVNextDigest genesis;
     const uint256 hashGenesis = GetGenesisBlockHash();
     std::memcpy(genesis.data(), hashGenesis.begin(), 32);
@@ -13587,9 +13599,11 @@ static bool PrivacyVNextCNRewardSecrets(const PrivacyVNextDigest& x0, const Priv
                                         std::string& strErrorOut)
 {
     std::vector<unsigned char> sum;
-    if (!Ed25519ScalarAdd(std::vector<unsigned char>(x0.begin(), x0.end()),
-                          std::vector<unsigned char>(s.begin(), s.end()), sum) ||
-        sum.size() != 32 || Ed25519ScalarIsZero(sum))
+    std::vector<unsigned char> a(x0.begin(), x0.end()), b(s.begin(), s.end());
+    const bool fAdded = Ed25519ScalarAdd(a, b, sum);
+    OPENSSL_cleanse(a.data(), a.size());
+    OPENSSL_cleanse(b.data(), b.size());
+    if (!fAdded || sum.size() != 32 || Ed25519ScalarIsZero(sum))
     {
         OPENSSL_cleanse(sum.data(), sum.size());
         strErrorOut = "CN reward spend key is degenerate";
@@ -13711,10 +13725,14 @@ bool CWallet::CreatePrivacyVNextCNCapsule(uint8_t nKind, const uint256& id,
                               fLocalFailure, strErrorOut))
         return false;
     std::vector<unsigned char> sum;
-    if (!Ed25519ScalarAdd(std::vector<unsigned char>(scanned.spendSecret.begin(), scanned.spendSecret.end()),
-                          std::vector<unsigned char>(sample.s.begin(), sample.s.end()), sum) ||
-        sum.size() != 32 || Ed25519ScalarIsZero(sum))
+    std::vector<unsigned char> a(scanned.spendSecret.begin(), scanned.spendSecret.end());
+    std::vector<unsigned char> b(sample.s.begin(), sample.s.end());
+    const bool fAdded = Ed25519ScalarAdd(a, b, sum);
+    OPENSSL_cleanse(a.data(), a.size());
+    OPENSSL_cleanse(b.data(), b.size());
+    if (!fAdded || sum.size() != 32 || Ed25519ScalarIsZero(sum))
     {
+        OPENSSL_cleanse(sum.data(), sum.size());
         strErrorOut = "CN payout capsule failed its spend self-check";
         return false;
     }
@@ -15089,6 +15107,7 @@ bool CWallet::BuildVoteProvisionShield(const std::string& strFromAddress, int64_
     const int64_t nShielded = nSelected - nFee;
     PrivacyVNextDigest seedDigest;
     std::memcpy(seedDigest.data(), &vchPrivacyVNextSeed[0], 32);
+    const CDigestWipe seedDigestWipe(seedDigest);
     PrivacyVNextDigest genesis;
     const uint256 hashGenesis = GetGenesisBlockHash();
     std::memcpy(genesis.data(), hashGenesis.begin(), 32);

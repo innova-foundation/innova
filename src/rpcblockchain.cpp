@@ -1427,33 +1427,12 @@ Value gettxout(const Array& params, bool fHelp)
         CBlockIndex* pindex = (*mi).second;
         if (pindex->IsInMainChain())
         {
-          bool isSpent=false;
-          CBlockIndex* p = pindex;
-          p=p->pnext;
-          for (; p; p = p->pnext)
-          {
-            CBlock block;
-            CBlockIndex* pblockindex = mapBlockIndex[p->GetBlockHash()];
-            block.ReadFromDisk(pblockindex, true);
-            for (const CTransaction& tx : block.vtx)
-            {
-              for (const CTxIn& txin : tx.vin)
-              {
-                if( hash == txin.prevout.hash &&
-                   (int64_t)txin.prevout.n )
-                {
-                  printf("spent at block %s\n", block.GetHash().GetHex().c_str());
-                  isSpent=true; break;
-                }
-              }
-
-              if(isSpent) break;
-            }
-
-            if(isSpent) break;
-          }
-
-          if(isSpent)
+          // The tx index records the spend of each output on the main chain.
+          CTxDB txdb("r");
+          CTxIndex txindex;
+          if (!txdb.ReadTxIndex(hash, txindex))
+            return Value::null;
+          if ((unsigned int)n < txindex.vSpent.size() && !txindex.vSpent[n].IsNull())
             return Value::null;
 
           ret.push_back(Pair("confirmations", pindexBest->nHeight - pindex->nHeight + 1));

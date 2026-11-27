@@ -27,10 +27,27 @@
 #include <sstream>
 #include <algorithm>
 #include <limits>
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 using namespace json_spirit;
 using namespace std;
+
+namespace
+{
+// Wipes a secret copy on every exit, throws included.
+template <typename T>
+struct CWipeOnExit
+{
+    T& v;
+    explicit CWipeOnExit(T& vIn) : v(vIn) {}
+    ~CWipeOnExit()
+    {
+        if (!v.empty())
+            OPENSSL_cleanse(&v[0], v.size());
+    }
+};
+}
 
 extern CWallet* pwalletMain;
 
@@ -306,10 +323,12 @@ Value z_importiv5seed(const Array& params, bool fHelp)
 
     EnsureWalletIsUnlocked();
 
-    const std::string strSeed = params[0].get_str();
+    std::string strSeed = params[0].get_str();
+    const CWipeOnExit<std::string> wipeSeedHex(strSeed);
     if (strSeed.size() != 64 || !IsHex(strSeed))
         throw JSONRPCError(RPC_INVALID_PARAMETER, "an IV5 seed is 64 hex characters");
-    const std::vector<unsigned char> vchSeed = ParseHex(strSeed);
+    std::vector<unsigned char> vchSeed = ParseHex(strSeed);
+    const CWipeOnExit<std::vector<unsigned char> > wipeSeed(vchSeed);
     CKeyingMaterial seed(vchSeed.begin(), vchSeed.end());
 
     uint32_t nAddressIndexHint = 0;
@@ -367,8 +386,10 @@ Value z_exportphrase(const Array& params, bool fHelp)
     if (!pwalletMain->GetPrivacyVNextSeed(seed))
         throw JSONRPCError(RPC_WALLET_ERROR, "this wallet holds no unlocked IV5 seed");
 
-    const std::vector<unsigned char> vEntropy(seed.begin(), seed.end());
+    std::vector<unsigned char> vEntropy(seed.begin(), seed.end());
+    const CWipeOnExit<std::vector<unsigned char> > wipeEntropy(vEntropy);
     std::string strMnemonic;
+    const CWipeOnExit<std::string> wipeMnemonic(strMnemonic);
     std::string strError;
     if (!BIP39EntropyToMnemonic(vEntropy, strMnemonic, strError))
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
@@ -434,13 +455,16 @@ Value z_importphrase(const Array& params, bool fHelp)
 
     EnsureWalletIsUnlocked();
 
-    const std::string strPhrase = params[0].get_str();
+    std::string strPhrase = params[0].get_str();
+    const CWipeOnExit<std::string> wipePhrase(strPhrase);
     std::string strError;
     std::vector<unsigned char> vEntropy;
+    const CWipeOnExit<std::vector<unsigned char> > wipeEntropy(vEntropy);
     if (!BIP39MnemonicToEntropy(strPhrase, vEntropy, strError))
         throw JSONRPCError(RPC_INVALID_PARAMETER, strError);
 
     std::vector<unsigned char> vSeedBytes;
+    const CWipeOnExit<std::vector<unsigned char> > wipeSeedBytes(vSeedBytes);
     if (!HDShieldedSeedFromEntropy(vEntropy, vSeedBytes, strError))
         throw JSONRPCError(RPC_INVALID_PARAMETER, strError);
     CKeyingMaterial seed(vSeedBytes.begin(), vSeedBytes.end());
