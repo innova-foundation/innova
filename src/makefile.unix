@@ -393,6 +393,7 @@ TEST_OBJS= \
     obj/test/reward_display_tests.o \
     obj/test/ladder_pin_tests.o \
     obj/test/blockindex_nsize_tests.o \
+    obj/test/size_penalty_overflow_tests.o \
     obj/test/cn_rescan_tests.o \
     obj/test/boundary_b_schedule_tests.o \
     obj/test/supply_cap_tests.o \

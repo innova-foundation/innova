@@ -1932,7 +1932,17 @@ int64_t ApplyBlockSizePenaltyBytes(int64_t nReward, unsigned int nBlockBytes,
     int64_t nPenalty = GetBlockSizePenalty(nBlockBytes, nMedian);
     if (nPenalty > 0 && nReward > 0)
     {
-        int64_t nPenaltyAmount = (nReward * nPenalty) / COIN;
+        int64_t nPenaltyAmount;
+        if (pindexPrev->nHeight + 1 >= GetRules5205Height())
+        {
+            nPenaltyAmount = (int64_t)(((__int128)nReward * nPenalty) / COIN);
+            if (nPenaltyAmount > nReward) nPenaltyAmount = nReward;
+        }
+        else
+        {
+            // Pre-fork: the shipped code divides the wrapped product unsigned.
+            nPenaltyAmount = (int64_t)(((uint64_t)nReward * (uint64_t)nPenalty) / (uint64_t)COIN);
+        }
         nReward -= nPenaltyAmount;
         if (nReward < 0) nReward = 0;
     }
@@ -5738,42 +5748,38 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
 
     if (tx.IsShielded())
     {
+        // Collect first: a recursive remove can erase entries an iterator still points at.
+        std::set<uint256> setDoomed;
         for (const CShieldedSpendDescription& spend : tx.vShieldedSpend)
-        {
-            for (std::map<uint256, CTransaction>::iterator mi = mapTx.begin(); mi != mapTx.end(); )
+            for (std::map<uint256, CTransaction>::const_iterator mi = mapTx.begin(); mi != mapTx.end(); ++mi)
             {
                 const CTransaction& txPool = mi->second;
-                if (txPool.GetHash() == tx.GetHash()) { ++mi; continue; }
-                if (!txPool.IsShielded()) { ++mi; continue; }
-
-                bool fConflict = false;
+                if (mi->first == tx.GetHash() || !txPool.IsShielded())
+                    continue;
                 for (const CShieldedSpendDescription& poolSpend : txPool.vShieldedSpend)
-                {
                     if (poolSpend.nullifier == spend.nullifier)
                     {
-                        fConflict = true;
+                        setDoomed.insert(mi->first);
                         break;
                     }
-                }
-                if (fConflict)
-                {
-                    CTransaction txToRemove = txPool;
-                    ++mi;
-                    remove(txToRemove, true);
-                }
-                else
-                {
-                    ++mi;
-                }
             }
+        for (const uint256& hashDoomed : setDoomed)
+        {
+            std::map<uint256, CTransaction>::const_iterator mi = mapTx.find(hashDoomed);
+            if (mi == mapTx.end())
+                continue;
+            const CTransaction txToRemove = mi->second;
+            remove(txToRemove, true);
         }
     }
 
-    if (tx.IsPrivacyVNext())
+    // Callers pass connected txs, so the proofs are not re-verified here.
+    if (tx.IsPrivacyVNext() &&
+        (!mapPrivacyVNextNullifier.empty() || !mapPrivacyVNextAttestation.empty()))
     {
         PrivacyVNextStateEffects effects;
         const PrivacyVNextPayloadValidation validation =
-            ExtractPrivacyVNextPayloadEffects(
+            ExtractPrivacyVNextConnectedPayloadEffects(
                 static_cast<uint32_t>(tx.nVersion),
                 tx.privacyVNext.vchPayload, effects);
         if (!validation.IsValid())
@@ -5781,11 +5787,13 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
             StartShutdown();
             return error("CTxMemPool::removeConflicts: accepted IV5 payload cannot be decoded");
         }
+        std::vector<uint256> vSpent;
         for (size_t i = 0; i < effects.keyImages.size(); ++i)
         {
             uint256 keyImage;
             memcpy(keyImage.begin(), effects.keyImages[i].data(),
                    effects.keyImages[i].size());
+            vSpent.push_back(keyImage);
             std::map<uint256, CShieldedNullifierSpent>::const_iterator spentIt =
                 mapPrivacyVNextNullifier.find(keyImage);
             if (spentIt == mapPrivacyVNextNullifier.end() ||
@@ -5799,6 +5807,8 @@ bool CTxMemPool::removeConflicts(const CTransaction &tx)
                 remove(txToRemove, true);
             }
         }
+        // A pending attestation of a note this tx spent can no longer connect.
+        EvictPrivacyVNextAttestationsSpentBy(vSpent, tx.GetHash());
         // A spend of an attested note is legitimate and deregisters the node,
         // but a second attestation of the same note is not, so only a pending
         // attestation is evicted here and never a pending spend.
@@ -17378,7 +17388,10 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew,
 
     // Delete redundant memory transactions
     for (CTransaction& tx : vtx)
+    {
         mempool.remove(tx);
+        mempool.removeConflicts(tx);
+    }
     RemoveMergesetAcceptedFromMempool(txdb, pindexNew);
 
     // Remove txs from DAG sibling blocks
