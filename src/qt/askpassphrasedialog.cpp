@@ -3,6 +3,7 @@
 
 #include "guiconstants.h"
 #include "walletmodel.h"
+#include "iv5rpcbridge.h"
 
 #include <QMessageBox>
 #include <QPushButton>
@@ -17,7 +18,8 @@ AskPassphraseDialog::AskPassphraseDialog(Mode mode, QWidget *parent) :
     ui(new Ui::AskPassphraseDialog),
     mode(mode),
     model(0),
-    fCapsLock(false)
+    fCapsLock(false),
+    fBusy(false)
 {
     ui->setupUi(this);
     ui->passEdit1->setMaxLength(MAX_PASSPHRASE_SIZE);
@@ -181,17 +183,27 @@ void AskPassphraseDialog::accept()
     case ChangePass:
         if(newpass1 == newpass2)
         {
-            if(model->changePassphrase(oldpass, newpass1))
-            {
-                QMessageBox::information(this, tr("Wallet encrypted"),
-                                     tr("Wallet passphrase was successfully changed."));
-                QDialog::accept(); // Success
-            }
-            else
-            {
-                QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                     tr("The passphrase entered for the wallet decryption was incorrect."));
-            }
+            // Re-encrypting the keys waits on cs_wallet, which a rescan can hold for a long time.
+            fBusy = true;
+            setEnabled(false);
+            WalletModel* m = model;
+            Iv5Rpc::RunLongAsync(this, [m, oldpass, newpass1]() {
+                return m->changePassphrase(oldpass, newpass1);
+            }, [this](bool fOk) {
+                fBusy = false;
+                setEnabled(true);
+                if (fOk)
+                {
+                    QMessageBox::information(this, tr("Wallet encrypted"),
+                                         tr("Wallet passphrase was successfully changed."));
+                    QDialog::accept(); // Success
+                }
+                else
+                {
+                    QMessageBox::critical(this, tr("Wallet encryption failed"),
+                                         tr("The passphrase entered for the wallet decryption was incorrect."));
+                }
+            });
         }
         else
         {
@@ -200,6 +212,13 @@ void AskPassphraseDialog::accept()
         }
         break;
     }
+}
+
+void AskPassphraseDialog::reject()
+{
+    if (fBusy)
+        return;
+    QDialog::reject();
 }
 
 void AskPassphraseDialog::textChanged()
