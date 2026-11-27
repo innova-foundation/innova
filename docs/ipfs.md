@@ -35,13 +35,16 @@ WantedBy=multi-user.target
 |---|---|---|
 | `-ipfsapi=<host:port>` | `127.0.0.1:5001` | IPFS HTTP API |
 | `-ipfsfallback=<url>` | none | API used when `-ipfsapi` is unreachable (a pinning service exposing `/api/v0`) |
-| `-ipfsproxy=<ip:port>` | `-onion`, `-tor` or `-proxy` | SOCKS5 proxy for any non-loopback endpoint |
+| `-ipfsproxy=<ip:port>` | `-tor`, else `-proxy`, else the bundled tor with `-nativetor` | SOCKS5 proxy for any non-loopback endpoint; `0` = none |
 | `-ipfstimeout=<s>` | 600 | total time for one request |
 | `-ipfsconnecttimeout=<s>` | 15 | connect time |
 | `-ipfsmaxfile=<MiB>` | 100 | largest attachment |
 
 Loopback endpoints are always reached directly; every other endpoint goes through
 the proxy when one is configured.
+With `-onlynet` set to Tor only and no proxy, non-loopback endpoints are refused.
+
+Caps: an attachment is at most `-ipfsmaxfile` MiB (100), one request may take `-ipfstimeout` seconds (600) and a connect `-ipfsconnecttimeout` seconds (15).
 
 ## Attachments
 
