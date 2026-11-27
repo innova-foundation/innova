@@ -659,7 +659,7 @@ def main():
                     spend_txid = rpc(0, "z_iv5transfer", ZADDR, round(other + 1, 8))["txid"]
                     log("CN reward spend", spend_txid, "at height", h)
                 except Exception as e:
-                    stats["spend_err"].append(str(e)[:160])
+                    stats["spend_err"].append(str(e)[:400])
     final = checkpoint("final")
     if not crossed_g:
         set_mining(True, (0,))
