@@ -758,4 +758,79 @@ BOOST_AUTO_TEST_CASE(name_new_over_an_incumbent_is_refused_without_a_reset)
     BOOST_CHECK_EQUAL(incumbent.vtxPos.back().nHeight, RESET_REHEARSAL_HEIGHT - 1);
 }
 
+namespace
+{
+void PushNameOp(CNameRecord& rec, int op, int nHeight)
+{
+    CNameIndex ind;
+    ind.nHeight = nHeight;
+    ind.op = op;
+    rec.vtxPos.push_back(ind);
+    if (op == OP_NAME_NEW)
+        rec.nLastActiveChainIndex = rec.vtxPos.size() - 1;
+    BOOST_REQUIRE(TrimNameHistory(rec));
+}
+
+// Mirrors the disconnect step: pop the tail, re-activate the prior registration.
+bool PopNameOp(CNameRecord& rec)
+{
+    const int op = rec.vtxPos.back().op;
+    rec.vtxPos.pop_back();
+    if (rec.vtxPos.empty() || op != OP_NAME_NEW)
+        return true;
+    for (int j = (int)rec.vtxPos.size() - 1; j >= 0; --j)
+        if (rec.vtxPos[j].op == OP_NAME_NEW)
+        {
+            rec.nLastActiveChainIndex = j;
+            return true;
+        }
+    return false;
+}
+}
+
+BOOST_AUTO_TEST_CASE(trim_keeps_prior_registration_across_delete_then_new)
+{
+    CNameRecord rec;
+    int h = 1;
+    PushNameOp(rec, OP_NAME_NEW, h++);
+    for (unsigned int i = 0; i < NAMEINDEX_CHAIN_SIZE + 20; ++i)
+        PushNameOp(rec, OP_NAME_UPDATE, h++);
+    PushNameOp(rec, OP_NAME_DELETE, h++);
+    PushNameOp(rec, OP_NAME_NEW, h++);
+    BOOST_CHECK_EQUAL(rec.vtxPos.front().op, OP_NAME_NEW);
+    BOOST_CHECK_EQUAL(rec.vtxPos.front().nHeight, 1);
+
+    BOOST_REQUIRE(PopNameOp(rec));
+    BOOST_CHECK_EQUAL(rec.nLastActiveChainIndex, 0);
+    BOOST_CHECK_EQUAL(rec.vtxPos.back().op, OP_NAME_DELETE);
+
+    // A second registration cycle lets the oldest one go, but never the one before the tail.
+    PushNameOp(rec, OP_NAME_NEW, h++);
+    for (unsigned int i = 0; i < NAMEINDEX_CHAIN_SIZE + 5; ++i)
+        PushNameOp(rec, OP_NAME_UPDATE, h++);
+    PushNameOp(rec, OP_NAME_DELETE, h++);
+    PushNameOp(rec, OP_NAME_NEW, h++);
+    BOOST_CHECK_EQUAL(rec.vtxPos.front().op, OP_NAME_NEW);
+    BOOST_CHECK(rec.vtxPos.front().nHeight > 1);
+    const int nPrior = rec.vtxPos.front().nHeight;
+    BOOST_REQUIRE(PopNameOp(rec));
+    BOOST_CHECK_EQUAL(rec.vtxPos[rec.nLastActiveChainIndex].nHeight, nPrior);
+}
+
+BOOST_AUTO_TEST_CASE(trim_bounds_history_without_cutting_active_chain)
+{
+    CNameRecord rec;
+    int h = 1;
+    for (int r = 0; r < 4; ++r)
+    {
+        PushNameOp(rec, OP_NAME_NEW, h++);
+        for (int i = 0; i < 400; ++i)
+            PushNameOp(rec, OP_NAME_UPDATE, h++);
+    }
+    BOOST_CHECK(rec.vtxPos.size() <= NAMEINDEX_CHAIN_SIZE + 401);
+    BOOST_CHECK_EQUAL(rec.vtxPos.front().op, OP_NAME_NEW);
+    BOOST_CHECK_EQUAL(rec.vtxPos[rec.nLastActiveChainIndex].op, OP_NAME_NEW);
+    BOOST_CHECK_EQUAL(rec.vtxPos.size() - rec.nLastActiveChainIndex, 401u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -6,6 +6,10 @@
 
 #include <string.h>
 
+#include <array>
+#include <map>
+#include <mutex>
+
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -64,12 +68,34 @@ std::vector<unsigned char> NameAd(const char* tag, const std::vector<unsigned ch
     return ad;
 }
 
+// The key depends only on the public name, so derivations are cached.
+const size_t NAME_KEY_CACHE_MAX = 1024;
+std::mutex csNameKeyCache;
+std::map<std::vector<unsigned char>, std::array<uint8_t, 32> > mapNameKeyCache;
+
 bool NameKey(const std::vector<unsigned char>& vchName, uint8_t key[32])
 {
+    {
+        std::lock_guard<std::mutex> lock(csNameKeyCache);
+        auto it = mapNameKeyCache.find(vchName);
+        if (it != mapNameKeyCache.end())
+        {
+            memcpy(key, it->second.data(), 32);
+            return true;
+        }
+    }
     static const char SALT[] = "innova-idns-enc1";
-    return PKCS5_PBKDF2_HMAC(vchName.empty() ? "" : (const char*)&vchName[0], vchName.size(),
-                             (const unsigned char*)SALT, sizeof(SALT) - 1,
-                             IDNS_ENC1_PBKDF2_ITERATIONS, EVP_sha256(), 32, key) == 1;
+    if (PKCS5_PBKDF2_HMAC(vchName.empty() ? "" : (const char*)&vchName[0], vchName.size(),
+                          (const unsigned char*)SALT, sizeof(SALT) - 1,
+                          IDNS_ENC1_PBKDF2_ITERATIONS, EVP_sha256(), 32, key) != 1)
+        return false;
+    std::lock_guard<std::mutex> lock(csNameKeyCache);
+    if (mapNameKeyCache.size() >= NAME_KEY_CACHE_MAX)
+        mapNameKeyCache.clear();
+    std::array<uint8_t, 32> a;
+    memcpy(a.data(), key, 32);
+    mapNameKeyCache[vchName] = a;
+    return true;
 }
 
 void Hint(const uint8_t x25519[32], uint8_t out[4])
