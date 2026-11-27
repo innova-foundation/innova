@@ -4,11 +4,13 @@
 #include <QFutureWatcher>
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
 #include <QtConcurrent/QtConcurrentRun>
 
 class QThreadPool;
+class QWidget;
 
 // GUI-side access to the v5 RPCs used by the privacy, seed and staking pages.
 // Separate from WalletModel's legacy bridge; the whitelist is the set of reachable verbs.
@@ -335,6 +337,10 @@ QThreadPool* LongPool();
 // Waits for queued work and refuses new work; called before the core shuts down.
 void WaitIdle();
 bool Closed();
+
+// Disables the enabled input controls under root; RestoreControls re-enables exactly those.
+QList<QPointer<QWidget> > DisableControls(QWidget* root);
+void RestoreControls(const QList<QPointer<QWidget> >& controls);
 
 template <typename Work, typename Done>
 void RunAsyncOn(QThreadPool* pool, QObject* ctx, Work work, Done done)

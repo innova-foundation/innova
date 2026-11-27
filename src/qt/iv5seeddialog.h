@@ -2,6 +2,8 @@
 #define IV5SEEDDIALOG_H
 
 #include <QDialog>
+#include <QList>
+#include <QPointer>
 
 class WalletModel;
 
@@ -27,6 +29,12 @@ public:
 
     void setModel(WalletModel* model);
 
+public slots:
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
 private slots:
     void refreshStatus();
     void createSeed();
@@ -42,6 +50,10 @@ private slots:
 private:
     bool requireEncrypted(const QString& strAction);
     void wipe();
+    void setBusy(bool fBusy);
+
+    bool m_busy;
+    QList<QPointer<QWidget> > m_disabled;
 
     WalletModel* m_model;
     QLabel* m_state;
