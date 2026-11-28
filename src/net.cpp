@@ -2633,11 +2633,6 @@ bool OpenNetworkConnectionSimple(const CAddress& addrConnect, const char *strDes
 {
     if (fShutdown)
         return false;
-    // Background dials obey -connect and the reachable-network limits.
-    if (mapArgs.count("-connect") && mapMultiArgs["-connect"].size() > 0)
-        return false;
-    if (!strDest && IsLimited(addrConnect))
-        return false;
     if (!strDest) {
         if (IsLocal(addrConnect) ||
             FindNode((CService) addrConnect) || CNode::IsBanned(addrConnect) ||
