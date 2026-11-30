@@ -17407,6 +17407,54 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew,
     return true;
 }
 
+
+// Replays the derived tree store off block connection once the tip is quiet.
+std::atomic<bool> fPrivacyVNextTreeStoreStale(false);
+
+bool CatchUpPrivacyVNextTreeStore()
+{
+    AssertLockHeld(cs_main);
+    if (!fPrivacyVNextTreeStoreStale || pindexBest == NULL ||
+        !IsBoundaryBActiveAtHeight(nBestHeight))
+        return true;
+    fPrivacyVNextTreeStoreStale = false;
+    const int nStoreEpoch = GetEpochForHeight(nBestHeight) - 1;
+    CTxDB txdb;
+    std::string strStoreError;
+    if (!SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError))
+    {
+        printf("CatchUpPrivacyVNextTreeStore: IV5 tree store did not reach epoch %d: %s\n",
+               nStoreEpoch, strStoreError.c_str());
+        fPrivacyVNextTreeStoreStale = true;
+        return false;
+    }
+    if (IsPrivacyVNextLeafIndexAssignmentHeld())
+        return true;
+    LOCK(cs_setpwalletRegistered);
+    for (CWallet* pwallet : setpwalletRegistered)
+    {
+        std::string strWalletError;
+        if (!pwallet->AssignPrivacyVNextLeafIndices(nStoreEpoch, strWalletError))
+            printf("CatchUpPrivacyVNextTreeStore: IV5 wallet leaf indices through epoch %d: %s\n",
+                   nStoreEpoch, strWalletError.c_str());
+    }
+    return true;
+}
+
+void ThreadPrivacyVNextTreeStore(void* parg)
+{
+    RenameThread("innova-iv5tree");
+    while (!fShutdown)
+    {
+        MilliSleep(500);
+        if (!fPrivacyVNextTreeStoreStale || GetTime() - nTimeBestReceived < 2)
+            continue;
+        TRY_LOCK(cs_main, lockMain);
+        if (lockMain)
+            CatchUpPrivacyVNextTreeStore();
+    }
+}
+
 bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanentInvalid,
                           CBlockFailReason* pFailReason, bool* pfReorgPolicyRefused)
 {
@@ -17701,11 +17749,9 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
             }
         }
 
-        std::string strStoreError;
         BLOCK_PHASE(BP_IV5_TREE);
-        if (!SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError))
-            printf("SetBestChain: IV5 tree store did not reach epoch %d: %s\n",
-                   nStoreEpoch, strStoreError.c_str());
+        if (!PrivacyVNextTreeStoreAtEpoch(txdb, nStoreEpoch))
+            fPrivacyVNextTreeStoreStale = true;
       }
 
       // Assign leaf indices even during initial download: an epoch passed unassigned is never

@@ -10421,6 +10421,7 @@ bool ProduceFinalityVote()
 
     std::map<CKeyID, CFinalityVoteCoinGroup> mapGroups;
     CTxDB txdb("r");
+    CatchUpPrivacyVNextTreeStore();
 
     // Both anonymous tiers, each self-gated: the legacy nullstake vote where allowed and the
     // IV5 note vote. Reached only from the anonymous-lane exit below.

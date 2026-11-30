@@ -388,8 +388,8 @@ BOOST_AUTO_TEST_CASE(a_store_from_another_branch_is_not_a_resume_point)
     const std::vector<unsigned char> oldEpochState = oldState;
     std::vector<PrivacyVNextOutputLeaf> vTail(vOld.begin() + nEpoch, vOld.end());
     BOOST_REQUIRE_MESSAGE(GrowPrivacyVNextTreeStore(txdb, vTail, oldState, strError), strError);
-    BOOST_CHECK(PrivacyVNextTreeStoreHolds(txdb, oldEpochState));
-    BOOST_CHECK(PrivacyVNextTreeStoreHolds(txdb, oldState));
+    BOOST_CHECK(PrivacyVNextTreeStoreHolds(txdb, nEpoch, oldEpochState));
+    BOOST_CHECK(PrivacyVNextTreeStoreHolds(txdb, vOld.size(), oldState));
 
     // The new branch reaches the same sizes with different leaves.
     std::vector<unsigned char> newEpochState = EmptyVNextTreeState();
@@ -407,7 +407,7 @@ BOOST_AUTO_TEST_CASE(a_store_from_another_branch_is_not_a_resume_point)
         newEpochState.swap(next);
     }
     BOOST_REQUIRE_EQUAL(nNewSize, (uint64_t)nEpoch);
-    BOOST_CHECK(!PrivacyVNextTreeStoreHolds(txdb, newEpochState));
+    BOOST_CHECK(!PrivacyVNextTreeStoreHolds(txdb, nEpoch, newEpochState));
 
     // What the old resume did: trim to the size match and grow the new tail on top.
     std::vector<unsigned char> newState = newEpochState;

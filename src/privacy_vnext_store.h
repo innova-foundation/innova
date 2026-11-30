@@ -30,10 +30,13 @@ bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
                                std::string& strErrorOut);
 
 // True when the store recorded exactly this frontier at its size, so its prefix is that tree.
-bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, const std::vector<unsigned char>& treeState);
+bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, uint64_t nSize,
+                                const std::vector<unsigned char>& treeState);
 
 // Bring the store in line with the persisted epoch chain through `nThroughEpoch`.
 // Idempotent; a failure must be logged and retried, never fail block processing.
+// True when the store already matches the frontier recorded for nEpoch.
+bool PrivacyVNextTreeStoreAtEpoch(CTxDB& txdb, int nEpoch);
 bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                                std::string& strErrorOut);
 

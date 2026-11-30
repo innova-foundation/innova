@@ -172,13 +172,9 @@ bool GrowPrivacyVNextTreeStore(CTxDB& txdb,
     return true;
 }
 
-bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, const std::vector<unsigned char>& treeState)
+bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, uint64_t nSize,
+                                const std::vector<unsigned char>& treeState)
 {
-    std::vector<unsigned char> vchRoot;
-    uint64_t nSize = 0;
-    std::string strError;
-    if (!DecodePrivacyVNextTreeState(treeState, vchRoot, nSize, strError))
-        return false;
     if (nSize == 0)
         return true;
     uint64_t nStored = 0;
@@ -312,6 +308,21 @@ bool CollectPrivacyVNextEpochLeaves(
     return true;
 }
 
+bool PrivacyVNextTreeStoreAtEpoch(CTxDB& txdb, int nEpoch)
+{
+    if (nEpoch < 0)
+        return true;
+    CEpochState target;
+    if (!g_dagManager.GetEpochState(nEpoch, target) ||
+        target.nSerVersion < EPOCHSTATE_SER_VERSION_V4)
+        return true;
+    uint64_t nStored = 0;
+    if (!txdb.ReadPrivacyVNextTreeStoreSize(nStored))
+        nStored = 0;
+    return nStored == target.nVNextTreeSize &&
+           PrivacyVNextTreeStoreHolds(txdb, target.nVNextTreeSize, target.vchVNextTreeState);
+}
+
 bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                                std::string& strErrorOut)
 {
@@ -329,7 +340,7 @@ bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
     if (!txdb.ReadPrivacyVNextTreeStoreSize(nStored))
         nStored = 0;
     if (nStored == target.nVNextTreeSize &&
-        PrivacyVNextTreeStoreHolds(txdb, target.vchVNextTreeState))
+        PrivacyVNextTreeStoreHolds(txdb, target.nVNextTreeSize, target.vchVNextTreeState))
         return true;
 
     // Resume from the last epoch boundary whose frontier the store recorded. A reorg can
@@ -346,7 +357,7 @@ bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                 state.nSerVersion < EPOCHSTATE_SER_VERSION_V4)
                 continue;
             if (state.nVNextTreeSize > nStored ||
-                !PrivacyVNextTreeStoreHolds(txdb, state.vchVNextTreeState))
+                !PrivacyVNextTreeStoreHolds(txdb, state.nVNextTreeSize, state.vchVNextTreeState))
                 continue;
             nResume = nEpoch;
             nResumeSize = state.nVNextTreeSize;

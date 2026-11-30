@@ -1093,6 +1093,10 @@ extern std::atomic<uint64_t> nLastStakeWeight;
 extern std::atomic<uint64_t> nLastStakeMinWeight;
 extern const std::string strMessageMagic;
 extern int64_t nTimeBestReceived;
+extern std::atomic<bool> fPrivacyVNextTreeStoreStale;
+void ThreadPrivacyVNextTreeStore(void* parg);
+// Replays a stale tree store now; cs_main must be held.
+bool CatchUpPrivacyVNextTreeStore();
 extern CCriticalSection cs_setpwalletRegistered;
 extern std::set<CWallet*> setpwalletRegistered;
 extern unsigned char pchMessageStart[4];
