@@ -592,7 +592,7 @@ void StopDAGKnightShadow()
     s->fAbort = true;
     s->cv.notify_all();
     pthread_join(s->thread, NULL);
-    // Not freed: a validation or RPC thread may still hold the pointer. Callers see fStop.
+    // Retired, not freed: a validation or RPC thread may still hold the pointer. Callers see fStop.
     std::lock_guard<std::mutex> lk(s->mtx);
     s->queue.clear();
     s->results.clear();
@@ -600,6 +600,8 @@ void StopDAGKnightShadow()
     s->store.clear();
     s->pendingChildren.clear();
     s->rule.reset();
+    static std::vector<Shadow*> vRetired;
+    vRetired.push_back(s);
     g_shadow = NULL;
 }
 

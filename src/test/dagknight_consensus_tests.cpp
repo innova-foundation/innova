@@ -1909,6 +1909,9 @@ CostRow Cost(const CBlockIndex* pWant, F grow, int nGrow)
 }
 bool CostWithin(const CostRow& r)
 {
+#if defined(__SANITIZE_ADDRESS__)
+    return true; // sanitizer builds do not keep the timing ratio MachineScale assumes
+#endif
     const double k = MachineScale();
     return r.dBlock < 100 * k && r.dCold < 2000 * k;
 }
