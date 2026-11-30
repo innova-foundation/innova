@@ -11,6 +11,9 @@ New:
 - Nyx v2 messenger in the wallet, with file attachments stored on IPFS through an optional kubo node over its HTTP API, routed over Tor when the node is Tor-only. See `docs/ipfs.md`.
 
 Changes and fixes:
+- Mainnet: fixes the halt at block 8,939,041; a node now reselects a held heavier tip on its own, and fetches competing DAG leaves it missed.
+- Chain selection: one equal-work tie rule (lower hash) for the best tip, DAG tip and selected parent.
+- IV5: the tree store recovers correctly after a reorg across an epoch, without stalling block connection.
 - Bootstrap: the download is checked against the GitHub release checksum, and its tip must equal a compiled checkpoint.
 - Sync, IBD and reindex fixes.
 - Qt: the wallet stays responsive during sync and long operations.
