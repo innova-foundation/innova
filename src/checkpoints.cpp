@@ -97,12 +97,13 @@ namespace Checkpoints
         ( 6750000, uint256("0x000000a86c88b161a6c013963911d4bcd5e6a65fd7ba81c3474f5cfa1a384c64") )
         ( 7750000, uint256("0x00000000523d02837bf00acee580aa7e4443b6da34929b8b2caa7116e10c353a") )
         ( 8880000, uint256("0x0000008fd4f2f945d7dbba10cd54a3a18668e2100da7be4dd11a5db22307ede0") )
+        ( 8939040, uint256("0x0000021d93edebd93478f16c4cb4e7dafb9ba2e5490e7a1036ba71f6bc6df1c8") )
 	;
 
   static const CCheckpointData data = {
         &mapCheckpoints,
-        1795183738, // * UNIX timestamp of last checkpoint block (8,880,000)
-        10400000,   // * approximate transactions up to the last checkpoint (progress estimate only)
+        1795960509, // * UNIX timestamp of last checkpoint block (8,939,040)
+        10460000,   // * approximate transactions up to the last checkpoint (progress estimate only)
         5000.0      // * estimated number of transactions per day after checkpoint
     };
 

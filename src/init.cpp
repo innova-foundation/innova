@@ -3719,6 +3719,8 @@ bool AppInit2()
     // Re-proves the payloads assume-valid skipped, so a node that synced fast does not
     // trust this binary's assertion forever.
     NewThread(ThreadPrivacyVNextBackgroundVerify, NULL);
+    fPrivacyVNextTreeStoreStale = true;
+    NewThread(ThreadPrivacyVNextTreeStore, NULL);
     LoadFinalityVoteLaneHistory();
     // Also prunes tracker state once per epoch, so it runs with voting disabled too.
     NewThread(ThreadFinalityVoter, NULL);

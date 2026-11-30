@@ -365,4 +365,77 @@ BOOST_AUTO_TEST_CASE(paths_serve_an_anchor_older_than_the_store)
                                            vchMismatched, strError));
 }
 
+// A reorg can replace leaves below the stored size. Resuming on a size match alone keeps the
+// abandoned leaves and every later witness fails to fold; the recorded frontier refuses it.
+BOOST_AUTO_TEST_CASE(a_store_from_another_branch_is_not_a_resume_point)
+{
+    CTxDB txdb("r+");
+    std::string strError;
+
+    std::vector<PrivacyVNextOutputLeaf> vOld, vNew;
+    for (uint64_t i = 0; i < 80; ++i)
+    {
+        vOld.push_back(StoreTestLeaf(3000 + i));
+        vNew.push_back(StoreTestLeaf(i == 20 ? 5000 : 3000 + i));
+    }
+    const size_t nEpoch = 60;
+
+    // The store follows the old branch through two epochs.
+    std::vector<unsigned char> oldState = EmptyVNextTreeState();
+    ResetStore(txdb, oldState);
+    std::vector<PrivacyVNextOutputLeaf> vHead(vOld.begin(), vOld.begin() + nEpoch);
+    BOOST_REQUIRE_MESSAGE(GrowPrivacyVNextTreeStore(txdb, vHead, oldState, strError), strError);
+    const std::vector<unsigned char> oldEpochState = oldState;
+    std::vector<PrivacyVNextOutputLeaf> vTail(vOld.begin() + nEpoch, vOld.end());
+    BOOST_REQUIRE_MESSAGE(GrowPrivacyVNextTreeStore(txdb, vTail, oldState, strError), strError);
+    BOOST_CHECK(PrivacyVNextTreeStoreHolds(txdb, nEpoch, oldEpochState));
+    BOOST_CHECK(PrivacyVNextTreeStoreHolds(txdb, vOld.size(), oldState));
+
+    // The new branch reaches the same sizes with different leaves.
+    std::vector<unsigned char> newEpochState = EmptyVNextTreeState();
+    uint64_t nNewSize = 0;
+    for (size_t i = 0; i < nEpoch; i += 16)
+    {
+        std::vector<unsigned char> next, nextRoot;
+        std::vector<PrivacyVNextTreeNode> vNodes;
+        const std::vector<PrivacyVNextOutputLeaf> vBatch(
+            vNew.begin() + i, vNew.begin() + std::min(nEpoch, i + 16));
+        BOOST_REQUIRE_MESSAGE(ExtendPrivacyVNextOutputLeaves(newEpochState, vBatch, next,
+                                                             nextRoot, nNewSize, vNodes,
+                                                             strError),
+                              strError);
+        newEpochState.swap(next);
+    }
+    BOOST_REQUIRE_EQUAL(nNewSize, (uint64_t)nEpoch);
+    BOOST_CHECK(!PrivacyVNextTreeStoreHolds(txdb, nEpoch, newEpochState));
+
+    // What the old resume did: trim to the size match and grow the new tail on top.
+    std::vector<unsigned char> newState = newEpochState;
+    BOOST_REQUIRE_MESSAGE(TrimPrivacyVNextTreeStore(txdb, nEpoch, newEpochState, strError), strError);
+    std::vector<PrivacyVNextOutputLeaf> vNewTail(vNew.begin() + nEpoch, vNew.end());
+    BOOST_REQUIRE_MESSAGE(GrowPrivacyVNextTreeStore(txdb, vNewTail, newState, strError), strError);
+    std::vector<uint64_t> vTargets(1, 5);
+    std::vector<unsigned char> vchPaths;
+    BOOST_REQUIRE_MESSAGE(
+        ReadPrivacyVNextTreePaths(txdb, vNew.size(), newState, vTargets, vchPaths, strError),
+        strError);
+    std::vector<PrivacyVNextMembershipWitness> vWitnesses;
+    PrivacyVNextDigest root;
+    BOOST_CHECK(!BuildPrivacyVNextWitnessesFromPaths(newState, vTargets, vchPaths, vWitnesses,
+                                                     root, strError));
+    BOOST_CHECK_EQUAL(strError, "IV5 witness size query returned result 1");
+
+    // Rebuilt from the last frontier the store really holds, the witness folds.
+    std::vector<unsigned char> rebuilt = EmptyVNextTreeState();
+    ResetStore(txdb, rebuilt);
+    BOOST_REQUIRE_MESSAGE(GrowPrivacyVNextTreeStore(txdb, vNew, rebuilt, strError), strError);
+    BOOST_REQUIRE(rebuilt == newState);
+    BOOST_REQUIRE_MESSAGE(
+        ReadPrivacyVNextTreePaths(txdb, vNew.size(), newState, vTargets, vchPaths, strError),
+        strError);
+    BOOST_CHECK_MESSAGE(BuildPrivacyVNextWitnessesFromPaths(newState, vTargets, vchPaths,
+                                                            vWitnesses, root, strError),
+                        strError);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

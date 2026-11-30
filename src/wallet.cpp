@@ -12701,6 +12701,7 @@ static bool LoadPrivacyVNextSpendAnchor(std::vector<unsigned char>& vchStateOut,
     nTreeSizeOut = 0;
 
     LOCK(cs_main);
+    CatchUpPrivacyVNextTreeStore();
     CTxDB txdb("r");
     uint64_t nStored = 0;
     if (!txdb.ReadPrivacyVNextTreeStoreSize(nStored))

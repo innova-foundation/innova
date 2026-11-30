@@ -17407,6 +17407,54 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew,
     return true;
 }
 
+
+// Replays the derived tree store off block connection once the tip is quiet.
+std::atomic<bool> fPrivacyVNextTreeStoreStale(false);
+
+bool CatchUpPrivacyVNextTreeStore()
+{
+    AssertLockHeld(cs_main);
+    if (!fPrivacyVNextTreeStoreStale || pindexBest == NULL ||
+        !IsBoundaryBActiveAtHeight(nBestHeight))
+        return true;
+    fPrivacyVNextTreeStoreStale = false;
+    const int nStoreEpoch = GetEpochForHeight(nBestHeight) - 1;
+    CTxDB txdb;
+    std::string strStoreError;
+    if (!SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError))
+    {
+        printf("CatchUpPrivacyVNextTreeStore: IV5 tree store did not reach epoch %d: %s\n",
+               nStoreEpoch, strStoreError.c_str());
+        fPrivacyVNextTreeStoreStale = true;
+        return false;
+    }
+    if (IsPrivacyVNextLeafIndexAssignmentHeld())
+        return true;
+    LOCK(cs_setpwalletRegistered);
+    for (CWallet* pwallet : setpwalletRegistered)
+    {
+        std::string strWalletError;
+        if (!pwallet->AssignPrivacyVNextLeafIndices(nStoreEpoch, strWalletError))
+            printf("CatchUpPrivacyVNextTreeStore: IV5 wallet leaf indices through epoch %d: %s\n",
+                   nStoreEpoch, strWalletError.c_str());
+    }
+    return true;
+}
+
+void ThreadPrivacyVNextTreeStore(void* parg)
+{
+    RenameThread("innova-iv5tree");
+    while (!fShutdown)
+    {
+        MilliSleep(500);
+        if (!fPrivacyVNextTreeStoreStale || GetTime() - nTimeBestReceived < 2)
+            continue;
+        TRY_LOCK(cs_main, lockMain);
+        if (lockMain)
+            CatchUpPrivacyVNextTreeStore();
+    }
+}
+
 bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanentInvalid,
                           CBlockFailReason* pFailReason, bool* pfReorgPolicyRefused)
 {
@@ -17701,11 +17749,9 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew, bool* pfPermanent
             }
         }
 
-        std::string strStoreError;
         BLOCK_PHASE(BP_IV5_TREE);
-        if (!SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError))
-            printf("SetBestChain: IV5 tree store did not reach epoch %d: %s\n",
-                   nStoreEpoch, strStoreError.c_str());
+        if (!PrivacyVNextTreeStoreAtEpoch(txdb, nStoreEpoch))
+            fPrivacyVNextTreeStoreStale = true;
       }
 
       // Assign leaf indices even during initial download: an epoch passed unassigned is never
@@ -17928,9 +17974,20 @@ static bool ReselectBestValidChain(CTxDB& txdb)
 bool RetryHeavierTip()
 {
     static int64_t nLastTry = 0;
-    if (GetTime() - nLastTry < 60)
+    if (!pindexBest || GetTime() - nLastTry < 60)
         return false;
     nLastTry = GetTime();
+    if (!DAGKnightForkChoiceActive(pindexBest))
+    {
+        CBlockIndex* pHeavier = SelectBestIndexFromLeaves(pindexBest, [](CBlockIndex* p, const CBlockIndex* pBest) {
+            return p != pBest && !p->IsInvalid() && (p->nFile != 0 || p->nBlockPos != 0) && BeatsBestTip(p);
+        });
+        if (pHeavier == pindexBest)
+            return false;
+        printf("RetryHeavierTip: held tip %s height %d outweighs the best tip %s; reselecting\n",
+               pHeavier->GetBlockHash().ToString().substr(0,20).c_str(), pHeavier->nHeight,
+               pindexBest->GetBlockHash().ToString().substr(0,20).c_str());
+    }
     CBlockIndex* pBefore = pindexBest;
     CTxDB txdb;
     ReselectBestValidChain(txdb);
@@ -19608,7 +19665,7 @@ bool BeatsBestTip(const CBlockIndex* pindex)
         return pindex->nChainTrust > nBestChainTrust;
     return IsDAGWorkActiveAtHeight(pindex->nHeight) &&
            IsDAGWorkActiveAtHeight(pindexBest->nHeight) &&
-           pindex->GetBlockHash() < pindexBest->GetBlockHash();
+           EqualWorkTieWins(pindex->GetBlockHash(), pindexBest->GetBlockHash());
 }
 
 // Tip order: trust, then lower hash when both are post-fork, else height then hash.
@@ -19619,7 +19676,7 @@ bool BetterTip(const CBlockIndex* a, const CBlockIndex* b)
     if (!(IsDAGWorkActiveAtHeight(a->nHeight) && IsDAGWorkActiveAtHeight(b->nHeight)) &&
         a->nHeight != b->nHeight)
         return a->nHeight > b->nHeight;
-    return a->GetBlockHash() < b->GetBlockHash();
+    return EqualWorkTieWins(a->GetBlockHash(), b->GetBlockHash());
 }
 
 bool CBlockIndex::IsSuperMajority(int minVersion, const CBlockIndex* pstart, unsigned int nRequired, unsigned int nToCheck)
@@ -23188,7 +23245,20 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             LOCK(cs_main);
             if (pindexBest && pindexBest->nHeight >= FORK_HEIGHT_DAG)
             {
-                std::vector<uint256> vTips = g_dagManager.GetDAGTips();
+                // Valid tips within the merge window, highest first, capped at what a peer accepts.
+                std::vector<std::pair<int, uint256> > vByHeight;
+                for (const uint256& hashTip : g_dagManager.GetDAGTips())
+                {
+                    std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashTip);
+                    if (mi == mapBlockIndex.end() || !mi->second || mi->second->IsInvalid() ||
+                        mi->second->nHeight + DAG_MERGE_DEPTH < nBestHeight)
+                        continue;
+                    vByHeight.push_back(std::make_pair(mi->second->nHeight, hashTip));
+                }
+                std::sort(vByHeight.rbegin(), vByHeight.rend());
+                std::vector<uint256> vTips;
+                for (size_t i = 0; i < vByHeight.size() && i < (size_t)(MAX_DAG_PARENTS * 3); i++)
+                    vTips.push_back(vByHeight[i].second);
                 pfrom->PushMessage("dagtips", vTips);
             }
         }
@@ -23197,18 +23267,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             std::vector<uint256> vTips;
             vRecv >> vTips;
 
+            // Older peers reply uncapped: the excess is ignored, not penalised.
             if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 3))
+                vTips.resize(MAX_DAG_PARENTS * 3);
+            LOCK(cs_main);
+            for (const uint256& hashTip : vTips)
             {
-                pfrom->Misbehaving(20, "dagtips message too large");
-            }
-            else
-            {
-                LOCK(cs_main);
-                for (const uint256& hashTip : vTips)
-                {
-                    if (!mapBlockIndex.count(hashTip))
-                        pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
-                }
+                if (!mapBlockIndex.count(hashTip) && !mapOrphanBlocks.count(hashTip))
+                    pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
             }
         }
 
@@ -23423,6 +23489,16 @@ void SendMessagesGlobal()
         ResendWalletTransactions();
 }
 
+// A held heavier tip is reselected at startup and at runtime, not only when mining.
+void PeriodicHeavierTipRetry()
+{
+    if (fImporting || fReindex || StartupRecoveryActive())
+        return;
+    TRY_LOCK(cs_main, lockMain);
+    if (lockMain)
+        RetryHeavierTip();
+}
+
 bool SendMessages(CNode* pto, bool fSendTrickle)
 {
     if (pto->nVersion == 0)
@@ -23571,6 +23647,16 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         }
     }
 
+
+    // A competing leaf is announced once; a node that missed it never gets it from header
+    // sync, and fork choice then runs on a different leaf set. Ask each peer for its tips.
+    if (pto->fSuccessfullyConnected && !fImporting && !fReindex && pindexBest &&
+        pindexBest->nHeight >= FORK_HEIGHT_DAG && !IsInitialBlockDownload() &&
+        GetTime() - pto->nLastDAGTipsAsk >= DAG_TIPS_ASK_INTERVAL)
+    {
+        pto->nLastDAGTipsAsk = GetTime();
+        pto->PushMessage("getdagtips");
+    }
 
     //
     // getblocks: handled OUTSIDE cs_main to prevent IBD stall when GUI

@@ -783,6 +783,8 @@ inline bool IsDAGWorkActiveAtHeight(int nHeight)
 {
     return FORK_HEIGHT_DAG_WORK != PRIVACY_VNEXT_HEIGHT_UNSET && nHeight >= FORK_HEIGHT_DAG_WORK;
 }
+// Equal-work tie from the work fork, shared by every tip and selected-parent rule.
+inline bool EqualWorkTieWins(const uint256& a, const uint256& b) { return a < b; }
 // Post-fork trust is DAG_WORK_BASE + blue work, above every legacy cumulative trust.
 inline uint256 GetDAGWorkBase() { uint256 n = 1; n <<= 200; return n; }
 #define DAG_WORK_BASE (GetDAGWorkBase())
@@ -1091,6 +1093,10 @@ extern std::atomic<uint64_t> nLastStakeWeight;
 extern std::atomic<uint64_t> nLastStakeMinWeight;
 extern const std::string strMessageMagic;
 extern int64_t nTimeBestReceived;
+extern std::atomic<bool> fPrivacyVNextTreeStoreStale;
+void ThreadPrivacyVNextTreeStore(void* parg);
+// Replays a stale tree store now; cs_main must be held.
+bool CatchUpPrivacyVNextTreeStore();
 extern CCriticalSection cs_setpwalletRegistered;
 extern std::set<CWallet*> setpwalletRegistered;
 extern unsigned char pchMessageStart[4];
@@ -1365,6 +1371,7 @@ static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;
 bool BeatsBestTip(const CBlockIndex* pindex);
 /** Re-attempt the switch to a heavier valid tip; cs_main held. */
 bool RetryHeavierTip();
+void PeriodicHeavierTipRetry();
 bool DAGKnightFollowVirtual(CTxDB& txdb);
 uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
 uint256 GetLoadedChainTrust(CBlockIndex* pindex);
@@ -1528,6 +1535,7 @@ void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce);
 // A valid non-tip block from the mergeset fork within COMPETING_RELAY_DEPTH of the tip, so peers can merge it.
 // Below DAG_MERGE_DEPTH so a block still fits the merge window after crossing the network.
 static const int COMPETING_RELAY_DEPTH = 60;
+static const int64_t DAG_TIPS_ASK_INTERVAL = 30;
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;

@@ -774,6 +774,10 @@ public:
     bool ErasePrivacyVNextTreeNode(int nLevel, uint64_t nIndex);
     bool WritePrivacyVNextTreeStoreSize(uint64_t nSize);
     bool ReadPrivacyVNextTreeStoreSize(uint64_t& nSize);
+    bool WritePrivacyVNextTreeStoreFrontier(uint64_t nSize,
+                                            const std::vector<unsigned char>& vchState);
+    bool ReadPrivacyVNextTreeStoreFrontier(uint64_t nSize, std::vector<unsigned char>& vchState);
+    bool ErasePrivacyVNextTreeStoreFrontier(uint64_t nSize);
 
     /** Highest height whose shielded payloads have had their proofs verified, including
      *  those assume-valid skipped at connect time. */

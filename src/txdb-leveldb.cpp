@@ -1809,6 +1809,23 @@ bool CTxDB::ReadPrivacyVNextTreeStoreSize(uint64_t& nSize)
     return Read(string("iv5treestoresize"), nSize);
 }
 
+bool CTxDB::WritePrivacyVNextTreeStoreFrontier(uint64_t nSize,
+                                               const std::vector<unsigned char>& vchState)
+{
+    return Write(make_pair(string("iv5treefrontier"), nSize), vchState);
+}
+
+bool CTxDB::ReadPrivacyVNextTreeStoreFrontier(uint64_t nSize,
+                                              std::vector<unsigned char>& vchState)
+{
+    return Read(make_pair(string("iv5treefrontier"), nSize), vchState);
+}
+
+bool CTxDB::ErasePrivacyVNextTreeStoreFrontier(uint64_t nSize)
+{
+    return Erase(make_pair(string("iv5treefrontier"), nSize));
+}
+
 // How far background verification has re-proved payloads assume-valid skipped. One height
 // suffices: the skipped blocks are exactly the assume-valid block's ancestors.
 bool CTxDB::WritePrivacyVNextVerifiedHeight(int nHeight)

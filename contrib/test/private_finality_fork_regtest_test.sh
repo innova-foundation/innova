@@ -384,6 +384,7 @@ done
 SPLIT_FROM=$(( FIRST_PRIVATE_BOUNDARY - 50 ))
 mine_to 0 "$SPLIT_FROM" || exit 1
 stop_node "$SPLIT_NODE"
+sed -i.addnode '/^addnode=/d' "$(node_dir "$SPLIT_NODE")/innova.conf"
 start_node "$SPLIT_NODE" -connect=127.0.0.1:1 -listen=0 || { fail "node$SPLIT_NODE did not restart isolated"; exit 1; }
 rpc "$SPLIT_NODE" walletpassphrase "$WALLETPASS" 100000000 >/dev/null 2>&1
 SKIP_NODES="$SPLIT_NODE"
@@ -490,6 +491,7 @@ header "6. Reorg across the fork, restart mid-transition, fresh sync"
 # node5 rejoins: the main branch has more work and node5 reorganises across the fork.
 TIP="$(height 0)"
 stop_node "$SPLIT_NODE"
+mv "$(node_dir "$SPLIT_NODE")/innova.conf.addnode" "$(node_dir "$SPLIT_NODE")/innova.conf"
 start_node "$SPLIT_NODE" || { fail "node$SPLIT_NODE did not rejoin"; exit 1; }
 rpc "$SPLIT_NODE" walletpassphrase "$WALLETPASS" 100000000 >/dev/null 2>&1
 SKIP_NODES=""

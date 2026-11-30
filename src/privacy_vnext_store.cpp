@@ -159,12 +159,29 @@ bool GrowPrivacyVNextTreeStore(CTxDB& txdb,
         nNext = nNextSize;
     }
 
+    if (!txdb.WritePrivacyVNextTreeStoreFrontier(nNext, treeState))
+    {
+        strErrorOut = "could not persist the IV5 tree store frontier";
+        return false;
+    }
     if (!txdb.WritePrivacyVNextTreeStoreSize(nNext))
     {
         strErrorOut = "could not persist the IV5 tree store size";
         return false;
     }
     return true;
+}
+
+bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, uint64_t nSize,
+                                const std::vector<unsigned char>& treeState)
+{
+    if (nSize == 0)
+        return true;
+    uint64_t nStored = 0;
+    if (!txdb.ReadPrivacyVNextTreeStoreSize(nStored) || nStored < nSize)
+        return false;
+    std::vector<unsigned char> vchStored;
+    return txdb.ReadPrivacyVNextTreeStoreFrontier(nSize, vchStored) && vchStored == treeState;
 }
 
 bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
@@ -195,7 +212,8 @@ bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
 
     for (uint64_t nIndex = nNewSize; nIndex < nStored; ++nIndex)
     {
-        if (!txdb.ErasePrivacyVNextTreeLeaf(nIndex))
+        if (!txdb.ErasePrivacyVNextTreeStoreFrontier(nIndex + 1) ||
+            !txdb.ErasePrivacyVNextTreeLeaf(nIndex))
         {
             strErrorOut = "could not erase a trimmed IV5 tree leaf";
             return false;
@@ -243,6 +261,11 @@ bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
             return false;
         }
     }
+    if (nNewSize > 0 && !txdb.WritePrivacyVNextTreeStoreFrontier(nNewSize, treeState))
+    {
+        strErrorOut = "could not persist the IV5 tree store frontier";
+        return false;
+    }
     return true;
 }
 
@@ -285,6 +308,21 @@ bool CollectPrivacyVNextEpochLeaves(
     return true;
 }
 
+bool PrivacyVNextTreeStoreAtEpoch(CTxDB& txdb, int nEpoch)
+{
+    if (nEpoch < 0)
+        return true;
+    CEpochState target;
+    if (!g_dagManager.GetEpochState(nEpoch, target) ||
+        target.nSerVersion < EPOCHSTATE_SER_VERSION_V4)
+        return true;
+    uint64_t nStored = 0;
+    if (!txdb.ReadPrivacyVNextTreeStoreSize(nStored))
+        nStored = 0;
+    return nStored == target.nVNextTreeSize &&
+           PrivacyVNextTreeStoreHolds(txdb, target.nVNextTreeSize, target.vchVNextTreeState);
+}
+
 bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                                std::string& strErrorOut)
 {
@@ -301,11 +339,12 @@ bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
     uint64_t nStored = 0;
     if (!txdb.ReadPrivacyVNextTreeStoreSize(nStored))
         nStored = 0;
-    if (nStored == target.nVNextTreeSize)
+    if (nStored == target.nVNextTreeSize &&
+        PrivacyVNextTreeStoreHolds(txdb, target.nVNextTreeSize, target.vchVNextTreeState))
         return true;
 
-    // Resume from the epoch boundary the store already sits on. A store that sits between
-    // two boundaries cannot be resumed, so it is trimmed back to the last one it passed.
+    // Resume from the last epoch boundary whose frontier the store recorded. A reorg can
+    // replace leaves below the stored size, so a size match alone is not a resume point.
     int nResume = -1;
     uint64_t nResumeSize = 0;
     std::vector<unsigned char> resumeState;
@@ -317,7 +356,8 @@ bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
             if (!g_dagManager.GetEpochState(nEpoch, state) ||
                 state.nSerVersion < EPOCHSTATE_SER_VERSION_V4)
                 continue;
-            if (state.nVNextTreeSize > nStored)
+            if (state.nVNextTreeSize > nStored ||
+                !PrivacyVNextTreeStoreHolds(txdb, state.nVNextTreeSize, state.vchVNextTreeState))
                 continue;
             nResume = nEpoch;
             nResumeSize = state.nVNextTreeSize;

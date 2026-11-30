@@ -3119,6 +3119,7 @@ Value z_getshieldedinfo(const Array& params, bool fHelp)
             strVNextTreeRoot = HexStr(vnextEpoch.vchVNextRoot);
             nVNextTreeSize = (int64_t)vnextEpoch.nVNextTreeSize;
         }
+        CatchUpPrivacyVNextTreeStore();
         CTxDB txdb("r");
         uint64_t nStored = 0;
         if (ReadPrivacyVNextTreeStoreSize(txdb, nStored))
