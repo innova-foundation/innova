@@ -17974,7 +17974,16 @@ static bool ReselectBestValidChain(CTxDB& txdb)
 bool RetryHeavierTip()
 {
     static int64_t nLastTry = 0;
-    if (!pindexBest || GetTime() - nLastTry < 60)
+    static int64_t nBackoff = 60;
+    static CBlockIndex* pLastTip = NULL;
+    if (!pindexBest)
+        return false;
+    if (pindexBest != pLastTip)
+    {
+        pLastTip = pindexBest;
+        nBackoff = 60;
+    }
+    if (GetTime() - nLastTry < nBackoff)
         return false;
     nLastTry = GetTime();
     if (!DAGKnightForkChoiceActive(pindexBest))
@@ -17991,6 +18000,8 @@ bool RetryHeavierTip()
     CBlockIndex* pBefore = pindexBest;
     CTxDB txdb;
     ReselectBestValidChain(txdb);
+    if (pindexBest == pBefore)
+        nBackoff = std::min<int64_t>(nBackoff * 2, 10 * 60);
     return pindexBest != pBefore;
 }
 
@@ -21927,8 +21938,15 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             CBlock block;
             vRecv >> block;
             LOCK(cs_main);
-            auto it = mapBlockDataRepair.find(block.GetHash());
-            return it == mapBlockDataRepair.end() || RepairBlockData(block, it->second);
+            const uint256 hashRepair = block.GetHash();
+            auto it = mapBlockDataRepair.find(hashRepair);
+            if (it == mapBlockDataRepair.end())
+            {
+                if (!mapBlockIndex.count(hashRepair))
+                    pfrom->Misbehaving(1, "unrequested block during startup repair");
+                return true;
+            }
+            return RepairBlockData(block, it->second);
         }
         if (strCommand != "version" && strCommand != "verack" &&
             strCommand != "ping" && strCommand != "pong" && strCommand != "getdata")
@@ -22196,15 +22214,23 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             return error("message inv size() = %" PRIszu"", vInv.size());
         }
 
+        bool fDropNonBlockInvs = false;
         if (!pfrom->fWhitelisted)
         {
             int64_t nNow = GetTime();
             if (nNow - pfrom->nInvWindowStart >= (int64_t)INV_RATE_LIMIT_WINDOW)
             {
                 pfrom->nInvCount = 0;
+                pfrom->nTxInvCount = 0;
                 pfrom->nInvWindowStart = nNow;
             }
-            pfrom->nInvCount += vInv.size();
+            unsigned int nBlockInvs = 0;
+            for (const CInv& invCount : vInv)
+                if (invCount.type == MSG_BLOCK || invCount.type == MSG_FILTERED_BLOCK)
+                    nBlockInvs++;
+            pfrom->nInvCount += nBlockInvs;
+            pfrom->nTxInvCount += vInv.size() - nBlockInvs;
+            fDropNonBlockInvs = pfrom->nTxInvCount > INV_RATE_LIMIT_TX_ITEMS;
 
             bool fSyncing = IsInitialBlockDownload() ||
                             (pindexBest != NULL && pindexBest->GetBlockTime() < GetTime() - 300);
@@ -22275,7 +22301,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (inv.type == MSG_BLOCK && !fAlreadyHave)
                 LiftOrphanBlockRequestSuppressionIfConnectable(inv.hash);
             if (!fAlreadyHave)
-                pfrom->AskFor(inv);
+            {
+                if (!fDropNonBlockInvs || inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK)
+                    pfrom->AskFor(inv);
+            }
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
                 pfrom->PushGetBlocksForOrphan(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash].pblock));
 				//PushGetBlocks(pfrom, pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
@@ -22603,7 +22632,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 return error("header %s has invalid proof of work", hash.ToString().c_str());
             }
 
-            if (header.GetBlockTime() > FutureDrift(GetAdjustedTime()))
+            const int64_t nHeaderMaxFuture = IsMergesetActiveAtHeight(nHeaderHeight)
+                ? GetAdjustedTime() + MERGESET_MAX_FUTURE_DRIFT
+                : FutureDrift(GetAdjustedTime());
+            if (header.GetBlockTime() > nHeaderMaxFuture)
             {
                 pfrom->Misbehaving(10, "header timestamp too far in future");
                 return error("header %s timestamp too far in future", hash.ToString().c_str());
@@ -23267,12 +23299,25 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             std::vector<uint256> vTips;
             vRecv >> vTips;
 
-            // Older peers reply uncapped: the excess is ignored, not penalised.
+            const int64_t nAsked = pfrom->nDAGTipsAskPending;
+            pfrom->nDAGTipsAskPending = 0;
+            if (nAsked == 0 || GetTime() - nAsked > DAG_TIPS_REPLY_TIMEOUT)
+            {
+                pfrom->Misbehaving(10, "unsolicited dagtips");
+                return true;
+            }
+            // Older peers reply uncapped; only a reply far past the cap is penalised.
             if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 3))
+            {
+                if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 12))
+                    pfrom->Misbehaving(10, "oversize dagtips");
                 vTips.resize(MAX_DAG_PARENTS * 3);
+            }
             LOCK(cs_main);
             for (const uint256& hashTip : vTips)
             {
+                if (pfrom->mapAskFor.size() >= DAG_TIPS_MAX_QUEUED_ASKS)
+                    break;
                 if (!mapBlockIndex.count(hashTip) && !mapOrphanBlocks.count(hashTip))
                     pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
             }
@@ -23652,9 +23697,11 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
     // sync, and fork choice then runs on a different leaf set. Ask each peer for its tips.
     if (pto->fSuccessfullyConnected && !fImporting && !fReindex && pindexBest &&
         pindexBest->nHeight >= FORK_HEIGHT_DAG && !IsInitialBlockDownload() &&
-        GetTime() - pto->nLastDAGTipsAsk >= DAG_TIPS_ASK_INTERVAL)
+        GetTime() - pto->nLastDAGTipsAsk >= DAG_TIPS_ASK_INTERVAL &&
+        (pto->nDAGTipsAskPending == 0 || GetTime() - pto->nDAGTipsAskPending > DAG_TIPS_REPLY_TIMEOUT))
     {
         pto->nLastDAGTipsAsk = GetTime();
+        pto->nDAGTipsAskPending = GetTime();
         pto->PushMessage("getdagtips");
     }
 

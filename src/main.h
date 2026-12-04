@@ -169,7 +169,8 @@ static const unsigned int MAX_INV_SZ = 50000;
 // Peers at MIN_PEER_PROTO_VERSION reject larger headers messages.
 static const unsigned int MAX_HEADERS_RESULTS = 2000;
 static const unsigned int INV_RATE_LIMIT_WINDOW = 60;    // Time window in seconds
-static const unsigned int INV_RATE_LIMIT_ITEMS = 2000;   // Max inv items per window (generous for sync)
+static const unsigned int INV_RATE_LIMIT_ITEMS = 2000;   // Max block inv items per window (generous for sync)
+static const unsigned int INV_RATE_LIMIT_TX_ITEMS = 50000; // Non-block inv items per window; excess is dropped
 // Include DAG parents and leave room for other inventory in the rate window.
 static const unsigned int MAX_GETBLOCKS_RESULTS = 1000;
 static_assert(MAX_GETBLOCKS_RESULTS < INV_RATE_LIMIT_ITEMS, "getblocks leaves no inventory headroom");
@@ -1536,6 +1537,10 @@ void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce);
 // Below DAG_MERGE_DEPTH so a block still fits the merge window after crossing the network.
 static const int COMPETING_RELAY_DEPTH = 60;
 static const int64_t DAG_TIPS_ASK_INTERVAL = 30;
+/** A dagtips reply is accepted only this long after our getdagtips. */
+static const int64_t DAG_TIPS_REPLY_TIMEOUT = 120;
+/** dagtips asks no more blocks while the peer already has this many queued. */
+static const size_t DAG_TIPS_MAX_QUEUED_ASKS = 200;
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;
