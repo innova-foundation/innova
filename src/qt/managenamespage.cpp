@@ -28,6 +28,8 @@
 #include <QPushButton>
 #include <QInputDialog>
 #include <QRegularExpression>
+#include <QLabel>
+#include <QSet>
 
 //
 // NameFilterProxyModel
@@ -182,6 +184,18 @@ ManageNamesPage::ManageNamesPage(QWidget *parent) :
     ui->txTypeSelector->addItem("name_commit");
     ui->txTypeSelector->addItem("name_reveal");
 
+    nameNoticeLabel = new QLabel(this);
+    nameNoticeLabel->setStyleSheet("QLabel { color: #CC0000; }");
+    nameNoticeLabel->setWordWrap(true);
+    nameNoticeLabel->setVisible(false);
+    commitStatusLabel = new QLabel(this);
+    commitStatusLabel->setWordWrap(true);
+    commitStatusLabel->setVisible(false);
+    const int nRow = ui->gridLayout_3->rowCount();
+    ui->gridLayout_3->addWidget(nameNoticeLabel, nRow, 0);
+    ui->gridLayout_3->addWidget(commitStatusLabel, nRow + 1, 0);
+    connect(ui->registerName, SIGNAL(textChanged(QString)), this, SLOT(onRegisterNameEdited(QString)));
+
     // Reset gui sizes and visibility (for name new)
     ui->registerAddress->setEnabled(true);
 
@@ -244,9 +258,9 @@ public:
 
 void ManageNamesPage::updateNames()
 {
+    updateCommitState();
     ui->countLabel->setText("Waiting for sync...");
     if (IsInitialBlockDownload()) return;
-    int nameCount;
 
     ui->tableWidget->setSortingEnabled(false);
     ui->tableWidget->setUpdatesEnabled(false);
@@ -389,7 +403,112 @@ void ManageNamesPage::changedAddressFilter(const QString &filter)
     proxyModel->setAddressSearch(filter);
 }
 
-//TODO finish this
+// Latin-lookalike letters from other scripts, for whole-script confusables.
+static bool IsLatinLookalike(uint c)
+{
+    static const uint vLookalike[] = {
+        // Cyrillic
+        0x0430, 0x0432, 0x0435, 0x043A, 0x043C, 0x043D, 0x043E, 0x0440, 0x0441, 0x0442,
+        0x0443, 0x0445, 0x0455, 0x0456, 0x0458, 0x04BB, 0x04CF, 0x0501, 0x051B, 0x051D,
+        0x0410, 0x0412, 0x0415, 0x041A, 0x041C, 0x041D, 0x041E, 0x0420, 0x0421, 0x0422,
+        0x0425, 0x0405, 0x0406, 0x0408,
+        // Greek
+        0x03B1, 0x03B9, 0x03BA, 0x03BD, 0x03BF, 0x03C1, 0x03C4, 0x03C5, 0x03C7, 0x0391,
+        0x0392, 0x0395, 0x0396, 0x0397, 0x0399, 0x039A, 0x039C, 0x039D, 0x039F, 0x03A1,
+        0x03A4, 0x03A5, 0x03A7,
+    };
+    for (uint v : vLookalike)
+        if (v == c)
+            return true;
+    return false;
+}
+
+QString ManageNamesPage::NameSyntaxProblem(const QString &name)
+{
+    if (name.isEmpty())
+        return tr("Enter a name.");
+    if ((unsigned int)name.toUtf8().size() > MAX_NAME_LENGTH)
+        return tr("The name is longer than %1 bytes.").arg(MAX_NAME_LENGTH);
+    if (name != name.normalized(QString::NormalizationForm_C))
+        return tr("The name is not in Unicode normal form C.");
+
+    QSet<int> setScripts;
+    bool fAllLookalike = true;
+    int nLetters = 0;
+    for (uint c : name.toUcs4())
+    {
+        switch (QChar::category(c))
+        {
+        case QChar::Separator_Space:
+        case QChar::Separator_Line:
+        case QChar::Separator_Paragraph:
+            return tr("The name contains whitespace.");
+        case QChar::Other_Control:
+        case QChar::Other_Format:
+        case QChar::Other_Surrogate:
+        case QChar::Other_PrivateUse:
+        case QChar::Other_NotAssigned:
+            return tr("The name contains control, invisible or unassigned characters.");
+        default:
+            break;
+        }
+        const QChar::Script script = QChar::script(c);
+        if (script == QChar::Script_Common || script == QChar::Script_Inherited)
+            continue;
+        setScripts.insert(script);
+        if (QChar::isLetter(c))
+        {
+            ++nLetters;
+            if (!IsLatinLookalike(c))
+                fAllLookalike = false;
+        }
+    }
+    if (setScripts.size() > 1)
+        return tr("The name mixes letters from more than one script.");
+    if (nLetters > 0 && fAllLookalike && !setScripts.contains(QChar::Script_Latin))
+        return tr("Every letter of the name looks like a Latin letter; it would be confused "
+                  "with a Latin name.");
+    return QString();
+}
+
+void ManageNamesPage::onRegisterNameEdited(const QString &name)
+{
+    const QString strProblem = name.isEmpty() ? QString() : NameSyntaxProblem(name);
+    nameNoticeLabel->setText(strProblem);
+    nameNoticeLabel->setVisible(!strProblem.isEmpty());
+    ui->registerName->setValid(strProblem.isEmpty());
+}
+
+void ManageNamesPage::updateCommitState()
+{
+    const QString txType = ui->txTypeSelector->currentText();
+    if (txType != "name_commit" && txType != "name_reveal")
+    {
+        commitStatusLabel->setVisible(false);
+        ui->submitNameButton->setEnabled(true);
+        return;
+    }
+    const int nFork = GetForkHeightIDNSCommit();
+    const int nNext = nBestHeight + 1;
+    QString text;
+    bool fActive = false;
+    if (nFork == PRIVACY_VNEXT_HEIGHT_UNSET)
+        text = tr("Commit/reveal registration is not scheduled on this network.");
+    else if (!IsIDNSCommitActive(nNext))
+        text = tr("Commit/reveal registration activates at block %1 (current %2).")
+                   .arg(nFork).arg(nBestHeight);
+    else
+    {
+        fActive = true;
+        text = tr("Commit/reveal registration is active since block %1. A reveal needs its "
+                  "commit %2 to %3 blocks deep.")
+                   .arg(nFork).arg(GetNameCommitMinDepth()).arg(GetNameCommitWindow());
+    }
+    commitStatusLabel->setText(text);
+    commitStatusLabel->setVisible(true);
+    ui->submitNameButton->setEnabled(fActive);
+}
+
 void ManageNamesPage::on_submitNameButton_clicked()
 {
     if (!walletModel)
@@ -426,8 +545,21 @@ void ManageNamesPage::on_submitNameButton_clicked()
         return;
     }
 
+    if (txType == "name_new" || txType == "name_commit" || txType == "name_reveal")
+    {
+        const QString strProblem = NameSyntaxProblem(name);
+        if (!strProblem.isEmpty())
+        {
+            QMessageBox::critical(this, tr("Invalid name"), strProblem);
+            return;
+        }
+    }
+
     if (txType == "name_commit" || txType == "name_reveal")
     {
+        updateCommitState();
+        if (!IsIDNSCommitActive(nBestHeight + 1))
+            return;
         if (txType == "name_reveal" && (vchValue.empty() || days < 1 || days > MAX_RENTAL_DAYS))
         {
             QMessageBox::critical(this, tr("Name reveal"),
@@ -486,8 +618,6 @@ void ManageNamesPage::on_submitNameButton_clicked()
         return;
     }
 
-    // TODO: name needs more exhaustive syntax checking, Unicode characters etc.
-    // TODO: maybe it should be done while the user is typing (e.g. show/hide a red notice below the input box)
     if (name != name.simplified() || name.contains(" "))
     {
         if (QMessageBox::Yes != QMessageBox::warning(this, tr("Name registration warning"),
@@ -527,8 +657,8 @@ void ManageNamesPage::on_submitNameButton_clicked()
     try
     {
         NameTxReturn res;
-        int nHeight;
-        ChangeType status;
+        int nHeight = 0;
+        ChangeType status = CT_UPDATED;
         if (txType == "name_new")
         {
             nHeight = NameTableEntry::NAME_NEW;
@@ -556,13 +686,13 @@ void ManageNamesPage::on_submitNameButton_clicked()
             ui->registerName->setText("");
             ui->registerValue->setEnabled(true);
             ui->registerValue->setPlainText("");
-            ui->submitNameButton->setDefault(true); // EvgenijM86: is this realy needed here?
+            ui->submitNameButton->setDefault(true);
 
-            int newRowIndex;
-            // FIXME: CT_NEW may have been sent from nameNew (via transaction).
-            // Currently updateEntry is modified so it does not complain
+            // The wallet notification may already have added the row; updateEntry accepts that.
+            int newRowIndex = -1;
             model->updateEntry(name, displayValue, QString::fromStdString(res.address), nHeight, status, &newRowIndex);
-            ui->tableView->selectRow(newRowIndex);
+            if (newRowIndex >= 0)
+                ui->tableView->selectRow(newRowIndex);
             ui->tableView->setFocus();
             return;
         }
@@ -737,6 +867,7 @@ void ManageNamesPage::exportClicked()
 
 void ManageNamesPage::on_txTypeSelector_currentTextChanged(const QString &txType)
 {
+    updateCommitState();
     if (txType == "name_new")
     {
         ui->registerDays->setEnabled(true);
