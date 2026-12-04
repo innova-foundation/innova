@@ -17470,6 +17470,8 @@ bool CatchUpPrivacyVNextTreeStore(int64_t nBudgetMillis)
     LOCK(cs_setpwalletRegistered);
     for (CWallet* pwallet : setpwalletRegistered)
     {
+        if (pwallet->IsLocked())
+            continue; // a locked seed would record a scan gap; the next connected block assigns
         std::string strWalletError;
         if (!pwallet->AssignPrivacyVNextLeafIndices(nStoreEpoch, strWalletError))
             printf("CatchUpPrivacyVNextTreeStore: IV5 wallet leaf indices through epoch %d: %s\n",
