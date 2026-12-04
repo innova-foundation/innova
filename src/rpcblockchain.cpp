@@ -19,6 +19,7 @@
 #include "net.h"
 #include "ringsig.h"
 #include "pod.h"
+#include "namecoin.h"
 #include <errno.h>
 
 #include <algorithm>
@@ -1466,6 +1467,7 @@ Value getblockchaininfo(const Array& params, bool fHelp)
                 "  \"difficulty\": xxxxxx,     (numeric) the current difficulty\n"
                 "  \"initialblockdownload\": xxxx, (bool) estimate of whether this INN node is in Initial Block Download mode.\n"
                 "  \"moneysupply\": xxxx, (numeric) the current supply of INN in circulation\n"
+                "  \"forks\": {...},       (object) scheduled activation heights and whether each is active\n"
                 "}\n"
         );
 
@@ -1486,6 +1488,21 @@ Value getblockchaininfo(const Array& params, bool fHelp)
     obj.push_back(Pair("difficulty",     diff));
     obj.push_back(Pair("initialblockdownload",  IsInitialBlockDownload()));
     obj.push_back(Pair("moneysupply",   ValueFromAmount(pindexBest->nMoneySupply)));
+    Object forks;
+    const std::pair<const char*, int> vForks[] = {
+        std::make_pair("fork_5205", GetRules5205Height()),
+        std::make_pair("idns_commit", GetForkHeightIDNSCommit()),
+        std::make_pair("dagknight_consensus", GetDAGKnightConsensusHeight()),
+    };
+    for (const auto& f : vForks)
+    {
+        Object o;
+        const bool fSet = f.second != PRIVACY_VNEXT_HEIGHT_UNSET;
+        o.push_back(Pair("height", fSet ? Value(f.second) : Value()));
+        o.push_back(Pair("active", fSet && nBestHeight >= f.second));
+        forks.push_back(Pair(f.first, o));
+    }
+    obj.push_back(Pair("forks", forks));
     //obj.push_back(Pair("size_on_disk",   CalculateCurrentUsage()));
     return obj;
 }
@@ -2655,7 +2672,7 @@ Value getdagknightinfo(const Array& params, bool fHelp)
         throw runtime_error(
             "getdagknightinfo\n"
             "Shadow-mode DAGKnight state: rule, counters, timings and the latest virtual.\n"
-            "Node-local; DAGKnight has no consensus effect until its activation height is set.\n");
+            "Node-local below the consensus height; from it DAGKnight selects parents and the tip.\n");
 
     const CDKShadowStats st = GetDAGKnightShadowStats();
     Object result;
