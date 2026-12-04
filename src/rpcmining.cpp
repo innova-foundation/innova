@@ -837,9 +837,11 @@ Value getblocktemplate(const Array& params, bool fHelp)
             "  \"payee\" : required payee\n"
             "  \"payee_amount\" : required amount to pay\n"
             "  \"payee_script\" : hex scriptPubKey to pay payee_amount to, as the node builds it (may be empty)\n"
-            "  \"coinbasetxn\" : {\"data\" : hex} the whole coinbase when it carries an IV5 payload (a shielded\n"
-            "      CN payment); only the scriptSig after the height push may change. Pass {\"payoutscript\" : hex}\n"
-            "      in the request so the payload binds the producer's own payout script\n"
+            "  \"coinbasetxn\" : {\"data\" : hex, \"required\" : true} the whole coinbase when it carries an IV5\n"
+            "      payload (a shielded CN payment); only the scriptSig after the height push may change\n"
+            "      (\"coinbase/append\" in mutable). A coinbase rebuilt from coinbasevalue is refused with\n"
+            "      bad-cb-cn-capsule-missing. Pass {\"payoutscript\" : hex} in the request so the payload binds\n"
+            "      the producer's own payout script\n"
 			      "  \"collateralnode_payments\" : true|false,         (boolean) true, if collateralnode payments are enabled"
             "  \"enforce_collateralnode_payments\" : true|false  (boolean) true, if collateralnode payments are enforced"
             "  \"masternode_payments\" : true|false,         (boolean) true, if collateralnode payments are enabled"
@@ -1008,7 +1010,10 @@ Value getblocktemplate(const Array& params, bool fHelp)
     }
     result.push_back(Pair("target", hashTarget.GetHex()));
     result.push_back(Pair("mintime", (int64_t)pindexPrev->GetPastTimeLimit()+1));
-    result.push_back(Pair("mutable", aMutable));
+    Array aTmplMutable = aMutable;
+    if (pblock->vtx[0].IsPrivacyVNext())
+        aTmplMutable.push_back("coinbase/append");
+    result.push_back(Pair("mutable", aTmplMutable));
     result.push_back(Pair("noncerange", "00000000ffffffff"));
     result.push_back(Pair("sigoplimit", (int64_t)MAX_BLOCK_SIGOPS));
     result.push_back(Pair("sizelimit", (int64_t)MAX_BLOCK_SIZE));
@@ -1134,6 +1139,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
         ssCoinbase << pblock->vtx[0];
         Object coinbasetxn;
         coinbasetxn.push_back(Pair("data", HexStr(ssCoinbase.begin(), ssCoinbase.end())));
+        coinbasetxn.push_back(Pair("required", true));
         result.push_back(Pair("coinbasetxn", coinbasetxn));
     }
 
@@ -1299,9 +1305,32 @@ Value submitblock(const Array& params, bool fHelp)
             return "stale-template";
     }
 
+    // A capsule CN payee is paid only by the template's coinbase payload.
+    {
+        LOCK(cs_main);
+        if (block.hashPrevBlock == hashBestChain && pindexBest && !block.vtx.empty() &&
+            IsCNPayeeActiveAtHeight(pindexBest->nHeight + 1))
+        {
+            CTxDB txdb("r");
+            const std::shared_ptr<const CCNPayeeState> pState = GetMempoolCNPayeeState(txdb, pindexBest);
+            CCNPayeeSelection winner;
+            if (pState)
+                SelectCNPayee(*pState, pindexBest->nHeight, GetCNPayeeSeed(pindexBest), winner);
+            const CTransaction& coinbase = block.vtx[0];
+            if (winner.kind == CN_PAYEE_CAPSULE &&
+                (!coinbase.IsPrivacyVNext() || coinbase.privacyVNext.vchPayload.empty()))
+                return "bad-cb-cn-capsule-missing";
+        }
+    }
+
+    tl_strCNPaymentReject.clear();
     bool fAccepted = ProcessBlock(NULL, &block);
     if (!fAccepted)
-        return block.hashPrevBlock != hashBestAtSubmit ? "stale-prevblk" : "rejected";
+    {
+        if (block.hashPrevBlock != hashBestAtSubmit)
+            return "stale-prevblk";
+        return tl_strCNPaymentReject.empty() ? "rejected" : tl_strCNPaymentReject;
+    }
 
     return Value::null;
 }

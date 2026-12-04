@@ -715,6 +715,8 @@ inline int GetForkHeightCNPayee()
     return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_CN_PAYEE_HEIGHT;
 }
 #define FORK_HEIGHT_CN_PAYEE (GetForkHeightCNPayee())
+// BIP22 reason for the last CN payment refusal on this thread; empty if none.
+extern thread_local std::string tl_strCNPaymentReject;
 
 inline bool IsCNPayeeActiveAtHeight(int nHeight)
 {
