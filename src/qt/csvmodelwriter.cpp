@@ -9,7 +9,7 @@
 
 CSVModelWriter::CSVModelWriter(const QString &filename, QObject *parent) :
     QObject(parent),
-    filename(filename), model(0), fCanceled(false)
+    filename(filename), fCanceled(false), model(0)
 {
 }
 
