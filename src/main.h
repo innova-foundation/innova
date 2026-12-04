@@ -1548,6 +1548,7 @@ static const size_t DAG_TIPS_MAX_QUEUED_ASKS = 200;
 static const size_t MAX_PEER_QUEUED_BLOCK_ASKS = 4 * MAX_GETBLOCKS_RESULTS;
 static_assert(DAG_TIPS_MAX_QUEUED_ASKS < MAX_PEER_QUEUED_BLOCK_ASKS, "dagtips cap above the inv cap");
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
+bool InvExtendsBestHeader(const uint256& hash);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;
 bool NoteCompetingBlockRelayed(const uint256& hash);
