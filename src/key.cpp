@@ -725,6 +725,7 @@ static ECDSA_SIG *ECDSA_do_sign_rfc6979(const unsigned char *dgst, int dgstlen, 
             BN_bin2bn(T, 32, k);
             if (32 * 8 > qlen)
                 BN_rshift(k, k, 32 * 8 - qlen);
+            BN_set_flags(k, BN_FLG_CONSTTIME);
 
             if (!BN_is_zero(k) && BN_cmp(k, order) < 0 &&
                 EC_POINT_mul(group, point, k, NULL, NULL, ctx) &&
