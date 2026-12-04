@@ -907,13 +907,17 @@ static Value nyx_status(const Array& params)
     result.push_back(Pair("nyx_enabled", GetBoolArg("-nyx", true)));
     result.push_back(Pair("smsg_enabled", fSecMsgEnabled));
     result.push_back(Pair("nyx_version", fNyxV2 ? 2 : 1));
-    result.push_back(Pair("encryption", "AES-256-CBC"));
+    result.push_back(Pair("encryption", fNyxV2 ? "AES-256-CBC (v1 objects), ChaCha20-Poly1305 (v2 sessions)"
+                                                : "AES-256-CBC"));
     if (fNyxV2)
     {
         std::vector<NyxSetProgress> vPriv, vPub;
         uint64_t nPriv = 0, nPub = 0;
         SecureMsgV2Progress(vPriv, vPub, nPriv, nPub);
         Object v2;
+        v2.push_back(Pair("session_cipher", "ChaCha20-Poly1305"));
+        v2.push_back(Pair("handshake", "PQXDH ML-KEM-768 + X25519, ML-DSA-65 device certs"));
+        v2.push_back(Pair("ratchet", "double ratchet"));
         v2.push_back(Pair("maxparts", (int)nNyxMaxParts));
         v2.push_back(Pair("private_sets", (int)vPriv.size()));
         v2.push_back(Pair("private_bytes", (int64_t)nPriv));
@@ -940,8 +944,11 @@ static Value nyx_status(const Array& params)
     // State what the subsystem does not implement, so a caller cannot infer it
     // from the absence of a setting.
     Array unimplemented;
-    unimplemented.push_back("forward secrecy");
-    unimplemented.push_back("separate messaging identity");
+    if (!fNyxV2)
+    {
+        unimplemented.push_back("forward secrecy");
+        unimplemented.push_back("separate messaging identity");
+    }
     unimplemented.push_back("delivery acknowledgement");
     result.push_back(Pair("unimplemented", unimplemented));
 
