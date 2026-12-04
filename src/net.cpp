@@ -3445,6 +3445,11 @@ void RelayTransaction(const CTransaction& tx, const uint256& hash, const CDataSt
     if (fPrivateOrigin)
     {
         // Onion peers only, when there are any: the first hop never sees this node's address.
+        bool fTor;
+        {
+            LOCK(cs_mapLocalHost);
+            fTor = vfReachable[NET_TOR] && !vfLimited[NET_TOR];
+        }
         std::vector<CNode*> vTor;
         LOCK(cs_vNodes);
         for (CNode* pnode : vNodes)
@@ -3460,6 +3465,13 @@ void RelayTransaction(const CTransaction& tx, const uint256& hash, const CDataSt
             if (fDebugNet || GetBoolArg("-debugtxrelay", false))
                 printf("TXRELAY onion tx=%s peers=%u\n", hash.ToString().substr(0,10).c_str(),
                        (unsigned)std::min<size_t>(2, vTor.size()));
+            return;
+        }
+        // Tor configured but no onion peer yet: hold rather than fall back to clearnet.
+        if (fTor)
+        {
+            if (fDebugNet || GetBoolArg("-debugtxrelay", false))
+                printf("TXRELAY onion-held tx=%s\n", hash.ToString().substr(0,10).c_str());
             return;
         }
     }
