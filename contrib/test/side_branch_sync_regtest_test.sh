@@ -4,6 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 # A near-tip node handed the tip of a branch deeper than the 750-block orphan allowance
 # must converge via inv relay (-sendheaders=0) with no orphan-allowance hits.
+# The reorg stays inside the 1440-block -maxreorgdepth default.
 
 set -u
 
@@ -24,8 +25,8 @@ NUM_NODES=3
 
 # The fork sits above the first regtest epoch boundary (height 10).
 COMMON="${SIDE_BRANCH_COMMON:-20}"
-SHORT="${SIDE_BRANCH_SHORT:-1810}"
-LONG="${SIDE_BRANCH_LONG:-1900}"
+SHORT="${SIDE_BRANCH_SHORT:-1300}"
+LONG="${SIDE_BRANCH_LONG:-1390}"
 CONVERGE_TIMEOUT="${SIDE_BRANCH_TIMEOUT:-600}"
 # Parks allowed on node0. The tips node1 relays past the first one park above
 # it (LONG - SHORT of them); one in-flight window covers that and reordering.
@@ -167,6 +168,8 @@ mine_to() {
 header "Deep side-branch sync ($LONG-block branch against $SHORT, fork at $COMMON)"
 [ -x "$INNOVAD" ] || { fail "innovad not found at $INNOVAD"; exit 1; }
 [ "$LONG" -gt "$SHORT" ] || { fail "the long branch must outweigh the short one"; exit 1; }
+[ "$SHORT" -gt 750 ] || { fail "the branch must be deeper than the 750-block orphan allowance"; exit 1; }
+[ "$SHORT" -le 1440 ] || { fail "the reorg must stay inside the 1440-block -maxreorgdepth default"; exit 1; }
 [ $((LONG - SHORT)) -lt 128 ] || { fail "the height gap must stay inside one in-flight window"; exit 1; }
 iv5_require_free_ports "$(node_port 0)" "$(node_port 1)" "$(node_port 2)" "$(node_port 3)" \
     "$(node_rpc 0)" "$(node_rpc 1)" "$(node_rpc 2)" \
