@@ -356,6 +356,31 @@ Object ShieldedCNStatus(const CCNPayeeState& state, const std::string& filter)
 
 } // namespace
 
+// Unlock for a start command, then restore the wallet's previous lock state.
+enum CNUnlockRestore { CN_UNLOCK_KEEP, CN_UNLOCK_RELOCK, CN_UNLOCK_STAKING_ONLY };
+static bool UnlockForCNStart(const Array& params, size_t nPassIndex, CNUnlockRestore& restore)
+{
+    restore = CN_UNLOCK_KEEP;
+    const bool fHavePass = params.size() > nPassIndex;
+    if (!pwalletMain->IsLocked() && !(fWalletUnlockStakingOnly && fHavePass)) return true;
+    if (!fHavePass) throw runtime_error("Your wallet is locked, passphrase is required\n");
+    const bool fStakingOnly = !pwalletMain->IsLocked();
+    if (fStakingOnly) pwalletMain->Lock();
+    SecureString strWalletPass;
+    strWalletPass.reserve(100);
+    strWalletPass = params[nPassIndex].get_str().c_str();
+    if (!pwalletMain->Unlock(strWalletPass)) return false;
+    fWalletUnlockStakingOnly = false;
+    restore = fStakingOnly ? CN_UNLOCK_STAKING_ONLY : CN_UNLOCK_RELOCK;
+    return true;
+}
+
+static void RestoreCNStartUnlock(CNUnlockRestore restore)
+{
+    if (restore == CN_UNLOCK_RELOCK) pwalletMain->Lock();
+    else if (restore == CN_UNLOCK_STAKING_ONLY) fWalletUnlockStakingOnly = true;
+}
+
 Value collateralnode(const Array& params, bool fHelp)
 {
     string strCommand;
@@ -671,22 +696,8 @@ Value collateralnode(const Array& params, bool fHelp)
         if (!pwalletMain) throw runtime_error("Wallet not initialized");
         if(!fCollateralNode) return "You must set collateralnode=1 in your innova.conf";
 
-        if(pwalletMain->IsLocked()) {
-            SecureString strWalletPass;
-            strWalletPass.reserve(100);
-
-            if (params.size() == 2){
-                strWalletPass = params[1].get_str().c_str();
-            } else {
-                throw runtime_error(
-                    "Your wallet is locked, passphrase is required\n");
-            }
-
-            if(!pwalletMain->Unlock(strWalletPass)){
-                return "Incorrect passphrase";
-            }
-            fWalletUnlockStakingOnly = false;
-        }
+        CNUnlockRestore restore;
+        if (!UnlockForCNStart(params, 1, restore)) return "Incorrect passphrase";
 
         if (fWalletUnlockStakingOnly)
             throw runtime_error("CN start requires a fully unlocked wallet; use walletpassphrase with stakingonly=false");
@@ -694,13 +705,13 @@ Value collateralnode(const Array& params, bool fHelp)
             activeCollateralnode.ResetStatus();
             std::string errorMessage;
             activeCollateralnode.ManageStatus();
-            pwalletMain->Lock();
+            RestoreCNStartUnlock(restore);
         }
         else
         {
             std::string errorMessage;
             const bool registered = activeCollateralnode.RegisterPayee(errorMessage);
-            pwalletMain->Lock();
+            RestoreCNStartUnlock(restore);
             if (!registered) return "CN registration failed: " + errorMessage;
         }
 
@@ -724,22 +735,8 @@ Value collateralnode(const Array& params, bool fHelp)
 
 	    std::string alias = params[1].get_str().c_str();
 
-    	if(pwalletMain->IsLocked()) {
-    		SecureString strWalletPass;
-    	    strWalletPass.reserve(100);
-
-			if (params.size() == 3){
-				strWalletPass = params[2].get_str().c_str();
-			} else {
-				throw runtime_error(
-				"Your wallet is locked, passphrase is required\n");
-			}
-
-			if(!pwalletMain->Unlock(strWalletPass)){
-				return "incorrect passphrase";
-			}
-            fWalletUnlockStakingOnly = false;
-        }
+        CNUnlockRestore restore;
+        if (!UnlockForCNStart(params, 2, restore)) return "incorrect passphrase";
 
     	bool found = false;
 
@@ -765,7 +762,7 @@ Value collateralnode(const Array& params, bool fHelp)
     		statusObj.push_back(Pair("errorMessage", "could not find alias in config. Verify with list-conf."));
     	}
 
-    	pwalletMain->Lock();
+    	RestoreCNStartUnlock(restore);
     	return statusObj;
 
     }
@@ -773,22 +770,8 @@ Value collateralnode(const Array& params, bool fHelp)
     if (strCommand == "start-many")
     {
         if (!pwalletMain) throw runtime_error("Wallet not initialized");
-    	if(pwalletMain->IsLocked()) {
-			SecureString strWalletPass;
-			strWalletPass.reserve(100);
-
-			if (params.size() == 2){
-				strWalletPass = params[1].get_str().c_str();
-			} else {
-				throw runtime_error(
-				"Your wallet is locked, passphrase is required\n");
-			}
-
-			if(!pwalletMain->Unlock(strWalletPass)){
-				return "incorrect passphrase";
-			}
-            fWalletUnlockStakingOnly = false;
-		}
+        CNUnlockRestore restore;
+        if (!UnlockForCNStart(params, 1, restore)) return "incorrect passphrase";
 
 		std::vector<CCollateralnodeConfig::CCollateralnodeEntry> mnEntries;
 		mnEntries = collateralnodeConfig.getEntries();
@@ -818,7 +801,7 @@ Value collateralnode(const Array& params, bool fHelp)
 
 			resultsObj.push_back(Pair("status", statusObj));
 		}
-		pwalletMain->Lock();
+		RestoreCNStartUnlock(restore);
 
 		Object returnObj;
 		returnObj.push_back(Pair("overall", "Successfully started " + boost::lexical_cast<std::string>(successful) + " collateralnodes, failed to start " +
