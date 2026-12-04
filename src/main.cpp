@@ -22385,7 +22385,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 LiftOrphanBlockRequestSuppressionIfConnectable(inv.hash);
             if (!fAlreadyHave)
             {
-                if (!fDropNonBlockInvs || inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK)
+                const bool fBlockInv = inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK;
+                if (fBlockInv ? pfrom->nQueuedBlockAsks < MAX_PEER_QUEUED_BLOCK_ASKS : !fDropNonBlockInvs)
                     pfrom->AskFor(inv);
             }
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
@@ -23399,7 +23400,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             LOCK(cs_main);
             for (const uint256& hashTip : vTips)
             {
-                if (pfrom->mapAskFor.size() >= DAG_TIPS_MAX_QUEUED_ASKS)
+                if (pfrom->nQueuedBlockAsks >= DAG_TIPS_MAX_QUEUED_ASKS)
                     break;
                 if (!mapBlockIndex.count(hashTip) && !mapOrphanBlocks.count(hashTip))
                     pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
@@ -24081,7 +24082,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             {
                 if (pto->IsBlockInFlight(inv.hash))
                 {
-                    pto->mapAskFor.erase(itAsk++);
+                    itAsk = pto->EraseAsk(itAsk);
                     continue;
                 }
                 if (pto->setBlocksInFlight.size() >= MAX_BLOCKS_IN_FLIGHT_PER_PEER)
@@ -24096,7 +24097,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                     // queue order, and drop the later duplicate.
                     if (!setDeferredThisPass.insert(inv.hash).second)
                     {
-                        pto->mapAskFor.erase(itAsk++);
+                        itAsk = pto->EraseAsk(itAsk);
                         continue;
                     }
                     ++itAsk;
@@ -24137,7 +24138,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 LOCK(cs_mapAlreadyAskedFor);
                 mapAlreadyAskedFor[inv] = nNow;
             }
-            pto->mapAskFor.erase(itAsk++);
+            itAsk = pto->EraseAsk(itAsk);
         }
         if (fLockMissed)
         {

@@ -139,4 +139,36 @@ BOOST_AUTO_TEST_CASE(reply_past_the_cap_is_truncated_and_queue_is_bounded)
     BOOST_CHECK(peer.node.mapAskFor.size() <= DAG_TIPS_MAX_QUEUED_ASKS);
 }
 
+BOOST_AUTO_TEST_CASE(announced_block_invs_stop_at_the_per_peer_cap)
+{
+    ScopedAskedFor scoped;
+    TestPeer peer(18905);
+    for (size_t i = 0; i < MAX_PEER_QUEUED_BLOCK_ASKS - 3; i++)
+        peer.node.AskFor(CInv(MSG_BLOCK, uint256(0x7c000000ull + i)));
+    BOOST_REQUIRE_EQUAL(peer.node.nQueuedBlockAsks, MAX_PEER_QUEUED_BLOCK_ASKS - 3);
+
+    std::vector<CInv> vInv;
+    for (unsigned int i = 0; i < 10; i++)
+        vInv.push_back(CInv(MSG_BLOCK, uint256(0x7d000000ull + i)));
+    TestPeer scratch(1);
+    scratch.node.PushMessage("inv", vInv);
+    CSerializeData data;
+    {
+        LOCK(scratch.node.cs_vSend);
+        BOOST_REQUIRE(!scratch.node.vSendMsg.empty());
+        data = scratch.node.vSendMsg.back();
+    }
+    BOOST_REQUIRE(peer.node.ReceiveMsgBytes(&data[0], (unsigned int)data.size()));
+    {
+        LOCK(peer.node.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer.node));
+    }
+    BOOST_CHECK_EQUAL(peer.node.nQueuedBlockAsks, MAX_PEER_QUEUED_BLOCK_ASKS);
+    BOOST_CHECK_EQUAL(peer.node.mapAskFor.size(), MAX_PEER_QUEUED_BLOCK_ASKS);
+
+    // Draining an entry frees a slot.
+    peer.node.EraseAsk(peer.node.mapAskFor.begin());
+    BOOST_CHECK_EQUAL(peer.node.nQueuedBlockAsks, MAX_PEER_QUEUED_BLOCK_ASKS - 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

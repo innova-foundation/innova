@@ -1544,6 +1544,9 @@ static const int64_t DAG_TIPS_ASK_INTERVAL = 30;
 static const int64_t DAG_TIPS_REPLY_TIMEOUT = 120;
 /** dagtips asks no more blocks while the peer already has this many queued. */
 static const size_t DAG_TIPS_MAX_QUEUED_ASKS = 200;
+/** Announced block invs queue no more asks while the peer already has this many queued. */
+static const size_t MAX_PEER_QUEUED_BLOCK_ASKS = 4 * MAX_GETBLOCKS_RESULTS;
+static_assert(DAG_TIPS_MAX_QUEUED_ASKS < MAX_PEER_QUEUED_BLOCK_ASKS, "dagtips cap above the inv cap");
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;

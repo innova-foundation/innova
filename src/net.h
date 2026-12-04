@@ -553,6 +553,7 @@ public:
     std::set<CInv> setInventoryForce;
     CCriticalSection cs_inventory;
     std::multimap<int64_t, CInv> mapAskFor;
+    size_t nQueuedBlockAsks; // block entries in mapAskFor
     // Where the next getdata pass resumes while the gap gate holds for this
     // peer. Zero means the front of the queue, which is the only value an
     // ungated peer ever has.
@@ -646,6 +647,7 @@ public:
             id = nLastNodeId++;
         }
         nAskForScanFrom = 0;
+        nQueuedBlockAsks = 0;
         nAncestryFillNext = 0;
         nHeaderFetchNext = 0;
         nHeaderFetchTailHeight = -1;
@@ -887,7 +889,16 @@ public:
             nRequestTime = std::max(nRequestTime + 10 * 1000000, nNow);
         }
         mapAskFor.insert(std::make_pair(nRequestTime, inv));
+        if (fBlockAsk)
+            ++nQueuedBlockAsks;
         PublishRequestState();
+    }
+
+    std::multimap<int64_t, CInv>::iterator EraseAsk(std::multimap<int64_t, CInv>::iterator it)
+    {
+        if ((it->second.type == MSG_BLOCK || it->second.type == MSG_FILTERED_BLOCK) && nQueuedBlockAsks > 0)
+            --nQueuedBlockAsks;
+        return mapAskFor.erase(it);
     }
 
     void PublishRequestState()
