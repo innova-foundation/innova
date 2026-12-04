@@ -35,6 +35,7 @@ Notes:
 #include <time.h>
 #include <deque>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <sstream>
 #include <errno.h>
@@ -3076,6 +3077,7 @@ static void NyxGroupCatchUpReceive(const std::vector<NyxGroupRow>& rows, const s
 }
 
 static const int64_t NYX_GROUP_CATCHUP_INTERVAL = 60;
+static const int NYX_GROUP_CATCHUP_BURST = 16;
 
 struct NyxLegacyGroupCatchUp
 {
@@ -3114,20 +3116,22 @@ void SecureMsgGroupCatchUp()
     }
     if (pending.empty())
         return;
-    // One catch-up per (local, peer, group, epoch, head) per interval.
-    static std::map<std::string, int64_t> mapLastReply;
+    // Per (peer, group): a few distinct heads per interval, never the same head twice.
+    struct CatchUpBudget { int64_t start; int count; std::set<std::string> heads; };
+    static std::map<std::string, CatchUpBudget> mapLastReply;
     const int64_t now = GetTime();
     for (auto it = mapLastReply.begin(); it != mapLastReply.end();)
-        it = now - it->second >= NYX_GROUP_CATCHUP_INTERVAL ? mapLastReply.erase(it) : std::next(it);
+        it = now - it->second.start >= NYX_GROUP_CATCHUP_INTERVAL ? mapLastReply.erase(it) : std::next(it);
     std::vector<NyxGroupRow> rows;
     bool fRows = false;
     for (const auto& request : pending)
     {
-        const std::string key = request.local + "|" + request.peer + "|" + request.rec.gid + "|"
-                                + std::to_string(request.rec.epoch) + "|" + request.rec.prev;
-        if (mapLastReply.count(key))
+        CatchUpBudget& budget = mapLastReply.emplace(request.peer + "|" + request.rec.gid,
+                                                     CatchUpBudget{now, 0, {}}).first->second;
+        const std::string head = std::to_string(request.rec.epoch) + "|" + request.rec.prev;
+        if (budget.count >= NYX_GROUP_CATCHUP_BURST || !budget.heads.insert(head).second)
             continue;
-        mapLastReply[key] = now;
+        budget.count++;
         if (!fRows)
         {
             NyxCollectGroupRows(rows);
