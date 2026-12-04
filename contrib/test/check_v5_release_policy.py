@@ -280,7 +280,7 @@ def configured_boundary_b_height(text: str, constants: Mapping[str, str],
     return int_literal(expression, constants)
 
 
-EXPECTED_FIRST_PRIVATE_FINALITY_BOUNDARY = 9_190_140
+EXPECTED_FIRST_PRIVATE_FINALITY_BOUNDARY = 9_438_240
 
 
 def _last_return(body: str, name: str) -> str:
@@ -1499,7 +1499,7 @@ def _selftest_private_finality() -> None:
             "    return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT;\n}\n"
         )
         main_h.write_text(good, encoding="utf-8")
-        if validate_private_finality_activation(main_h)["first_private_boundary"] != 9_190_140:
+        if validate_private_finality_activation(main_h, 9_190_140)["first_private_boundary"] != 9_190_140:
             raise PolicyError("selftest: private finality boundary")
         for bad in (good.replace("9190000;", "9190200;"),
                     good.replace("PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_FORK_5205_HEIGHT",
@@ -1507,7 +1507,7 @@ def _selftest_private_finality() -> None:
                     good.replace("9190000;", "8000000;")):
             main_h.write_text(bad, encoding="utf-8")
             try:
-                validate_private_finality_activation(main_h)
+                validate_private_finality_activation(main_h, 9_190_140)
             except PolicyError:
                 continue
             raise PolicyError("selftest: a bad private-finality activation passed")

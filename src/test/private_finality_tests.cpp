@@ -276,13 +276,14 @@ BOOST_AUTO_TEST_CASE(predicate_mainnet_geometry_and_testnet_unset)
         NetworkGuard mainnet(false, false);
         BOOST_CHECK_EQUAL(FORK_HEIGHT_PRIVATE_FINALITY, MAINNET_FORK_5205_HEIGHT);
         const int nFork = MAINNET_FORK_5205_HEIGHT;
-        const int nLastPublic = GetEpochForHeight(nFork);
-        const int nFirstPrivate = nLastPublic + 1;
+        const int nFirstPrivate = GetEpochForHeight(nFork);
+        const int nLastPublic = nFirstPrivate - 1;
         const int nLastStart = (int)GetEpochBoundaryHeight64(nLastPublic);
         const int nFirstStart = (int)GetEpochBoundaryHeight64(nFirstPrivate);
         BOOST_CHECK_EQUAL(nLastPublic, 140143);
-        BOOST_CHECK_LE(nLastStart, nFork);
-        BOOST_CHECK_GT(nFirstStart, nFork);
+        BOOST_CHECK_EQUAL(nFirstStart, nFork);
+        BOOST_CHECK(IsEpochBoundaryHeight(nFork));
+        BOOST_CHECK_EQUAL(nFork % 60, 0);
         BOOST_CHECK(!IsPrivateFinalityActiveForEpoch(nLastPublic));
         BOOST_CHECK(IsPrivateFinalityActiveForEpoch(nFirstPrivate));
         BOOST_CHECK_EQUAL(GetFirstPrivateFinalityEpoch(), nFirstPrivate);
