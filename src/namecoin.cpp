@@ -2010,6 +2010,7 @@ static bool FundNameOpIsolated(CAmount nAmount, uint256& hashFund, unsigned int&
         return false;
     }
     MarkPrivateRelayOrigin(wtx.GetHash());
+    wtx.mapValue["privrelay"] = "1";
     if (!pwalletMain->CommitTransaction(wtx, reservekey))
     {
         strErr = "the funding transaction was rejected";
@@ -2133,6 +2134,7 @@ static bool SendNameOp(const vector<pair<CScript, CAmount> >& vecSend, const CWa
         if (nChange == 0)
             reservekey.ReturnKey();
         MarkPrivateRelayOrigin(wtxNew.GetHash());
+        wtxNew.mapValue["privrelay"] = "1";
         if (!pwalletMain->CommitTransaction(wtxNew, reservekey))
         {
             strErr = "the name transaction was rejected";

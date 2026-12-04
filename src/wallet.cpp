@@ -2987,6 +2987,8 @@ void CWalletTx::RelayWalletTransaction(CTxDB& txdb, bool fForceRelay)
               !IsShieldedVNextConsensusReady())))
             return;
         uint256 hash = GetHash();
+        if (mapValue.count("privrelay"))
+            MarkPrivateRelayOrigin(hash);
         // Only what our mempool accepts: a conflicted spend would get us banned.
         if (!txdb.ContainsTx(hash) && mempool.exists(hash))
         {
