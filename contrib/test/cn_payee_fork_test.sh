@@ -165,20 +165,20 @@ SEED="$(rpc 0 z_exportiv5seed | field seed)"
 ZADDR="$(rpc 0 z_getnewiv5address | field address)"
 mine_to 0 2000
 POOL_ADDR="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
-rpc 0 sendtoaddress "$POOL_ADDR" 60001 >/dev/null
+# Coinbase outputs are small; one 60001 INN send would exceed the transaction size limit.
+for _ in 1 2 3 4 5 6 7 8; do rpc 0 sendtoaddress "$POOL_ADDR" 7501 >/dev/null; done
 mine_to 0 2002
 rpc 0 z_shieldall "$POOL_ADDR" >/dev/null
 mine_to 0 3000
 # The shield is inside a deep anchor by now. Hold the carved output at creation.
 rpc 0 z_iv5transfer "$ZADDR" 25000 7 true >/dev/null
 mine_to 0 "$((FORK-250))"
-assert_amount 0 0
+# getblocktemplate refuses on a node without peers.
 start 1
 sync_pair 1 0
+assert_amount 0 0
 PRE_ADDRESS="$(rpc 1 getnewaddress | tr -d '\"[:space:]')"
 PRE_TXID="$(rpc 0 sendtoaddress "$PRE_ADDRESS" 25000 | tr -d '\"[:space:]')"
-BAD_FUND_ADDRESS="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
-BAD_FUND_TXID="$(rpc 0 sendtoaddress "$BAD_FUND_ADDRESS" 1 | tr -d '\"[:space:]')"
 mine_to 0 "$((FORK-230))"
 sync_pair 1 0
 PRE_VOUT="$(rpc 0 getrawtransaction "$PRE_TXID" 1 | python3 -c 'import json,sys; print(next(o["n"] for o in json.load(sys.stdin)["vout"] if o["value"] == 25000))')"
@@ -212,6 +212,9 @@ test "$(printf '%s' "$FAILED" | field result)" = failed
 printf '%s' "$FAILED" | field errorMessage | grep -q 'fully unlocked'
 # Fund fees separately, then use the existing start command's passphrase option.
 rpc 0 sendtoaddress "$PRE_ADDRESS" 1 >/dev/null
+# Created after node0's last wallet send, which could otherwise select this output.
+BAD_FUND_ADDRESS="$(rpc 0 getnewaddress | tr -d '\"[:space:]')"
+BAD_FUND_TXID="$(rpc 0 sendtoaddress "$BAD_FUND_ADDRESS" 1 | tr -d '\"[:space:]')"
 mine_to 0 "$((FORK-229))"
 sync_pair 1 0
 test "$(rpc 1 collateralnode start-alias early cn-registration-test | field result)" = successful
@@ -242,10 +245,12 @@ start 1
 sync_pair 1 0
 test "$(rpc 1 collateralnode start-alias early cn-registration-test | field result)" = successful
 test "$(rpc 1 collateralnode registration-status early | field pending_txid)" = "$PRE_REGTX"
+# The restarted node holds the registration in its mempool and must relay it again.
 for ((k=0; k<120; k++)); do
     rpc 0 getrawtransaction "$PRE_REGTX" >/dev/null 2>&1 && break
     sleep 1
 done
+rpc 0 getrawtransaction "$PRE_REGTX" >/dev/null
 mine_to 0 "$((FORK-228))"
 sync_pair 1 0
 STATUS="$(rpc 1 collateralnode registration-status early)"
@@ -353,6 +358,8 @@ start 0
 unlock 0
 sync_pair 0 1
 test "$(rpc 0 collateralnode start-alias registered | field result)" = successful
+# Start leaves a wallet unlocked by the caller unlocked.
+test "$(rpc 0 getinfo | field wallet_status)" = unlocked
 REGTX=""
 for id in $(rpc 0 getrawmempool | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)))'); do
     decoded="$(rpc 0 getrawtransaction "$id" 1)"
