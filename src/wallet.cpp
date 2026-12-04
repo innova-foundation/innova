@@ -13279,7 +13279,11 @@ bool CWallet::BuildPrivacyVNextMixMaterial(CTxDB& txdb, const CMixRoundAnnouncem
     }
 
     AssertLockHeld(cs_main);
-    CatchUpPrivacyVNextTreeStore();
+    if (!CatchUpPrivacyVNextTreeStore(250) || fPrivacyVNextTreeStoreStale)
+    {
+        strErrorOut = MIX_MATERIAL_TREE_CATCHING_UP;
+        return false;
+    }
 
     // The round's anchor, as consensus resolves it here, and the tree state its record
     // carries: every seat proves against the same root, so a witness to this wallet's own
