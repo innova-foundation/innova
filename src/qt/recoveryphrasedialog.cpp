@@ -17,6 +17,17 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
+namespace {
+struct PhraseReply
+{
+    bool fOk = false;
+    QString phrase;
+    QString notCovered;
+    QString error;
+    ~PhraseReply() { Iv5Rpc::WipeString(phrase); }
+};
+}
+
 RecoveryPhraseDialog::RecoveryPhraseDialog(Mode mode, QWidget* parent)
     : QDialog(parent), m_mode(mode), m_model(0), m_warning(0), m_status(0),
       m_words(0), m_action(0), m_copy(0), m_revealed(false), m_busy(false)
@@ -169,34 +180,47 @@ void RecoveryPhraseDialog::reveal()
         return;
     }
 
-    QString strReply;
-    if (!Iv5Rpc::Call("z_exportphrase", QStringList(), strReply, strError))
-    {
-        m_status->setText(tr("Could not read the phrase: %1").arg(strError));
-        return;
-    }
-
-    QString strPhrase;
-    if (!Iv5Rpc::ReadField(strReply, "phrase", strPhrase) || strPhrase.isEmpty())
-    {
-        m_status->setText(tr("The node returned no phrase."));
-        return;
-    }
-
-    QString strNotCovered;
-    Iv5Rpc::ReadField(strReply, "transparent_keys_not_covered", strNotCovered);
-
-    m_words->setPlainText(strPhrase);
-    m_revealed = true;
-    if (m_copy != 0)
-        m_copy->setEnabled(true);
-    m_action->setEnabled(false);
-    // The count, not a description: someone deciding whether they still need a file backup
-    // should be told the number.
-    m_status->setText(strNotCovered.isEmpty() || strNotCovered == "0"
-        ? tr("Written down, these words restore every shielded note this wallet can hold.")
-        : tr("Note: %1 transparent key(s) in this wallet are NOT covered by these words and "
-             "still need a wallet.dat backup.").arg(strNotCovered));
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    setBusy(true);
+    // The reply carries the phrase; read the fields and wipe it on the worker.
+    Iv5Rpc::RunLongAsync(this, []() {
+        std::shared_ptr<PhraseReply> out = std::make_shared<PhraseReply>();
+        QString strReply;
+        out->fOk = Iv5Rpc::Call("z_exportphrase", QStringList(), strReply, out->error);
+        if (out->fOk)
+        {
+            Iv5Rpc::ReadField(strReply, "phrase", out->phrase);
+            Iv5Rpc::ReadField(strReply, "transparent_keys_not_covered", out->notCovered);
+        }
+        Iv5Rpc::WipeString(strReply);
+        return out;
+    }, [this, unlock](std::shared_ptr<PhraseReply> r) {
+        setBusy(false);
+        if (!r->fOk)
+        {
+            m_status->setText(tr("Could not read the phrase: %1").arg(r->error));
+            return;
+        }
+        if (r->phrase.isEmpty())
+        {
+            m_status->setText(tr("The node returned no phrase."));
+            return;
+        }
+        m_words->setPlainText(r->phrase);
+        Iv5Rpc::WipeString(r->phrase);
+        m_revealed = true;
+        if (m_copy != 0)
+            m_copy->setEnabled(true);
+        m_action->setEnabled(false);
+        // The count, not a description: someone deciding whether they still need a file
+        // backup should be told the number.
+        const QString& strNotCovered = r->notCovered;
+        m_status->setText(strNotCovered.isEmpty() || strNotCovered == "0"
+            ? tr("Written down, these words restore every shielded note this wallet can hold.")
+            : tr("Note: %1 transparent key(s) in this wallet are NOT covered by these words and "
+                 "still need a wallet.dat backup.").arg(strNotCovered));
+    });
 }
 
 void RecoveryPhraseDialog::copyToClipboard()

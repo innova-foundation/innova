@@ -730,8 +730,8 @@ void PrivacyPage::onMigrateAllClicked()
     if (model == 0)
         return;
 
-    const qint64 nStart = model->getBalance();
-    const qint64 nPending = model->getImmatureBalance() + model->getUnconfirmedBalance();
+    const qint64 nStart = model->getCachedBalance();
+    const qint64 nPending = model->getCachedImmatureBalance() + model->getCachedUnconfirmedBalance();
     if (nStart <= 0)
     {
         const int unitPending = model->getOptionsModel()
@@ -964,25 +964,31 @@ void PrivacyPage::onNewAddressClicked()
     if (!ctx.isValid())
         return;
 
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("z_getnewiv5address", QStringList(), result, error))
-    {
-        QMessageBox::warning(this, tr("New IV5 address"), error);
-        return;
-    }
-
-    QString address;
-    if (!Iv5Rpc::ReadField(result, "address", address) || address.isEmpty())
-    {
-        QMessageBox::warning(this, tr("New IV5 address"),
-                             tr("The node returned no address:\n\n%1").arg(result));
-        return;
-    }
-
-    addressList->addItem(address);
-    QApplication::clipboard()->setText(address);
-    statusLabel->setText(tr("New IV5 address created and copied to the clipboard"));
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    newAddressButton->setEnabled(false);
+    statusLabel->setText(tr("Creating address..."));
+    Iv5Rpc::CallAsync(this, "z_getnewiv5address", QStringList(),
+                      [this, unlock](const Iv5Rpc::CallReply& r) {
+        newAddressButton->setEnabled(true);
+        if (!r.fOk)
+        {
+            statusLabel->setText(QString());
+            QMessageBox::warning(this, tr("New IV5 address"), r.error);
+            return;
+        }
+        QString address;
+        if (!Iv5Rpc::ReadField(r.result, "address", address) || address.isEmpty())
+        {
+            statusLabel->setText(QString());
+            QMessageBox::warning(this, tr("New IV5 address"),
+                                 tr("The node returned no address:\n\n%1").arg(r.result));
+            return;
+        }
+        addressList->addItem(address);
+        QApplication::clipboard()->setText(address);
+        statusLabel->setText(tr("New IV5 address created and copied to the clipboard"));
+    });
 }
 
 void PrivacyPage::onCopyAddressClicked()

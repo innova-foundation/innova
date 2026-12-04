@@ -371,6 +371,13 @@ void RunLongAsync(QObject* ctx, Work work, Done done)
     RunAsyncOn(LongPool(), ctx, work, done);
 }
 
+// Overwrites s in place when it holds the only reference to its buffer, then empties it.
+inline void WipeString(QString& s)
+{
+    s.fill(QChar(0));
+    s.clear();
+}
+
 struct CallReply
 {
     bool fOk = false;
