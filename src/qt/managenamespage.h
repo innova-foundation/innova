@@ -16,6 +16,7 @@ QT_BEGIN_NAMESPACE
 class QTableView;
 class QItemSelection;
 class QMenu;
+class QLabel;
 class QModelIndex;
 QT_END_NAMESPACE
 
@@ -44,6 +45,9 @@ class ManageNamesPage : public QDialog
     Q_OBJECT
 
 public:
+    // Empty when the name is acceptable for registration, else the reason it is not.
+    static QString NameSyntaxProblem(const QString &name);
+
     explicit ManageNamesPage(QWidget *parent = 0);
     ~ManageNamesPage();
 
@@ -58,6 +62,10 @@ private:
     NameFilterProxyModel *proxyModel;
     QMenu *contextMenu;
     QTimer *timer;
+    QLabel *nameNoticeLabel;
+    QLabel *commitStatusLabel;
+
+    void updateCommitState();
 
 public slots:
     void updateNames();
@@ -69,6 +77,7 @@ public slots:
 
 private slots:
     void on_submitNameButton_clicked();
+    void onRegisterNameEdited(const QString &name);
 
     bool eventFilter(QObject *object, QEvent *event);
     void selectionChanged();
