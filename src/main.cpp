@@ -1083,7 +1083,18 @@ bool AbortNode(const std::string &strMessage, const std::string &userMessage) {
 
 bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats)
 {
-    // TODO:
+    LOCK(cs_vNodes);
+    for (CNode* pnode : vNodes)
+    {
+        if (pnode->GetId() != nodeid)
+            continue;
+        {
+            LOCK(pnode->cs_nMisbehavior);
+            stats.nMisbehavior = pnode->nMisbehavior;
+        }
+        stats.nSyncHeight = pnode->nBestKnownHeight > 0 ? pnode->nBestKnownHeight : -1;
+        return true;
+    }
     return false;
 }
 
