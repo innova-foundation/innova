@@ -1038,6 +1038,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
                 if (!LoadTemplateCNPayeeState(txdb, pindexPrev, cnPayeeState))
                 {
                     printf("CreateNewBlock: CN payee state unavailable\n");
+                    SetCreateNewBlockError("CN payee state unavailable");
                     return NULL;
                 }
                 fCNPayeeStateLoaded = true;
@@ -2077,6 +2078,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             {
                 printf("CreateNewBlock: shielded CN payment %" PRId64 " does not fit the claim %" PRId64 "\n",
                        nCNCapsulePayment, blockValue);
+                SetCreateNewBlockError("shielded CN payment does not fit the block claim");
                 return NULL;
             }
             blockValue -= nCNCapsulePayment;
@@ -2195,6 +2197,7 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
         {
             printf("CreateNewBlock: shielded CN payment failed its own checks: %s\n",
                    strDrop.c_str());
+            SetCreateNewBlockError("shielded CN payment failed its own checks: " + strDrop);
             return NULL;
         }
         if (!strDrop.empty())
