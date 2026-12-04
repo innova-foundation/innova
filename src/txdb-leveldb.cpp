@@ -458,13 +458,14 @@ int64_t DefaultDbCacheMB(bool fSynced) { return fSynced ? 64 : 300; }
 static leveldb::Options GetOptions() {
     leveldb::Options options;
     const bool fSynced = OpensSynced(ReadSyncedMarker(), GetTime());
-    int nCacheSizeMB = GetArg("-dbcache", DefaultDbCacheMB(fSynced));
+    const int64_t nCacheSizeMB = std::max<int64_t>(4, std::min<int64_t>(GetArg("-dbcache", DefaultDbCacheMB(fSynced)),
+                                                                             sizeof(size_t) >= 8 ? 16384 : 1024));
     if (txdbBlockCache || txdbFilterPolicy)
         ReleaseLevelDBSharedResources();
     try
     {
         txdbBlockCache = leveldb::NewLRUCache(
-            nCacheSizeMB * 1048576);
+            (size_t)(nCacheSizeMB * 1048576));
         txdbFilterPolicy = leveldb::NewBloomFilterPolicy(10);
     }
     catch (...)
@@ -477,7 +478,7 @@ static leveldb::Options GetOptions() {
     options.write_buffer_size = (fSynced ? 8 : 64) * 1048576;
     options.max_open_files = 128;
     options.compression = leveldb::kSnappyCompression;
-    printf("LevelDB: cache %d MB, write buffer %d MB, max_open_files 128%s\n", nCacheSizeMB,
+    printf("LevelDB: cache %d MB, write buffer %d MB, max_open_files 128%s\n", (int)nCacheSizeMB,
            fSynced ? 8 : 64, fSynced ? " (synced)" : "");
     return options;
 }
@@ -601,7 +602,14 @@ CTxDB::CTxDB(const char* pszMode)
 
             if (!fBackupOk)
             {
-                printf("CTxDB() : Continuing with old database version %d\n", nVersion);
+                delete txdb;
+                txdb = pdb = NULL;
+                delete activeBatch;
+                activeBatch = NULL;
+                ReleaseLevelDBSharedResources();
+                options.filter_policy = NULL;
+                options.block_cache = NULL;
+                throw runtime_error("CTxDB(): could not back up the outdated transaction index; back up txleveldb manually and restart");
             }
             else
             {
