@@ -517,6 +517,7 @@ public:
     int64_t nLastStallRecovery;
     int64_t nLastDAGTipsAsk;
     int64_t nDAGTipsAskPending; // send time of our unanswered getdagtips, 0 if none
+    int nDAGTipsAsksOutstanding; // getdagtips sent minus dagtips received
     uint64_t nTxInvCount;
     int nChainHeight;
     int nBestKnownHeight;
@@ -554,6 +555,7 @@ public:
     CCriticalSection cs_inventory;
     std::multimap<int64_t, CInv> mapAskFor;
     size_t nQueuedBlockAsks; // block entries in mapAskFor
+    std::multiset<uint256> setQueuedBlockAsks; // block hashes in mapAskFor; nQueuedBlockAsks counts distinct
     // Where the next getdata pass resumes while the gap gate holds for this
     // peer. Zero means the front of the queue, which is the only value an
     // ungated peer ever has.
@@ -675,6 +677,7 @@ public:
         nLastStallRecovery = 0;
         nLastDAGTipsAsk = 0;
         nDAGTipsAskPending = 0;
+        nDAGTipsAsksOutstanding = 0;
         nTxInvCount = 0;
         nChainHeight = -1;
         nBestKnownHeight = -1;
@@ -890,14 +893,26 @@ public:
         }
         mapAskFor.insert(std::make_pair(nRequestTime, inv));
         if (fBlockAsk)
-            ++nQueuedBlockAsks;
+        {
+            if (!setQueuedBlockAsks.count(inv.hash))
+                ++nQueuedBlockAsks;
+            setQueuedBlockAsks.insert(inv.hash);
+        }
         PublishRequestState();
     }
 
     std::multimap<int64_t, CInv>::iterator EraseAsk(std::multimap<int64_t, CInv>::iterator it)
     {
-        if ((it->second.type == MSG_BLOCK || it->second.type == MSG_FILTERED_BLOCK) && nQueuedBlockAsks > 0)
-            --nQueuedBlockAsks;
+        if (it->second.type == MSG_BLOCK || it->second.type == MSG_FILTERED_BLOCK)
+        {
+            std::multiset<uint256>::iterator itQueued = setQueuedBlockAsks.find(it->second.hash);
+            if (itQueued != setQueuedBlockAsks.end())
+            {
+                setQueuedBlockAsks.erase(itQueued);
+                if (!setQueuedBlockAsks.count(it->second.hash) && nQueuedBlockAsks > 0)
+                    --nQueuedBlockAsks;
+            }
+        }
         return mapAskFor.erase(it);
     }
 

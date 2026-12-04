@@ -21529,6 +21529,15 @@ string GetWarnings(string strFor)
 //
 
 
+// A held verified header that builds on our tip or reaches our best header height. cs_main.
+bool InvExtendsBestHeader(const uint256& hash)
+{
+    const CDAGSkeletonNode* pnode = DAGHeaderSkeleton().Find(hash);
+    if (!pnode)
+        return false;
+    return pnode->hashPrev == hashBestChain || pnode->nHeight >= std::max(nBestHeaderHeight, nBestHeight + 1);
+}
+
 bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
 {
     switch (inv.type)
@@ -22386,8 +22395,17 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (!fAlreadyHave)
             {
                 const bool fBlockInv = inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK;
-                if (fBlockInv ? pfrom->nQueuedBlockAsks < MAX_PEER_QUEUED_BLOCK_ASKS : !fDropNonBlockInvs)
+                if (!fBlockInv)
+                {
+                    if (!fDropNonBlockInvs)
+                        pfrom->AskFor(inv);
+                }
+                else if (pfrom->nQueuedBlockAsks < MAX_PEER_QUEUED_BLOCK_ASKS ||
+                         pfrom->setQueuedBlockAsks.count(inv.hash) || InvExtendsBestHeader(inv.hash))
                     pfrom->AskFor(inv);
+                else if (fDebugNet)
+                    printf("inv: block ask queue full (%" PRIszu"), dropped %s peer=%s\n",
+                           pfrom->nQueuedBlockAsks, inv.hash.ToString().substr(0,20).c_str(), pfrom->addrName.c_str());
             }
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
                 pfrom->PushGetBlocksForOrphan(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash].pblock));
@@ -23383,11 +23401,19 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             std::vector<uint256> vTips;
             vRecv >> vTips;
 
+            // A slow reply is dropped, not scored; only replies beyond asks plus one are.
             const int64_t nAsked = pfrom->nDAGTipsAskPending;
             pfrom->nDAGTipsAskPending = 0;
+            if (--pfrom->nDAGTipsAsksOutstanding < -1)
+            {
+                pfrom->nDAGTipsAsksOutstanding = -1;
+                pfrom->Misbehaving(10, "unsolicited dagtips");
+                return true;
+            }
             if (nAsked == 0 || GetTime() - nAsked > DAG_TIPS_REPLY_TIMEOUT)
             {
-                pfrom->Misbehaving(10, "unsolicited dagtips");
+                if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 12))
+                    pfrom->Misbehaving(10, "oversize dagtips");
                 return true;
             }
             // Older peers reply uncapped; only a reply far past the cap is penalised.
@@ -23786,6 +23812,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
     {
         pto->nLastDAGTipsAsk = GetTime();
         pto->nDAGTipsAskPending = GetTime();
+        ++pto->nDAGTipsAsksOutstanding;
         pto->PushMessage("getdagtips");
     }
 
