@@ -3062,11 +3062,9 @@ static void NyxGroupCatchUpTo(const NyxGroupState& st, const std::vector<NyxGrou
     }
 }
 
-static void NyxGroupCatchUpReceive(const std::string& local, const std::string& peer,
-                                  const NyxGroupRec& rec, int64_t received)
+static void NyxGroupCatchUpReceive(const std::vector<NyxGroupRow>& rows, const std::string& local,
+                                  const std::string& peer, const NyxGroupRec& rec, int64_t received)
 {
-    std::vector<NyxGroupRow> rows;
-    NyxCollectGroupRows(rows);
     std::vector<NyxGroupEvent> events;
     for (const auto& row : rows)
         if (row.ev.rec.gid == rec.gid)
@@ -3076,6 +3074,8 @@ static void NyxGroupCatchUpReceive(const std::string& local, const std::string& 
     if (it != states.end())
         NyxGroupCatchUpTo(it->second, rows, local, peer, rec, received);
 }
+
+static const int64_t NYX_GROUP_CATCHUP_INTERVAL = 60;
 
 struct NyxLegacyGroupCatchUp
 {
@@ -3112,8 +3112,29 @@ void SecureMsgGroupCatchUp()
         LOCK(cs_groupCatchUp);
         pending.swap(groupCatchUp);
     }
+    if (pending.empty())
+        return;
+    // One catch-up per (local, peer, group, epoch, head) per interval.
+    static std::map<std::string, int64_t> mapLastReply;
+    const int64_t now = GetTime();
+    for (auto it = mapLastReply.begin(); it != mapLastReply.end();)
+        it = now - it->second >= NYX_GROUP_CATCHUP_INTERVAL ? mapLastReply.erase(it) : std::next(it);
+    std::vector<NyxGroupRow> rows;
+    bool fRows = false;
     for (const auto& request : pending)
-        NyxGroupCatchUpReceive(request.local, request.peer, request.rec, request.received);
+    {
+        const std::string key = request.local + "|" + request.peer + "|" + request.rec.gid + "|"
+                                + std::to_string(request.rec.epoch) + "|" + request.rec.prev;
+        if (mapLastReply.count(key))
+            continue;
+        mapLastReply[key] = now;
+        if (!fRows)
+        {
+            NyxCollectGroupRows(rows);
+            fRows = true;
+        }
+        NyxGroupCatchUpReceive(rows, request.local, request.peer, request.rec, request.received);
+    }
 }
 
 static bool NyxLoadGroupState(const std::string& gid, NyxGroupState& out, std::string& sError)
