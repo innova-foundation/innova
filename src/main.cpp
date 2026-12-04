@@ -178,6 +178,7 @@ int nRegtestIV5FeeNoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestIV5NoteVoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMergesetHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestCNPayeeHeight = 711;
+thread_local std::string tl_strCNPaymentReject;
 int nRegtestPrivateFinalityHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestDAGWorkHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMigrationHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
@@ -14118,7 +14119,10 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                 return DoS(100, error("ConnectBlock() : shielded CN payment %" PRId64 " exceeds the allowance %" PRId64,
                                       nCNPayment, nAllowedCoinbase));
             if (!vtx[0].IsPrivacyVNext())
+            {
+                tl_strCNPaymentReject = "bad-cb-cn-capsule-missing";
                 return DoS(100, error("ConnectBlock() : coinbase omits the shielded CN payment"));
+            }
             std::string strCNError;
             bool fCNLocalFailure = false;
             if (!CheckCNCapsulePayment(vtx[0], coinbaseEffects, cnWinner, pindex->pprev->GetBlockHash(),
@@ -14128,6 +14132,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                 if (fCNLocalFailure)
                     return TransientFailure(error("ConnectBlock() : shielded CN payment check failed locally: %s",
                                                   strCNError.c_str()));
+                tl_strCNPaymentReject = "bad-cb-cn-capsule-payment";
                 return DoS(100, error("ConnectBlock() : shielded CN payment invalid: %s", strCNError.c_str()));
             }
             // The pool output is the payment; the transparent claim shrinks by it.
@@ -14144,7 +14149,10 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
         }
         if (fCNPayee && cnWinner.kind == CN_PAYEE_TRANSPARENT &&
             !CheckCNPayeePayment(pindex->nHeight, vtx[0], cnWinner.script, nCNPayment, vPayeeReserved))
+        {
+            tl_strCNPaymentReject = "bad-cb-cn-payee";
             return DoS(100, error("ConnectBlock() : deterministic collateralnode payment missing or wrong"));
+        }
 
         if (vtx[0].GetValueOut() > nTransparentCoinbaseCap)
             return DoS(50, error("ConnectBlock() : coinbase reward exceeded (actual=%" PRId64" vs calculated=%" PRId64")",
