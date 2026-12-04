@@ -1292,6 +1292,8 @@ Value submitblock(const Array& params, bool fHelp)
     {
         LOCK(cs_main);
         hashBestAtSubmit = hashBestChain;
+        if (mapBlockIndex.count(block.GetHash()))
+            return "duplicate";
         std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(block.hashPrevBlock);
         if (mi != mapBlockIndex.end() && mi->second && !block.vtx.empty() &&
             !IsDAGKnightConsensusActiveAtHeight(mi->second->nHeight + 1) &&
