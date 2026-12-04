@@ -17430,7 +17430,7 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew,
 // Replays the derived tree store off block connection once the tip is quiet.
 std::atomic<bool> fPrivacyVNextTreeStoreStale(false);
 
-bool CatchUpPrivacyVNextTreeStore()
+bool CatchUpPrivacyVNextTreeStore(int64_t nBudgetMillis)
 {
     AssertLockHeld(cs_main);
     if (!fPrivacyVNextTreeStoreStale || pindexBest == NULL ||
@@ -17440,12 +17440,30 @@ bool CatchUpPrivacyVNextTreeStore()
     const int nStoreEpoch = GetEpochForHeight(nBestHeight) - 1;
     CTxDB txdb;
     std::string strStoreError;
-    if (!SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError))
+    bool fComplete = true;
+    const int64_t nStart = GetTimeMillis();
+    const bool fSynced =
+        SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError, nBudgetMillis, fComplete);
+    const int64_t nElapsed = GetTimeMillis() - nStart;
+    if (nElapsed >= 100)
+    {
+        uint64_t nStored = 0;
+        txdb.ReadPrivacyVNextTreeStoreSize(nStored);
+        printf("CatchUpPrivacyVNextTreeStore: %" PRId64 " ms, store at %" PRIu64 " leaves, "
+               "target epoch %d%s\n", nElapsed, nStored, nStoreEpoch,
+               fComplete ? "" : " (partial)");
+    }
+    if (!fSynced)
     {
         printf("CatchUpPrivacyVNextTreeStore: IV5 tree store did not reach epoch %d: %s\n",
                nStoreEpoch, strStoreError.c_str());
         fPrivacyVNextTreeStoreStale = true;
         return false;
+    }
+    if (!fComplete)
+    {
+        fPrivacyVNextTreeStoreStale = true;
+        return true;
     }
     if (IsPrivacyVNextLeafIndexAssignmentHeld())
         return true;
@@ -17460,17 +17478,36 @@ bool CatchUpPrivacyVNextTreeStore()
     return true;
 }
 
+// Waits for a quiet tip, but never lets the store fall more than this far behind.
+static const int64_t PRIVACY_VNEXT_TREE_STORE_MAX_STALE_SECS = 30;
+static const int64_t PRIVACY_VNEXT_TREE_STORE_CHUNK_MILLIS = 250;
+
 void ThreadPrivacyVNextTreeStore(void* parg)
 {
     RenameThread("innova-iv5tree");
+    int64_t nStaleSince = 0;
     while (!fShutdown)
     {
         MilliSleep(500);
-        if (!fPrivacyVNextTreeStoreStale || GetTime() - nTimeBestReceived < 2)
+        if (fShutdown)
+            break;
+        if (!fPrivacyVNextTreeStoreStale)
+        {
+            nStaleSince = 0;
+            continue;
+        }
+        const int64_t nNow = GetTime();
+        if (nStaleSince == 0)
+            nStaleSince = nNow;
+        if (nNow - nTimeBestReceived < 2 &&
+            nNow - nStaleSince < PRIVACY_VNEXT_TREE_STORE_MAX_STALE_SECS)
             continue;
         TRY_LOCK(cs_main, lockMain);
-        if (lockMain)
-            CatchUpPrivacyVNextTreeStore();
+        if (!lockMain || fShutdown)
+            continue;
+        CatchUpPrivacyVNextTreeStore(PRIVACY_VNEXT_TREE_STORE_CHUNK_MILLIS);
+        if (!fPrivacyVNextTreeStoreStale)
+            nStaleSince = 0;
     }
 }
 

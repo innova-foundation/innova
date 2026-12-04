@@ -39,6 +39,11 @@ bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, uint64_t nSize,
 bool PrivacyVNextTreeStoreAtEpoch(CTxDB& txdb, int nEpoch);
 bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                                std::string& strErrorOut);
+// Same, but stops after the first epoch boundary past nBudgetMillis (0 = no limit) and
+// clears fCompleteOut; a later call resumes from the recorded frontier.
+bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
+                               std::string& strErrorOut, int64_t nBudgetMillis,
+                               bool& fCompleteOut);
 
 // Collect one epoch's output leaves in the order the epoch state fixes.
 bool CollectPrivacyVNextEpochLeaves(const CEpochState& state,
