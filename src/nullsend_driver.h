@@ -147,6 +147,9 @@ struct CMixSeatConfig
     CMixSeatConfig() : nRecordSlot(0) {}
 };
 
+/** Retryable BuildMaterial failure. */
+static const char* const MIX_MATERIAL_TREE_CATCHING_UP = "tree store catching up";
+
 enum MixSeatJobState
 {
     MIX_SEAT_FINDING = 0,      // waiting for the record slot to settle, then fetching
