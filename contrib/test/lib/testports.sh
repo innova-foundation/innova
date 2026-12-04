@@ -31,10 +31,8 @@ iv5_ports_log() { echo "[ports] $*" >&2; }
 # /dev/tcp is a bash builtin, so this needs no lsof, nc or ss.
 iv5_port_listening() {
     local port="$1"
-    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 1
-    exec 3<&- 2>/dev/null || true
-    exec 3>&- 2>/dev/null || true
-    return 0
+    # The subshell owns fd 3. A bare exec with 2>/dev/null would silence this shell's stderr.
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
 }
 
 # Best-effort description of who holds a port. Advisory only.
