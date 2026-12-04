@@ -30,6 +30,17 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
+namespace {
+struct SecretReply
+{
+    bool fOk = false;
+    QString secret;
+    QString extra;
+    QString error;
+    ~SecretReply() { Iv5Rpc::WipeString(secret); }
+};
+}
+
 Iv5SeedDialog::Iv5SeedDialog(QWidget* parent)
     : QDialog(parent), m_busy(false), m_model(0), m_state(0), m_phraseCoverage(0), m_status(0),
       m_create(0), m_adopt(0), m_export(0), m_copy(0), m_exported(0), m_importHex(0),
@@ -347,13 +358,20 @@ void Iv5SeedDialog::createSeed()
         m_status->setText(tr("The wallet stayed locked; no seed was created."));
         return;
     }
-    QString strReply, strError;
-    if (!Iv5Rpc::Call("z_createiv5seed", QStringList(), strReply, strError))
-        m_status->setText(tr("z_createiv5seed refused: %1").arg(strError));
-    else
-        m_status->setText(tr("Seed created. Write down the recovery phrase now "
-                             "(Settings > Show Recovery Phrase)."));
-    refreshStatus();
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    setBusy(true);
+    m_status->setText(tr("Creating seed..."));
+    Iv5Rpc::CallLongAsync(this, "z_createiv5seed", QStringList(),
+        [this, unlock](const Iv5Rpc::CallReply& r) {
+            setBusy(false);
+            if (!r.fOk)
+                m_status->setText(tr("z_createiv5seed refused: %1").arg(r.error));
+            else
+                m_status->setText(tr("Seed created. Write down the recovery phrase now "
+                                     "(Settings > Show Recovery Phrase)."));
+            refreshStatus();
+        });
 }
 
 void Iv5SeedDialog::adoptPhrase()
@@ -376,20 +394,26 @@ void Iv5SeedDialog::adoptPhrase()
         m_status->setText(tr("The wallet stayed locked; nothing changed."));
         return;
     }
-    QString strReply, strError;
-    if (!Iv5Rpc::Call("z_adoptphrase", QStringList(), strReply, strError))
-    {
-        m_status->setText(tr("z_adoptphrase refused: %1").arg(strError));
-    }
-    else
-    {
-        QString strNotCovered;
-        Iv5Rpc::ReadField(strReply, "transparent_keys_not_covered", strNotCovered);
-        m_status->setText(tr("New transparent addresses now derive from the seed. %1 existing "
-                             "transparent key(s) are not covered by the phrase.")
-                              .arg(strNotCovered.isEmpty() ? tr("unknown") : strNotCovered));
-    }
-    refreshStatus();
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    setBusy(true);
+    Iv5Rpc::CallLongAsync(this, "z_adoptphrase", QStringList(),
+        [this, unlock](const Iv5Rpc::CallReply& r) {
+            setBusy(false);
+            if (!r.fOk)
+            {
+                m_status->setText(tr("z_adoptphrase refused: %1").arg(r.error));
+            }
+            else
+            {
+                QString strNotCovered;
+                Iv5Rpc::ReadField(r.result, "transparent_keys_not_covered", strNotCovered);
+                m_status->setText(tr("New transparent addresses now derive from the seed. %1 existing "
+                                     "transparent key(s) are not covered by the phrase.")
+                                      .arg(strNotCovered.isEmpty() ? tr("unknown") : strNotCovered));
+            }
+            refreshStatus();
+        });
 }
 
 void Iv5SeedDialog::exportSeed()
@@ -408,23 +432,39 @@ void Iv5SeedDialog::exportSeed()
         m_status->setText(tr("The wallet stayed locked; the seed was not read."));
         return;
     }
-    QString strReply, strError;
-    if (!Iv5Rpc::Call("z_exportiv5seed", QStringList(), strReply, strError))
-    {
-        m_status->setText(tr("z_exportiv5seed refused: %1").arg(strError));
-        return;
-    }
-    QString strSeed, strCount;
-    if (!Iv5Rpc::ReadField(strReply, "seed", strSeed) || strSeed.isEmpty())
-    {
-        m_status->setText(tr("The node returned no seed."));
-        return;
-    }
-    Iv5Rpc::ReadField(strReply, "address_index_count", strCount);
-    m_exported->setPlainText(strSeed);
-    m_copy->setEnabled(true);
-    m_status->setText(tr("Address index count: %1. Keep it with the seed; an import uses it "
-                         "as the starting point of the scan.").arg(strCount));
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    setBusy(true);
+    // The reply carries the seed; read the fields and wipe it on the worker.
+    Iv5Rpc::RunLongAsync(this, []() {
+        std::shared_ptr<SecretReply> out = std::make_shared<SecretReply>();
+        QString strReply;
+        out->fOk = Iv5Rpc::Call("z_exportiv5seed", QStringList(), strReply, out->error);
+        if (out->fOk)
+        {
+            Iv5Rpc::ReadField(strReply, "seed", out->secret);
+            Iv5Rpc::ReadField(strReply, "address_index_count", out->extra);
+        }
+        Iv5Rpc::WipeString(strReply);
+        return out;
+    }, [this, unlock](std::shared_ptr<SecretReply> r) {
+        setBusy(false);
+        if (!r->fOk)
+        {
+            m_status->setText(tr("z_exportiv5seed refused: %1").arg(r->error));
+            return;
+        }
+        if (r->secret.isEmpty())
+        {
+            m_status->setText(tr("The node returned no seed."));
+            return;
+        }
+        m_exported->setPlainText(r->secret);
+        Iv5Rpc::WipeString(r->secret);
+        m_copy->setEnabled(true);
+        m_status->setText(tr("Address index count: %1. Keep it with the seed; an import uses it "
+                             "as the starting point of the scan.").arg(r->extra));
+    });
 }
 
 void Iv5SeedDialog::copySeed()
@@ -488,22 +528,24 @@ void Iv5SeedDialog::importSeed()
 
 void Iv5SeedDialog::refreshViewingKeys()
 {
-    QString strReply, strError;
-    int nKeys = 0;
-    if (Iv5Rpc::Call("z_listiv5viewingkeys", QStringList(), strReply, strError))
-        nKeys = QJsonDocument::fromJson(strReply.toUtf8()).array().size();
-    qint64 nWatch = 0;
-    int unit = BitcoinUnits::BTC;
-    if (m_model != 0)
-    {
-        nWatch = m_model->getPrivateWatchOnlyBalance();
-        if (m_model->getOptionsModel() != 0)
-            unit = m_model->getOptionsModel()->getDisplayUnit();
-    }
-    m_vkSummary->setText(tr("Imported viewing keys: %1. Received through them (watch-only, "
-                            "not spendable, spends not visible): %2")
-                             .arg(nKeys)
-                             .arg(BitcoinUnits::formatWithUnit(unit, nWatch)));
+    Iv5Rpc::CallAsync(this, "z_listiv5viewingkeys", QStringList(),
+        [this](const Iv5Rpc::CallReply& r) {
+            int nKeys = 0;
+            if (r.fOk)
+                nKeys = QJsonDocument::fromJson(r.result.toUtf8()).array().size();
+            qint64 nWatch = 0;
+            int unit = BitcoinUnits::BTC;
+            if (m_model != 0)
+            {
+                nWatch = m_model->getCachedPrivateWatchOnlyBalance();
+                if (m_model->getOptionsModel() != 0)
+                    unit = m_model->getOptionsModel()->getDisplayUnit();
+            }
+            m_vkSummary->setText(tr("Imported viewing keys: %1. Received through them (watch-only, "
+                                    "not spendable, spends not visible): %2")
+                                     .arg(nKeys)
+                                     .arg(BitcoinUnits::formatWithUnit(unit, nWatch)));
+        });
 }
 
 void Iv5SeedDialog::exportViewingKey()
@@ -529,24 +571,39 @@ void Iv5SeedDialog::exportViewingKey()
     const QString strAddress = m_vkAddress->text().trimmed();
     QStringList params;
     params << (strAddress.isEmpty() ? QString("all") : strAddress);
-    QString strReply, strError;
-    if (!Iv5Rpc::Call("z_exportiv5viewingkey", params, strReply, strError))
-    {
-        m_status->setText(tr("z_exportiv5viewingkey refused: %1").arg(strError));
-        return;
-    }
-    QString strKey;
-    if (!Iv5Rpc::ReadField(strReply, "viewingkey", strKey) || strKey.isEmpty())
-    {
-        m_status->setText(tr("The node returned no viewing key."));
-        return;
-    }
-    const int nAddresses =
-        QJsonDocument::fromJson(strReply.toUtf8()).object().value("addresses").toArray().size();
-    m_vkExported->setPlainText(strKey);
-    m_vkCopy->setEnabled(true);
-    m_status->setText(tr("Viewing key for %1 address(es). Addresses issued later are not "
-                         "covered.").arg(nAddresses));
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    setBusy(true);
+    Iv5Rpc::RunLongAsync(this, [params]() {
+        std::shared_ptr<SecretReply> out = std::make_shared<SecretReply>();
+        QString strReply;
+        out->fOk = Iv5Rpc::Call("z_exportiv5viewingkey", params, strReply, out->error);
+        if (out->fOk)
+        {
+            Iv5Rpc::ReadField(strReply, "viewingkey", out->secret);
+            out->extra = QString::number(QJsonDocument::fromJson(strReply.toUtf8())
+                                             .object().value("addresses").toArray().size());
+        }
+        Iv5Rpc::WipeString(strReply);
+        return out;
+    }, [this, unlock](std::shared_ptr<SecretReply> r) {
+        setBusy(false);
+        if (!r->fOk)
+        {
+            m_status->setText(tr("z_exportiv5viewingkey refused: %1").arg(r->error));
+            return;
+        }
+        if (r->secret.isEmpty())
+        {
+            m_status->setText(tr("The node returned no viewing key."));
+            return;
+        }
+        m_vkExported->setPlainText(r->secret);
+        Iv5Rpc::WipeString(r->secret);
+        m_vkCopy->setEnabled(true);
+        m_status->setText(tr("Viewing key for %1 address(es). Addresses issued later are not "
+                             "covered.").arg(r->extra));
+    });
 }
 
 void Iv5SeedDialog::copyViewingKey()

@@ -123,27 +123,38 @@ void AskPassphraseDialog::accept()
         {
             if(newpass1 == newpass2)
             {
-                if(model->setWalletEncrypted(true, newpass1))
-                {
-                    QMessageBox::warning(this, tr("Wallet encrypted"),
-                                         "<qt>" + 
-                                         tr("Innova will close now to finish the encryption process. "
-                                         "Remember that encrypting your wallet cannot fully protect "
-                                         "your coins from being stolen by malware infecting your computer.") + 
-                                         "<br><br><b>" + 
-                                         tr("IMPORTANT: Any previous backups you have made of your wallet file "
-                                         "should be replaced with the newly generated, encrypted wallet file. "
-                                         "For security reasons, previous backups of the unencrypted wallet file "
-                                         "will become useless as soon as you start using the new, encrypted wallet.") + 
-                                         "</b></qt>");
-                    QApplication::quit();
-                }
-                else
-                {
-                    QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                         tr("Wallet encryption failed due to an internal error. Your wallet was not encrypted."));
-                }
-                QDialog::accept(); // Success
+                fBusy = true;
+                setEnabled(false);
+                ui->capsLabel->setText(tr("Encrypting the wallet, please wait..."));
+                WalletModel* m = model;
+                Iv5Rpc::RunLongAsync(this, [m, newpass1]() {
+                    return m->setWalletEncrypted(true, newpass1);
+                }, [this](bool fOk) {
+                    fBusy = false;
+                    setEnabled(true);
+                    ui->capsLabel->clear();
+                    if (fOk)
+                    {
+                        QMessageBox::warning(this, tr("Wallet encrypted"),
+                                             "<qt>" +
+                                             tr("Innova will close now to finish the encryption process. "
+                                             "Remember that encrypting your wallet cannot fully protect "
+                                             "your coins from being stolen by malware infecting your computer.") +
+                                             "<br><br><b>" +
+                                             tr("IMPORTANT: Any previous backups you have made of your wallet file "
+                                             "should be replaced with the newly generated, encrypted wallet file. "
+                                             "For security reasons, previous backups of the unencrypted wallet file "
+                                             "will become useless as soon as you start using the new, encrypted wallet.") +
+                                             "</b></qt>");
+                        QApplication::quit();
+                    }
+                    else
+                    {
+                        QMessageBox::critical(this, tr("Wallet encryption failed"),
+                                             tr("Wallet encryption failed due to an internal error. Your wallet was not encrypted."));
+                    }
+                    QDialog::accept();
+                });
             }
             else
             {
@@ -158,17 +169,30 @@ void AskPassphraseDialog::accept()
         } break;
     case UnlockStaking:
     case Unlock:
-        if(!model->setWalletLocked(false, oldpass))
-        {
-            QMessageBox::critical(this, tr("Wallet unlock failed"),
-                                  tr("The passphrase entered for the wallet decryption was incorrect."));
-        }
-        else
-        {
-            fWalletUnlockStakingOnly = ui->stakingCheckBox->isChecked();
-            QDialog::accept(); // Success
-        }
+    {
+        // Unlock waits on cs_wallet and derives the key; keep the GUI responsive meanwhile.
+        fBusy = true;
+        setEnabled(false);
+        ui->capsLabel->setText(tr("Unlocking..."));
+        WalletModel* m = model;
+        const bool fStakingOnly = ui->stakingCheckBox->isChecked();
+        Iv5Rpc::RunLongAsync(this, [m, oldpass]() {
+            return m->setWalletLocked(false, oldpass);
+        }, [this, fStakingOnly](bool fOk) {
+            fBusy = false;
+            setEnabled(true);
+            ui->capsLabel->clear();
+            if (!fOk)
+            {
+                QMessageBox::critical(this, tr("Wallet unlock failed"),
+                                      tr("The passphrase entered for the wallet decryption was incorrect."));
+                return;
+            }
+            fWalletUnlockStakingOnly = fStakingOnly;
+            QDialog::accept();
+        });
         break;
+    }
     case Decrypt:
         if(!model->setWalletEncrypted(false, oldpass))
         {
