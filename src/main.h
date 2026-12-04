@@ -701,11 +701,11 @@ inline int GetForkHeightMergeset()
 
 extern int nRegtestCNPayeeHeight;
 // The 5.2.0.5 fork: every consensus change in this release activates here on mainnet.
-static const int MAINNET_FORK_5205_HEIGHT = 9438100;
+static const int MAINNET_FORK_5205_HEIGHT = 9438240;
 static const int MAINNET_CN_PAYEE_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 static const int CN_PAYEE_MIN_DEPTH = 100;
-// DAGKnight parent selection and fork choice in consensus (height G). PLACEHOLDER: unset until the rule is GO.
-static const int MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT = PRIVACY_VNEXT_HEIGHT_UNSET;
+// DAGKnight parent selection and fork choice in consensus (height G).
+static const int MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT = 9738000;
 
 inline int GetForkHeightCNPayee()
 {

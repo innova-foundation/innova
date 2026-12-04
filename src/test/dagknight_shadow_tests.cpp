@@ -337,11 +337,26 @@ BOOST_AUTO_TEST_CASE(shadow_service_matches_engine)
     mapArgs = saved;
 }
 
-BOOST_AUTO_TEST_CASE(consensus_height_is_unset)
+BOOST_AUTO_TEST_CASE(consensus_height_by_network)
 {
+    const bool fWasRegTest = fRegTest, fWasTestNet = fTestNet;
+    const int nWas = nRegtestDAGKnightConsensusHeight;
+    fRegTest = true;
+    fTestNet = false;
+    nRegtestDAGKnightConsensusHeight = -1;
     BOOST_CHECK_EQUAL(GetDAGKnightConsensusHeight(), PRIVACY_VNEXT_HEIGHT_UNSET);
-    BOOST_CHECK(!IsDAGKnightConsensusActiveAtHeight(MAINNET_FORK_5205_HEIGHT));
     BOOST_CHECK(!IsDAGKnightConsensusActiveAtHeight(PRIVACY_VNEXT_HEIGHT_UNSET - 1));
+    fRegTest = false;
+    fTestNet = true;
+    BOOST_CHECK_EQUAL(GetDAGKnightConsensusHeight(), PRIVACY_VNEXT_HEIGHT_UNSET);
+    fTestNet = false;
+    BOOST_CHECK_EQUAL(GetDAGKnightConsensusHeight(), MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT);
+    BOOST_CHECK(!IsDAGKnightConsensusActiveAtHeight(MAINNET_FORK_5205_HEIGHT));
+    BOOST_CHECK(!IsDAGKnightConsensusActiveAtHeight(MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT - 1));
+    BOOST_CHECK(IsDAGKnightConsensusActiveAtHeight(MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT));
+    nRegtestDAGKnightConsensusHeight = nWas;
+    fRegTest = fWasRegTest;
+    fTestNet = fWasTestNet;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

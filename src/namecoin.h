@@ -49,7 +49,7 @@ inline int GetIDNSReleaseHeight() {
 
 // Commit/reveal registration, short-name premium and owner binding.
 // Own activation height; unset means the rules never activate.
-static const int MAINNET_IDNS_COMMIT_HEIGHT = PRIVACY_VNEXT_HEIGHT_UNSET;
+static const int MAINNET_IDNS_COMMIT_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 extern int nRegtestIDNSCommitHeight;
 inline int GetForkHeightIDNSCommit()
 {
