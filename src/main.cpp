@@ -17899,6 +17899,19 @@ static void MarkFailedSubtree(CBlockIndex* pindex, bool fInvalidate, std::vector
 // Switch to the highest-trust non-invalid block that has block data on disk, if it beats the current
 // tip. Mirrors the native selection rule (nChainTrust > nBestChainTrust), which also excludes interior
 // best-chain nodes. Used by both invalidateblock (after rollback) and reconsiderblock.
+// A valid index with block data (and a vertex past the DAG fork) that beats the tip.
+static bool IsReselectCandidate(const CBlockIndex* p)
+{
+    if (!p || p->IsInvalid() || !BeatsBestTip(p))
+        return false;
+    if (p->nFile == 0 && p->nBlockPos == 0 && p != pindexGenesisBlock)
+        return false; // header-only / no block data -> cannot be connected
+    if (p->nHeight >= FORK_HEIGHT_DAG && !p->IsProofOfStake() &&
+        !g_dagManager.HasDAGData(p->GetBlockHash()))
+        return false; // no vertex: its trust is not comparable to the DAG-scored tips
+    return true;
+}
+
 static bool ReselectBestValidChain(CTxDB& txdb)
 {
     if (pindexBest && DAGKnightForkChoiceActive(pindexBest))
@@ -17908,19 +17921,11 @@ static bool ReselectBestValidChain(CTxDB& txdb)
     // index whose fork lies below the finality anchor is passed over, not attempted.
     std::vector<CBlockIndex*> vCandidates;
     for (map<uint256, CBlockIndex*>::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); ++it)
-    {
-        CBlockIndex* p = it->second;
-        if (!p || p->IsInvalid() || !BeatsBestTip(p))
-            continue;
-        if (p->nFile == 0 && p->nBlockPos == 0 && p != pindexGenesisBlock)
-            continue; // header-only / no block data -> cannot be connected
-        if (p->nHeight >= FORK_HEIGHT_DAG && !p->IsProofOfStake() &&
-            !g_dagManager.HasDAGData(p->GetBlockHash()))
-            continue; // no vertex: its trust is not comparable to the DAG-scored tips
-        vCandidates.push_back(p);
-    }
+        if (IsReselectCandidate(it->second))
+            vCandidates.push_back(it->second);
     std::sort(vCandidates.begin(), vCandidates.end(),
               BetterTip);
+    bool fTransientFailure = false;
     for (size_t i = 0; i < vCandidates.size(); i++)
     {
         CBlockIndex* pbest = vCandidates[i];
@@ -17946,8 +17951,12 @@ static bool ReselectBestValidChain(CTxDB& txdb)
         }
         CBlock block;
         if (!block.ReadFromDisk(pbest))
-            return error("ReselectBestValidChain() : ReadFromDisk failed for %s",
-                         pbest->GetBlockHash().ToString().substr(0,20).c_str());
+        {
+            error("ReselectBestValidChain() : ReadFromDisk failed for %s",
+                  pbest->GetBlockHash().ToString().substr(0,20).c_str());
+            fTransientFailure = true;
+            continue;
+        }
         bool fPermanentInvalid = false;
         CBlockFailReason failReason;
         bool fPolicyRefused = false;
@@ -17956,8 +17965,13 @@ static bool ReselectBestValidChain(CTxDB& txdb)
         if (fPolicyRefused)
             continue;
         if (!fPermanentInvalid)
-            return error("ReselectBestValidChain() : switching to %s failed transiently",
-                         pbest->GetBlockHash().ToString().substr(0,20).c_str());
+        {
+            // Left unflagged for a later retry; a lighter candidate may still connect.
+            error("ReselectBestValidChain() : switching to %s failed transiently",
+                  pbest->GetBlockHash().ToString().substr(0,20).c_str());
+            fTransientFailure = true;
+            continue;
+        }
         // Flag the block that actually failed and its descendants (vertices stay), then try
         // the next candidate.
         CBlockIndex* pFailed = pbest;
@@ -17985,7 +17999,18 @@ static bool ReselectBestValidChain(CTxDB& txdb)
                pFailed->GetBlockHash().ToString().substr(0,20).c_str(), pFailed->nHeight,
                (int)vFlagged.size() - 1, fFlagCommitted ? "" : " (flag write FAILED)");
     }
-    return true; // nothing switchable beats the current tip -> no-op
+    return !fTransientFailure; // nothing switchable beats the current tip -> no-op
+}
+
+// The pre-check RetryHeavierTip uses: a candidate ReselectBestValidChain would attempt.
+static bool IsHeldTipSwitchable(CBlockIndex* p)
+{
+    if (!IsReselectCandidate(p) || !AllowReorgByPolicy(pindexBest, p))
+        return false;
+    int nForkHeight = 0, nFinalCur = 0, nFinalLatch = 0, nAsOfEpoch = 0;
+    const ReorgFinalityVerdict verdict = BestChainSwitchVerdict(p, nForkHeight, nFinalCur, nFinalLatch, nAsOfEpoch);
+    // Missing state is reported by the reselect itself.
+    return verdict == REORG_FINALITY_ALLOW || verdict == REORG_FINALITY_STATE_MISSING;
 }
 
 // A heavier valid tip that never connected leaves the node on a lighter one. Retried at most
@@ -18008,7 +18033,7 @@ bool RetryHeavierTip()
     if (!DAGKnightForkChoiceActive(pindexBest))
     {
         CBlockIndex* pHeavier = SelectBestIndexFromLeaves(pindexBest, [](CBlockIndex* p, const CBlockIndex* pBest) {
-            return p != pBest && !p->IsInvalid() && (p->nFile != 0 || p->nBlockPos != 0) && BeatsBestTip(p);
+            return pBest == pindexBest && p != pBest && IsHeldTipSwitchable(p); // any one suffices
         });
         if (pHeavier == pindexBest)
             return false;
