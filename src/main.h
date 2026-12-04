@@ -1096,7 +1096,8 @@ extern int64_t nTimeBestReceived;
 extern std::atomic<bool> fPrivacyVNextTreeStoreStale;
 void ThreadPrivacyVNextTreeStore(void* parg);
 // Replays a stale tree store now; cs_main must be held.
-bool CatchUpPrivacyVNextTreeStore();
+// nBudgetMillis > 0 replays in chunks and leaves the store stale until a later call.
+bool CatchUpPrivacyVNextTreeStore(int64_t nBudgetMillis = 0);
 extern CCriticalSection cs_setpwalletRegistered;
 extern std::set<CWallet*> setpwalletRegistered;
 extern unsigned char pchMessageStart[4];

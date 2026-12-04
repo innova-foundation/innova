@@ -78,7 +78,7 @@ bool ReadPrivacyVNextTreeStoreSize(CTxDB& txdb, uint64_t& nSizeOut)
     return true;
 }
 
-bool GrowPrivacyVNextTreeStore(CTxDB& txdb,
+static bool GrowPrivacyVNextTreeStoreInner(CTxDB& txdb,
                                const std::vector<PrivacyVNextOutputLeaf>& leaves,
                                std::vector<unsigned char>& treeState,
                                std::string& strErrorOut)
@@ -184,7 +184,7 @@ bool PrivacyVNextTreeStoreHolds(CTxDB& txdb, uint64_t nSize,
     return txdb.ReadPrivacyVNextTreeStoreFrontier(nSize, vchStored) && vchStored == treeState;
 }
 
-bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
+static bool TrimPrivacyVNextTreeStoreInner(CTxDB& txdb, uint64_t nNewSize,
                                const std::vector<unsigned char>& treeState,
                                std::string& strErrorOut)
 {
@@ -269,6 +269,62 @@ bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
     return true;
 }
 
+// Each grow or trim lands as one write batch unless the caller already holds one.
+static bool BeginTreeStoreBatch(CTxDB& txdb, bool& fOwnOut, std::string& strErrorOut)
+{
+    fOwnOut = !txdb.IsTxnActive();
+    if (fOwnOut && !txdb.TxnBegin())
+    {
+        strErrorOut = "could not open an IV5 tree store batch";
+        return false;
+    }
+    return true;
+}
+
+static bool EndTreeStoreBatch(CTxDB& txdb, bool fOwn, bool fOk, std::string& strErrorOut)
+{
+    if (!fOwn)
+        return fOk;
+    if (!fOk)
+    {
+        txdb.TxnAbort();
+        return false;
+    }
+    if (!txdb.TxnCommit(false))
+    {
+        strErrorOut = "could not commit the IV5 tree store batch";
+        return false;
+    }
+    return true;
+}
+
+bool GrowPrivacyVNextTreeStore(CTxDB& txdb,
+                               const std::vector<PrivacyVNextOutputLeaf>& leaves,
+                               std::vector<unsigned char>& treeState,
+                               std::string& strErrorOut)
+{
+    bool fOwn = false;
+    if (!BeginTreeStoreBatch(txdb, fOwn, strErrorOut))
+        return false;
+    std::vector<unsigned char> nextState = treeState;
+    const bool fOk = GrowPrivacyVNextTreeStoreInner(txdb, leaves, nextState, strErrorOut);
+    if (!EndTreeStoreBatch(txdb, fOwn, fOk, strErrorOut))
+        return false;
+    treeState.swap(nextState);
+    return true;
+}
+
+bool TrimPrivacyVNextTreeStore(CTxDB& txdb, uint64_t nNewSize,
+                               const std::vector<unsigned char>& treeState,
+                               std::string& strErrorOut)
+{
+    bool fOwn = false;
+    if (!BeginTreeStoreBatch(txdb, fOwn, strErrorOut))
+        return false;
+    const bool fOk = TrimPrivacyVNextTreeStoreInner(txdb, nNewSize, treeState, strErrorOut);
+    return EndTreeStoreBatch(txdb, fOwn, fOk, strErrorOut);
+}
+
 bool CollectPrivacyVNextEpochLeaves(
     const CEpochState& state,
     std::vector<PrivacyVNextOutputLeaf>& vLeavesOut,
@@ -326,7 +382,17 @@ bool PrivacyVNextTreeStoreAtEpoch(CTxDB& txdb, int nEpoch)
 bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                                std::string& strErrorOut)
 {
+    bool fComplete = false;
+    return SyncPrivacyVNextTreeStore(txdb, nThroughEpoch, strErrorOut, 0, fComplete);
+}
+
+bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
+                               std::string& strErrorOut, int64_t nBudgetMillis,
+                               bool& fCompleteOut)
+{
     strErrorOut.clear();
+    fCompleteOut = true;
+    const int64_t nStart = GetTimeMillis();
     if (nThroughEpoch < 0)
         return true;
 
@@ -396,6 +462,12 @@ bool SyncPrivacyVNextTreeStore(CTxDB& txdb, int nThroughEpoch,
                 "IV5 tree store replay of epoch %d does not reproduce the epoch frontier",
                 nEpoch);
             return false;
+        }
+        if (nBudgetMillis > 0 && nEpoch < nThroughEpoch &&
+            GetTimeMillis() - nStart >= nBudgetMillis)
+        {
+            fCompleteOut = false;
+            return true;
         }
     }
 
