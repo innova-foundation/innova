@@ -517,6 +517,7 @@ QVariant MessageModel::data(const QModelIndex &index, int role) const
                     case MessageTableEntry::Received: return Received;
                     default: break;
                 }
+                break;
             case Key:               return QVariant::fromValue(rec->chKey);
         }
         break;

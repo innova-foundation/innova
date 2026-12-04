@@ -155,6 +155,9 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     QMainWindow(parent),
     clientModel(0),
     walletModel(0),
+    mainIconAction(0),
+    mainToolbar(0),
+    secondaryToolbar(0),
     encryptWalletAction(0),
     showPhraseAction(0),
     restorePhraseAction(0),
@@ -165,19 +168,16 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     lockWalletAction(0),
     aboutQtAction(0),
     blockingDialog(0),
-    mainToolbar(0),
-    secondaryToolbar(0),
-    mainIconAction(0),
     trayIcon(0),
     notificator(0),
+    nNotifyHeld(0),
+    nNotifyHeldAmount(0),
     rpcConsole(0),
     nWeight(0),
     prevBlocks(0),
     spinnerFrame(0),
-    dBlocksPerSec(0),
     nLastBlocks(0),
-    nNotifyHeld(0),
-    nNotifyHeldAmount(0)
+    dBlocksPerSec(0)
 {
     // Dynamic window sizing: adapt to actual screen dimensions
     QScreen *screen = QApplication::primaryScreen();
@@ -301,8 +301,10 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     frameBlocksLayout->addWidget(labelConnectTypeIcon);
     frameBlocksLayout->addStretch();
     if (fCNLock)
+    {
         frameBlocksLayout->addWidget(labelCNLockIcon);
         frameBlocksLayout->addStretch();
+    }
     frameBlocksLayout->addWidget(labelStakingIcon);
     frameBlocksLayout->addStretch();
     frameBlocksLayout->addWidget(labelConnectionsIcon);
@@ -1142,7 +1144,9 @@ void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
     QString nRemainingTime;
 
     if (nLastBlocks == 0)
+    {
         nLastBlocks = pindexBest->nHeight;
+    }
 
         if (count > nLastBlocks && GetTime() - nClientUpdateTime > BPS_PERIOD) {
             dBlocksPerSec = double(count - nLastBlocks) / (GetTime() - nClientUpdateTime);
@@ -1217,7 +1221,9 @@ void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
     else
     {
         if (strStatusBarWarnings.isEmpty())
+        {
             progressBarLabel->setVisible(false);
+        }
 
             tooltip = tr("Up to date") + QString(".<br>") + tooltip;
             labelBlocksIcon->setPixmap(StatusPixmap(QIcon(":/icons/synced")));
