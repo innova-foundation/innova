@@ -1,4 +1,4 @@
-Required update before the hard fork at block 9,438,100 (F). DAGKnight ordering and IDNS commit-reveal activate at separate later heights, not set in this release.
+Required update before the hard fork at block 9,438,240 (F). IDNS commit-reveal registration activates at F; DAGKnight consensus activates at block 9,738,000.
 
 Before F (stakers):
 - From F, finality votes come from one private voting note of at least 500 INN instead of transparent coins. Prepare it at least 3 days (864 epochs, 259,200 blocks) before F.
@@ -7,7 +7,8 @@ Before F (stakers):
 - An epoch after F is certified once at least 2 note votes from different wallets are included. The staking guide published with this release covers install, sync, both options and troubleshooting.
 
 New:
-- IDNS: private name records and a local resolver (loopback by default); commit-reveal registration activates at its own later height.
+- IDNS: private name records and a local resolver (loopback by default); commit-reveal registration activates at F (9,438,240).
+- DAGKnight consensus ordering activates at block 9,738,000.
 - Nyx v2 messenger in the wallet, with file attachments stored on IPFS through an optional kubo node over its HTTP API, routed over Tor when the node is Tor-only. See `docs/ipfs.md`.
 
 Changes and fixes:
