@@ -659,35 +659,130 @@ print(" ".join([str(c), str(q)] + sorted(t)))
 '
 }
 
-# A second vote from one note (same vote, nTime one second earlier) must be refused by
+# Restart NODE with no peers at all: no addnode, no listening socket, and -connect to a
+# closed port so neither the added-node thread nor addrman can reach the fleet.
+start_isolated() {
+    local node="$1" dir; shift
+    dir="$(node_dir "$node")"
+    { grep -v '^addnode=' "$dir/innova.conf" | grep -v '^listen='
+      echo "listen=0"
+      echo "connect=127.0.0.1:1"
+    } > "$dir/isolated.conf"
+    rpc "$node" stop >/dev/null 2>&1 || true
+    wait_rpc_down "$node" || { force_kill_node "$node"; wait_rpc_down "$node" || return 1; }
+    start_node "$node" -conf="$dir/isolated.conf" "$@"
+}
+
+# Feed NODE node0's blocks (from, to] by submitblock.
+feed_blocks() {
+    local node="$1" from="$2" to="$3" h bh hex
+    for ((h=from+1; h<=to; h++)); do
+        bh="$(block_hash 0 "$h")"
+        hex="$(rpc 0 getblock "$bh" 0 2>/dev/null | tr -d '"[:space:]')"
+        rpc "$node" submitblock "$hex" >/dev/null 2>&1
+    done
+    [ "$(block_hash "$node" "$to")" = "$(block_hash 0 "$to")" ]
+}
+
+# The twin (slot NUM_NODES) runs a copy of node0's wallet, so it holds node0's notes and
+# casts a genuine second vote from the same note: its own proof, its own txid.
+TWIN="$NUM_NODES"
+TWIN_TX=""
+TWIN_RAW=""
+TWIN_WHY=""
+
+# Bring the twin to node0's tip with a wallet of its own and no vote lane.
+twin_sync() {
+    local dir target h
+    dir="$(node_dir "$TWIN")"
+    target="$(height 0)"
+    if [ ! -f "$dir/innova.conf" ]; then
+        write_config "$TWIN"
+        sed -i.bak 's/^finalityvotemode=.*/finalityvotemode=note/' "$dir/innova.conf"
+    fi
+    rpc "$TWIN" stop >/dev/null 2>&1 || true
+    wait_rpc_down "$TWIN" || { force_kill_node "$TWIN"; wait_rpc_down "$TWIN" || return 1; }
+    rm -rf "$dir/regtest/wallet.dat" "$dir/regtest/database"
+    start_node "$TWIN" -nofinalityvoting=1 || return 1
+    for ((p=0; p<NUM_NODES; p++)); do
+        rpc "$TWIN" addnode "127.0.0.1:$(node_port "$p")" onetry >/dev/null 2>&1 || true
+    done
+    for _ in $(seq 1 600); do
+        h="$(height "$TWIN")"
+        is_int "${h:-x}" && [ "$h" -ge "$target" ] && \
+            [ "$(block_hash "$TWIN" "$target")" = "$(block_hash 0 "$target")" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# At node0's tip: restart the twin isolated, voting, on a fresh copy of node0's wallet.
+twin_isolate() {
+    local dir h unlock bak
+    dir="$(node_dir "$TWIN")"
+    h="$(height 0)"
+    # backupwallet writes under <datadir>/backups and leaves an encrypted wallet locked.
+    bak="$(node_dir 0)/regtest/backups/node0-wallet.bak"
+    rm -f "$bak"
+    rpc 0 backupwallet node0-wallet.bak >/dev/null 2>&1
+    unlock="$(rpc 0 walletpassphrase "$WALLETPASS" 1000000 2>&1)"
+    echo "$unlock" | grep -qi error && { TWIN_WHY="could not unlock node0 after backup: $unlock"; return 1; }
+    [ -s "$bak" ] || { TWIN_WHY="node0 wrote no wallet backup"; return 1; }
+    rpc "$TWIN" stop >/dev/null 2>&1 || true
+    wait_rpc_down "$TWIN" || { force_kill_node "$TWIN"; wait_rpc_down "$TWIN" || return 1; }
+    rm -rf "$dir/regtest/wallet.dat" "$dir/regtest/database"
+    cp "$bak" "$dir/regtest/wallet.dat"
+    start_isolated "$TWIN" || { TWIN_WHY="the twin did not start isolated"; return 1; }
+    unlock="$(rpc "$TWIN" walletpassphrase "$WALLETPASS" 1000000 2>&1)"
+    echo "$unlock" | grep -qi error && { TWIN_WHY="could not unlock the twin: $unlock"; return 1; }
+    [ "$(peer_count "$TWIN")" = "0" ] || { TWIN_WHY="the twin has peers"; return 1; }
+    [ "$(block_hash "$TWIN" "$h")" = "$(block_hash 0 "$h")" ] || { TWIN_WHY="the twin is not at node0's tip $h"; return 1; }
+}
+
+# Feed the isolated twin to node0's tip and wait for its vote for epoch E.
+twin_vote() {
+    local e="$1" from t10
+    TWIN_TX=""; TWIN_RAW=""
+    from="$(height "$TWIN")"
+    feed_blocks "$TWIN" "$from" "$(height 0)" || { TWIN_WHY="the twin did not take node0's blocks"; return 1; }
+    for _ in $(seq 1 90); do
+        t10="$(producer_txid "$TWIN" "$e")"
+        [ -n "$t10" ] && TWIN_TX="$(mempool_txid "$TWIN" "$t10")"
+        [ ${#TWIN_TX} -eq 64 ] && break
+        sleep 1
+    done
+    [ ${#TWIN_TX} -eq 64 ] || { TWIN_WHY="the twin cast no epoch-$e vote: $(producer_all "$TWIN" | tail -1)"; return 1; }
+    [ "$(peer_count "$TWIN")" = "0" ] || { TWIN_WHY="the twin gained a peer"; return 1; }
+    TWIN_RAW="$(raw_tx "$TWIN" "$TWIN_TX")"
+    [ -n "$TWIN_RAW" ] || { TWIN_WHY="cannot read the twin's vote"; return 1; }
+}
+
+# The twin's vote spends the same note as node0's first vote TXID and must be refused by
 # the spent-key rule alone. Sets PROBE_WHY on failure.
 double_vote_probe() {
-    local node="$1" txid="$2" expect="$3" raw ki mut mut_id res pat before after
+    local node="$1" txid="$2" expect="$3" ki ki2 res pat before after
     PROBE_WHY=""
-    raw="$(raw_tx "$node" "$txid")"
     ki="$(notevote_fields "$node" "$txid" | awk '{print $2}')"
-    [ -n "$raw" ] && [ ${#ki} -eq 64 ] || { PROBE_WHY="node$node cannot read vote ${txid:0:16}"; return 1; }
-    read -r mut mut_id < <(RAW="$raw" python3 -c '
-import hashlib, os
-b = bytearray.fromhex(os.environ["RAW"])
-t = int.from_bytes(b[4:8], "little") - 1
-b[4:8] = t.to_bytes(4, "little")
-print(b.hex(), hashlib.sha256(hashlib.sha256(bytes(b)).digest()).digest()[::-1].hex())
-')
-    [ ${#mut_id} -eq 64 ] && [ "$mut_id" != "$txid" ] || { PROBE_WHY="could not build the second vote"; return 1; }
+    [ ${#ki} -eq 64 ] || { PROBE_WHY="node$node cannot read vote ${txid:0:16}"; return 1; }
+    [ ${#TWIN_TX} -eq 64 ] || { PROBE_WHY="no second vote: $TWIN_WHY"; return 1; }
+    ki2="$(notevote_fields "$TWIN" "$TWIN_TX" | awk '{print $2}')"
+    [ "$TWIN_TX" != "$txid" ] && [ "$ki2" = "$ki" ] || {
+        PROBE_WHY="the twin's vote ${TWIN_TX:0:16} (key image ${ki2:0:16}) is not a second vote from ${ki:0:16}"
+        return 1
+    }
     pat="IV5 spent key ${ki:0:10} $expect ${txid:0:10}"
     before="$(grep -acF "$pat" "$(node_log "$node")" 2>/dev/null)"
-    res="$(rpc "$node" sendrawtransaction "$mut" 2>&1 | tr -d '"[:space:]')"
+    res="$(rpc "$node" sendrawtransaction "$TWIN_RAW" 2>&1 | tr -d '"[:space:]')"
     sleep 1
     after="$(grep -acF "$pat" "$(node_log "$node")" 2>/dev/null)"
     is_int "${before:-x}" || before=0
     is_int "${after:-x}" || after=0
-    if [ "$res" = "$mut_id" ] || [ -n "$(mempool_txid "$node" "$mut_id")" ]; then
-        PROBE_WHY="node$node ACCEPTED a second vote ${mut_id:0:16} spending key image ${ki:0:16}"
+    if [ "$res" = "$TWIN_TX" ] || [ -n "$(mempool_txid "$node" "$TWIN_TX")" ]; then
+        PROBE_WHY="node$node ACCEPTED a second vote ${TWIN_TX:0:16} spending key image ${ki:0:16}"
         return 1
     fi
     if [ "$after" -le "$before" ]; then
-        PROBE_WHY="node$node refused ${mut_id:0:16} but not with '$pat': $(grep -a "CTxMemPool::accept()" "$(node_log "$node")" | tail -1)"
+        PROBE_WHY="node$node refused ${TWIN_TX:0:16} but not with '$pat': $(grep -a "CTxMemPool::accept()" "$(node_log "$node")" | tail -1)"
         return 1
     fi
     PROBE_KI="$ki"
@@ -705,8 +800,16 @@ PROBE_MINED_WHY=""
 note_vote_round() {
     local e="$1" b="$2" carry="$3" probe="${4:-0}" hold s n v t10 full done_all
     hold=$(( b + NOTE_VOTE_EMIT_OFFSET ))
+    TWIN_TX=""; TWIN_RAW=""; TWIN_WHY=""
+    if [ "$probe" != "0" ]; then
+        mine_to 0 $(( hold - 1 )) || return 1
+        wait_sync $(( hold - 1 )) || return 1
+        if ! twin_sync; then TWIN_WHY="the twin did not sync to $(( hold - 1 ))"
+        else twin_isolate || true; fi
+    fi
     mine_to 0 "$hold" || return 1
     wait_sync "$hold" || return 1
+    [ "$probe" != "0" ] && [ -z "$TWIN_WHY" ] && { twin_vote "$e" || true; }
     for v in $NOTE_NODES; do NV_SEEN[$v,$e]=""; NV_TX[$v,$e]=""; done
     for ((s=0; s<NOTE_VOTE_SETTLE; s++)); do
         sleep 1
@@ -1893,20 +1996,15 @@ if [ "$SB_OK" -eq 1 ] && { ! is_int "${SB_FORK:-x}" || [ "$SB_FORK" -ge $(( SB_W
     SB_OK=0
 fi
 if [ "$SB_OK" -eq 1 ]; then
+    # node1 restarts with no route to the fleet before any later block exists, so both
+    # branches fork at SB_FORK by construction rather than by a disconnect race.
     SB_PARTED=0
-    # Every peer is 127.0.0.1 and carries node1 as addnode: a ban on node1 keeps the
-    # reconnect timers from healing the partition while both sides mine.
-    rpc 1 setban 127.0.0.1 add 3600 >/dev/null 2>&1 || true
-    for _ in $(seq 1 10); do
-        for ((p=0; p<NUM_NODES; p++)); do
-            [ "$p" -eq 1 ] && continue
-            rpc 1 disconnectnode "127.0.0.1:$(node_port "$p")" >/dev/null 2>&1 || true
-            rpc "$p" disconnectnode "127.0.0.1:$(node_port 1)" >/dev/null 2>&1 || true
-        done
-        sleep 3
-        [ "$(peer_count 1)" = "0" ] && { SB_PARTED=1; break; }
-    done
-    [ "$SB_PARTED" -eq 1 ] || { fail "node1 could not be isolated (peers=$(peer_count 1))"; SB_OK=0; }
+    if start_isolated 1 -nofinalityvoting=1 && [ "$(peer_count 1)" = "0" ] && \
+       [ "$(height 1)" = "$SB_FORK" ] && [ "$(height 0)" = "$SB_FORK" ] && \
+       [ "$(block_hash 1 "$SB_FORK")" = "$(block_hash 0 "$SB_FORK")" ]; then
+        SB_PARTED=1
+    fi
+    [ "$SB_PARTED" -eq 1 ] || { fail "node1 could not be isolated at $SB_FORK (peers=$(peer_count 1), node1 at $(height 1), node0 at $(height 0))"; SB_OK=0; }
 fi
 if [ "$SB_OK" -eq 1 ]; then
     mine_chunk 1 $(( SB_WC + 2 )) || fail "node1 did not mine to $(( SB_WC + 2 ))"
@@ -1933,11 +2031,13 @@ if [ "$SB_OK" -eq 1 ]; then
         fail "node0 carried '${SB_ZERO:-nothing}', node1 carried ${SB_HASH1:-nothing}"
         SB_OK=0
     fi
-    rpc 1 setban 127.0.0.1 remove >/dev/null 2>&1 || true
-    connect_mesh
-    wait_peers >/dev/null 2>&1 || true
-    SB_CONV=0
+    [ "$(peer_count 1)" = "0" ] || { fail "node1 gained a peer while isolated"; SB_OK=0; }
     SB_TIP1="$(block_hash 1 $(( SB_WC + 2 )))"
+    # Reconnect without a restart: node1 dials out, the fleet cannot dial its closed port.
+    for ((p=0; p<NUM_NODES; p++)); do
+        [ "$p" -eq 1 ] || rpc 1 addnode "127.0.0.1:$(node_port "$p")" onetry >/dev/null 2>&1 || true
+    done
+    SB_CONV=0
     for _ in $(seq 1 240); do
         OK=1
         for ((n=0; n<NUM_NODES; n++)); do
@@ -1949,7 +2049,6 @@ if [ "$SB_OK" -eq 1 ]; then
     [ "$SB_CONV" -eq 1 ] && success "the fleet reorganised onto node1's branch" || \
         { fail "the fleet did not converge on node1's branch"; SB_OK=0; }
 fi
-rpc 1 setban 127.0.0.1 remove >/dev/null 2>&1 || true
 restart_node 1 || fail "could not restore node1"
 if [ "$SB_OK" -eq 1 ]; then
     SB_NEXT="$(epoch_start $(( SB_E + 1 )))"
