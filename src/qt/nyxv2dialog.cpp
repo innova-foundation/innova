@@ -1516,8 +1516,12 @@ void NyxV2Dialog::renderThread(const Value& msgs, bool fGroup, const QString& id
     const QMap<QString, QString> nicks = Nicknames();
     QTextDocument* doc = threadView->document();
     doc->setDefaultStyleSheet(QString("a { color: %1; text-decoration: none; font-weight: 600; }").arg(link));
-    doc->addResource(QTextDocument::ImageResource, QUrl("nyxicon:file"),
-                     GlyphIcon(GFile, QColor(link), 32, dpr).pixmap(QSize(32, 32), dpr).toImage());
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const QPixmap filePm = GlyphIcon(GFile, QColor(link), 32, dpr).pixmap(QSize(32, 32), dpr);
+#else
+    const QPixmap filePm = GlyphIcon(GFile, QColor(link), 32, dpr).pixmap(QSize(32, 32) * dpr);
+#endif
+    doc->addResource(QTextDocument::ImageResource, QUrl("nyxicon:file"), filePm.toImage());
 
     QString html;
     QString lastSender;
