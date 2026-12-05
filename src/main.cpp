@@ -19734,12 +19734,19 @@ uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex)
     return nBase + pindex->GetDAGBlockWork();
 }
 
-// Load-time trust of a post-fork index: its anchor record's blue score (the arrival value),
-// else the index-only value for an index without a vertex.
+// Load-time trust of a DAG-era index: its anchor record's blue score, else its persisted
+// DAG score (the arrival value), else the index-only value for an index without a vertex.
 uint256 GetLoadedChainTrust(CBlockIndex* pindex)
 {
     if (!IsDAGWorkActiveAtHeight(pindex->nHeight))
-        return GetIndexOnlyChainTrust(pindex);
+    {
+        if (pindex->nHeight < FORK_HEIGHT_DAG || !g_dagManager.HasDAGData(pindex->GetBlockHash()))
+            return GetIndexOnlyChainTrust(pindex);
+        CDAGAnchorRecord rec;
+        const uint256 nScore = g_dagManager.GetAnchorRecord(pindex->GetBlockHash(), rec)
+                                   ? rec.nScore : g_dagManager.ComputeDAGScore(pindex);
+        return nScore != 0 ? nScore : GetIndexOnlyChainTrust(pindex);
+    }
     CDAGAnchorRecord rec;
     const uint256 nScore = g_dagManager.GetAnchorRecord(pindex->GetBlockHash(), rec)
                                ? rec.nScore : g_dagManager.ComputeDAGScore(pindex);

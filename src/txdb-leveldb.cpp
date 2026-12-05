@@ -4105,11 +4105,11 @@ bool CTxDB::LoadBlockIndex()
     if (!g_dagManager.LoadAnchorRecords(*this))
         return error("CTxDB::LoadBlockIndex() : FATAL -- DAG anchor-record load failed. "
                      "Recover with -reindex/resync.");
-    // Post-fork vertices carry the persisted blue score, matching the arrival value.
+    // DAG-era vertices carry the persisted blue score, matching the arrival value.
     for (const PAIRTYPE(int, CBlockIndex*)& item : vSortedByHeight)
     {
         CBlockIndex* pindex = item.second;
-        if (!IsDAGWorkActiveAtHeight(pindex->nHeight))
+        if (pindex->nHeight < FORK_HEIGHT_DAG)
             continue;
         pindex->nChainTrust = GetLoadedChainTrust(pindex);
     }
