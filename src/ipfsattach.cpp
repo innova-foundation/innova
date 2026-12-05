@@ -128,6 +128,8 @@ bool IpfsAttachDecode(const std::string& text, IpfsAttachRecord& r)
     off += 32;
     r.size = GetLE(p + off, 8);
     off += 8;
+    if (r.size > IpfsMaxFileBytes())
+        return false;
     memcpy(r.sha256, p + off, 32);
     off += 32;
     l = p[off++];
@@ -154,7 +156,11 @@ static size_t ManifestLen(const std::string& name, const std::string& mime)
 
 uint64_t IpfsAttachCipherSize(uint64_t size, const std::string& name, const std::string& mime)
 {
-    return IPFS_ATTACH_HDR + ManifestLen(name, mime) + size + ATTACH_TAG * Chunks(size);
+    const uint64_t fixed = IPFS_ATTACH_HDR + ManifestLen(name, mime);
+    const uint64_t tags = ATTACH_TAG * (size / IPFS_ATTACH_CHUNK + 1);
+    if (size > UINT64_MAX - fixed - tags)
+        return UINT64_MAX;
+    return fixed + size + ATTACH_TAG * Chunks(size);
 }
 
 static void Header(uint64_t size, uint32_t manLen, uint8_t h[IPFS_ATTACH_HDR])
@@ -373,7 +379,9 @@ std::string IpfsFallbackEndpoint()
 uint64_t IpfsMaxFileBytes()
 {
     const int64_t mib = GetArg("-ipfsmaxfile", (int64_t)(IPFS_ATTACH_DEFAULT_MAX >> 20));
-    return mib <= 0 ? IPFS_ATTACH_DEFAULT_MAX : (uint64_t)mib << 20;
+    if (mib <= 0)
+        return IPFS_ATTACH_DEFAULT_MAX;
+    return (uint64_t)std::min<int64_t>(mib, (int64_t)1 << 30) << 20;
 }
 
 std::string IpfsSetupHint()

@@ -423,7 +423,15 @@ void CMixSeatJob::Step(int64_t nNow)
         }
         CMixSeatMaterial material;
         if (!env.BuildMaterial(announce, material, strError))
+        {
+            if (strError == MIX_MATERIAL_TREE_CATCHING_UP && nNow < announce.JoinCloses())
+            {
+                strStatus = strError;
+                Retry(nNow);
+                return;
+            }
             return Fail("no note for this round: " + strError);
+        }
         nState = MIX_SEAT_BEGUN;   // the note is held from here
         CMixAnchorView view;
         if (!FreshAnchor(nNow, view))

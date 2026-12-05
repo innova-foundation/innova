@@ -169,7 +169,8 @@ static const unsigned int MAX_INV_SZ = 50000;
 // Peers at MIN_PEER_PROTO_VERSION reject larger headers messages.
 static const unsigned int MAX_HEADERS_RESULTS = 2000;
 static const unsigned int INV_RATE_LIMIT_WINDOW = 60;    // Time window in seconds
-static const unsigned int INV_RATE_LIMIT_ITEMS = 2000;   // Max inv items per window (generous for sync)
+static const unsigned int INV_RATE_LIMIT_ITEMS = 2000;   // Max block inv items per window (generous for sync)
+static const unsigned int INV_RATE_LIMIT_TX_ITEMS = 50000; // Non-block inv items per window; excess is dropped
 // Include DAG parents and leave room for other inventory in the rate window.
 static const unsigned int MAX_GETBLOCKS_RESULTS = 1000;
 static_assert(MAX_GETBLOCKS_RESULTS < INV_RATE_LIMIT_ITEMS, "getblocks leaves no inventory headroom");
@@ -701,11 +702,11 @@ inline int GetForkHeightMergeset()
 
 extern int nRegtestCNPayeeHeight;
 // The 5.2.0.5 fork: every consensus change in this release activates here on mainnet.
-static const int MAINNET_FORK_5205_HEIGHT = 9438100;
+static const int MAINNET_FORK_5205_HEIGHT = 9438240;
 static const int MAINNET_CN_PAYEE_HEIGHT = MAINNET_FORK_5205_HEIGHT;
 static const int CN_PAYEE_MIN_DEPTH = 100;
-// DAGKnight parent selection and fork choice in consensus (height G). PLACEHOLDER: unset until the rule is GO.
-static const int MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT = PRIVACY_VNEXT_HEIGHT_UNSET;
+// DAGKnight parent selection and fork choice in consensus (height G).
+static const int MAINNET_DAGKNIGHT_CONSENSUS_HEIGHT = 9738000;
 
 inline int GetForkHeightCNPayee()
 {
@@ -715,6 +716,8 @@ inline int GetForkHeightCNPayee()
     return fTestNet ? PRIVACY_VNEXT_HEIGHT_UNSET : MAINNET_CN_PAYEE_HEIGHT;
 }
 #define FORK_HEIGHT_CN_PAYEE (GetForkHeightCNPayee())
+// BIP22 reason for the last CN payment refusal on this thread; empty if none.
+extern thread_local std::string tl_strCNPaymentReject;
 
 inline bool IsCNPayeeActiveAtHeight(int nHeight)
 {
@@ -1096,7 +1099,8 @@ extern int64_t nTimeBestReceived;
 extern std::atomic<bool> fPrivacyVNextTreeStoreStale;
 void ThreadPrivacyVNextTreeStore(void* parg);
 // Replays a stale tree store now; cs_main must be held.
-bool CatchUpPrivacyVNextTreeStore();
+// nBudgetMillis > 0 replays in chunks and leaves the store stale until a later call.
+bool CatchUpPrivacyVNextTreeStore(int64_t nBudgetMillis = 0);
 extern CCriticalSection cs_setpwalletRegistered;
 extern std::set<CWallet*> setpwalletRegistered;
 extern unsigned char pchMessageStart[4];
@@ -1536,7 +1540,15 @@ void PushBlockAnnouncement(CNode* pnode, const CBlock& header, bool fForce);
 // Below DAG_MERGE_DEPTH so a block still fits the merge window after crossing the network.
 static const int COMPETING_RELAY_DEPTH = 60;
 static const int64_t DAG_TIPS_ASK_INTERVAL = 30;
+/** A dagtips reply is accepted only this long after our getdagtips. */
+static const int64_t DAG_TIPS_REPLY_TIMEOUT = 120;
+/** dagtips asks no more blocks while the peer already has this many queued. */
+static const size_t DAG_TIPS_MAX_QUEUED_ASKS = 200;
+/** Announced block invs queue no more asks while the peer already has this many queued. */
+static const size_t MAX_PEER_QUEUED_BLOCK_ASKS = 4 * MAX_GETBLOCKS_RESULTS;
+static_assert(DAG_TIPS_MAX_QUEUED_ASKS < MAX_PEER_QUEUED_BLOCK_ASKS, "dagtips cap above the inv cap");
 bool ShouldRelayCompetingBlock(const CBlockIndex* pindex, int nBest);
+bool InvExtendsBestHeader(const uint256& hash);
 // False when the hash was already announced as a competing block (bounded memory).
 static const size_t MAX_COMPETING_RELAYED = 4096;
 bool NoteCompetingBlockRelayed(const uint256& hash);

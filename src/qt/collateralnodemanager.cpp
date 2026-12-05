@@ -351,7 +351,6 @@ void CollateralnodeManager::updateNodeList()
         QString npayrate;
         QString nalias;
         QString naddr;
-        int nrank = 0;
         LOCK(cs_adrenaline);
         BOOST_FOREACH(CCollateralnodeConfig::CCollateralnodeEntry mne, collateralnodeConfig.getEntries()) {
             if (mn.vin.prevout.hash.ToString() == mne.getTxHash() && mn.vin.prevout.n == boost::lexical_cast<unsigned int>(mne.getOutputIndex()))

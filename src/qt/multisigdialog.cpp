@@ -438,7 +438,7 @@ void MultisigDialog::on_signTransactionButton_clicked()
 
     // Fetch previous transactions (inputs)
     std::map<COutPoint, CScript> mapPrevOut;
-    for(int i = 0; i < mergedTx.vin.size(); i++)
+    for(unsigned int i = 0; i < mergedTx.vin.size(); i++)
     {
         CTransaction tempTx;
         MapPrevTx mapPrevTx;
@@ -479,7 +479,7 @@ void MultisigDialog::on_signTransactionButton_clicked()
 
     // Sign what we can
     bool fComplete = true;
-    for(int i = 0; i < mergedTx.vin.size(); i++)
+    for(unsigned int i = 0; i < mergedTx.vin.size(); i++)
     {
         CTxIn& txin = mergedTx.vin[i];
         if(mapPrevOut.count(txin.prevout) == 0)
@@ -566,12 +566,10 @@ void MultisigDialog::on_sendTransactionButton_clicked()
     }
 
     // Send the transaction to the local node
-  CTxDB txdb("r");
-  if(!tx.AcceptToMemoryPool(txdb))
-	//if (!AcceptToMemoryPool(mempool, tx, true, NULL))
-    return;
+    CTxDB txdb("r");
+    if(!tx.AcceptToMemoryPool(txdb))
+        return;
     SyncWithWallets(tx, NULL, true);
-    //(CInv(MSG_TX, txHash), tx);
     RelayTransaction(tx, txHash);
 }
 

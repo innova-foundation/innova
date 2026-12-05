@@ -85,7 +85,7 @@ void StatisticsPage::updateStatistics()
     if (!lockWallet)
         return;
 
-    uint64_t nMinWeight = 0, nMaxWeight = 0, nWeight = 0;
+    uint64_t nMinWeight = 0;
 
     double pHardness = GetDifficulty();
     double pHardness2 = GetDifficulty(GetLastBlockIndex(pindexBest, true));
@@ -95,7 +95,6 @@ void StatisticsPage::updateStatistics()
     double pPawrate2 = 0.000;
     pPawrate2 = (double)pPawrate;
 
-    nWeight = nLastStakeWeight.load();
     nMinWeight = nLastStakeMinWeight.load();
     uint64_t nNetworkWeight = GetPoSKernelPS();
     int64_t marketcap = innmarket.toDouble();

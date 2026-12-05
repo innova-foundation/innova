@@ -134,7 +134,7 @@ public:
     StatusCode sendShielded(const QString& fromAddr, const QString& toAddr, const QString& amount, int privacyMode, QString& resultOut);
 
     // Check address for validity
-    bool validateAddress(const QString &address);
+    static bool validateAddress(const QString &address);
 
     // Return status record for SendCoins, contains error id + information
     struct SendCoinsReturn
@@ -162,8 +162,8 @@ public:
     // done() runs in the GUI thread.
     void sendCoinsAsync(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl,
                         std::function<void(SendCoinsReturn)> done);
-    SendCoinsReturn prepareSend(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl, PendingSend& pending);
-    SendCoinsReturn commitSend(const QList<SendCoinsRecipient> &recipients, PendingSend& pending);
+    static SendCoinsReturn prepareSend(CWallet* wallet, const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl, PendingSend& pending);
+    static SendCoinsReturn commitSend(CWallet* wallet, const QList<SendCoinsRecipient> &recipients, PendingSend& pending);
 
     // Register new name or update it
     // Requires unlocked wallet; can throw exception instead of returning error

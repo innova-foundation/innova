@@ -178,6 +178,7 @@ int nRegtestIV5FeeNoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestIV5NoteVoteHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMergesetHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestCNPayeeHeight = 711;
+thread_local std::string tl_strCNPaymentReject;
 int nRegtestPrivateFinalityHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestDAGWorkHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
 int nRegtestMigrationHeight = PRIVACY_VNEXT_HEIGHT_UNSET;
@@ -1083,7 +1084,18 @@ bool AbortNode(const std::string &strMessage, const std::string &userMessage) {
 
 bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats)
 {
-    // TODO:
+    LOCK(cs_vNodes);
+    for (CNode* pnode : vNodes)
+    {
+        if (pnode->GetId() != nodeid)
+            continue;
+        {
+            LOCK(pnode->cs_nMisbehavior);
+            stats.nMisbehavior = pnode->nMisbehavior;
+        }
+        stats.nSyncHeight = pnode->nBestKnownHeight > 0 ? pnode->nBestKnownHeight : -1;
+        return true;
+    }
     return false;
 }
 
@@ -14107,7 +14119,10 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                 return DoS(100, error("ConnectBlock() : shielded CN payment %" PRId64 " exceeds the allowance %" PRId64,
                                       nCNPayment, nAllowedCoinbase));
             if (!vtx[0].IsPrivacyVNext())
+            {
+                tl_strCNPaymentReject = "bad-cb-cn-capsule-missing";
                 return DoS(100, error("ConnectBlock() : coinbase omits the shielded CN payment"));
+            }
             std::string strCNError;
             bool fCNLocalFailure = false;
             if (!CheckCNCapsulePayment(vtx[0], coinbaseEffects, cnWinner, pindex->pprev->GetBlockHash(),
@@ -14117,6 +14132,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
                 if (fCNLocalFailure)
                     return TransientFailure(error("ConnectBlock() : shielded CN payment check failed locally: %s",
                                                   strCNError.c_str()));
+                tl_strCNPaymentReject = "bad-cb-cn-capsule-payment";
                 return DoS(100, error("ConnectBlock() : shielded CN payment invalid: %s", strCNError.c_str()));
             }
             // The pool output is the payment; the transparent claim shrinks by it.
@@ -14133,7 +14149,10 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck,
         }
         if (fCNPayee && cnWinner.kind == CN_PAYEE_TRANSPARENT &&
             !CheckCNPayeePayment(pindex->nHeight, vtx[0], cnWinner.script, nCNPayment, vPayeeReserved))
+        {
+            tl_strCNPaymentReject = "bad-cb-cn-payee";
             return DoS(100, error("ConnectBlock() : deterministic collateralnode payment missing or wrong"));
+        }
 
         if (vtx[0].GetValueOut() > nTransparentCoinbaseCap)
             return DoS(50, error("ConnectBlock() : coinbase reward exceeded (actual=%" PRId64" vs calculated=%" PRId64")",
@@ -17411,7 +17430,7 @@ bool CBlock::SetBestChainInner(CTxDB& txdb, CBlockIndex *pindexNew,
 // Replays the derived tree store off block connection once the tip is quiet.
 std::atomic<bool> fPrivacyVNextTreeStoreStale(false);
 
-bool CatchUpPrivacyVNextTreeStore()
+bool CatchUpPrivacyVNextTreeStore(int64_t nBudgetMillis)
 {
     AssertLockHeld(cs_main);
     if (!fPrivacyVNextTreeStoreStale || pindexBest == NULL ||
@@ -17421,18 +17440,38 @@ bool CatchUpPrivacyVNextTreeStore()
     const int nStoreEpoch = GetEpochForHeight(nBestHeight) - 1;
     CTxDB txdb;
     std::string strStoreError;
-    if (!SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError))
+    bool fComplete = true;
+    const int64_t nStart = GetTimeMillis();
+    const bool fSynced =
+        SyncPrivacyVNextTreeStore(txdb, nStoreEpoch, strStoreError, nBudgetMillis, fComplete);
+    const int64_t nElapsed = GetTimeMillis() - nStart;
+    if (nElapsed >= 100)
+    {
+        uint64_t nStored = 0;
+        txdb.ReadPrivacyVNextTreeStoreSize(nStored);
+        printf("CatchUpPrivacyVNextTreeStore: %" PRId64 " ms, store at %" PRIu64 " leaves, "
+               "target epoch %d%s\n", nElapsed, nStored, nStoreEpoch,
+               fComplete ? "" : " (partial)");
+    }
+    if (!fSynced)
     {
         printf("CatchUpPrivacyVNextTreeStore: IV5 tree store did not reach epoch %d: %s\n",
                nStoreEpoch, strStoreError.c_str());
         fPrivacyVNextTreeStoreStale = true;
         return false;
     }
+    if (!fComplete)
+    {
+        fPrivacyVNextTreeStoreStale = true;
+        return true;
+    }
     if (IsPrivacyVNextLeafIndexAssignmentHeld())
         return true;
     LOCK(cs_setpwalletRegistered);
     for (CWallet* pwallet : setpwalletRegistered)
     {
+        if (pwallet->IsLocked())
+            continue; // a locked seed would record a scan gap; the next connected block assigns
         std::string strWalletError;
         if (!pwallet->AssignPrivacyVNextLeafIndices(nStoreEpoch, strWalletError))
             printf("CatchUpPrivacyVNextTreeStore: IV5 wallet leaf indices through epoch %d: %s\n",
@@ -17441,17 +17480,36 @@ bool CatchUpPrivacyVNextTreeStore()
     return true;
 }
 
+// Waits for a quiet tip, but never lets the store fall more than this far behind.
+static const int64_t PRIVACY_VNEXT_TREE_STORE_MAX_STALE_SECS = 30;
+static const int64_t PRIVACY_VNEXT_TREE_STORE_CHUNK_MILLIS = 250;
+
 void ThreadPrivacyVNextTreeStore(void* parg)
 {
     RenameThread("innova-iv5tree");
+    int64_t nStaleSince = 0;
     while (!fShutdown)
     {
         MilliSleep(500);
-        if (!fPrivacyVNextTreeStoreStale || GetTime() - nTimeBestReceived < 2)
+        if (fShutdown)
+            break;
+        if (!fPrivacyVNextTreeStoreStale)
+        {
+            nStaleSince = 0;
+            continue;
+        }
+        const int64_t nNow = GetTime();
+        if (nStaleSince == 0)
+            nStaleSince = nNow;
+        if (nNow - nTimeBestReceived < 2 &&
+            nNow - nStaleSince < PRIVACY_VNEXT_TREE_STORE_MAX_STALE_SECS)
             continue;
         TRY_LOCK(cs_main, lockMain);
-        if (lockMain)
-            CatchUpPrivacyVNextTreeStore();
+        if (!lockMain || fShutdown)
+            continue;
+        CatchUpPrivacyVNextTreeStore(PRIVACY_VNEXT_TREE_STORE_CHUNK_MILLIS);
+        if (!fPrivacyVNextTreeStoreStale)
+            nStaleSince = 0;
     }
 }
 
@@ -17880,6 +17938,19 @@ static void MarkFailedSubtree(CBlockIndex* pindex, bool fInvalidate, std::vector
 // Switch to the highest-trust non-invalid block that has block data on disk, if it beats the current
 // tip. Mirrors the native selection rule (nChainTrust > nBestChainTrust), which also excludes interior
 // best-chain nodes. Used by both invalidateblock (after rollback) and reconsiderblock.
+// A valid index with block data (and a vertex past the DAG fork) that beats the tip.
+static bool IsReselectCandidate(const CBlockIndex* p)
+{
+    if (!p || p->IsInvalid() || !BeatsBestTip(p))
+        return false;
+    if (p->nFile == 0 && p->nBlockPos == 0 && p != pindexGenesisBlock)
+        return false; // header-only / no block data -> cannot be connected
+    if (p->nHeight >= FORK_HEIGHT_DAG && !p->IsProofOfStake() &&
+        !g_dagManager.HasDAGData(p->GetBlockHash()))
+        return false; // no vertex: its trust is not comparable to the DAG-scored tips
+    return true;
+}
+
 static bool ReselectBestValidChain(CTxDB& txdb)
 {
     if (pindexBest && DAGKnightForkChoiceActive(pindexBest))
@@ -17889,19 +17960,11 @@ static bool ReselectBestValidChain(CTxDB& txdb)
     // index whose fork lies below the finality anchor is passed over, not attempted.
     std::vector<CBlockIndex*> vCandidates;
     for (map<uint256, CBlockIndex*>::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); ++it)
-    {
-        CBlockIndex* p = it->second;
-        if (!p || p->IsInvalid() || !BeatsBestTip(p))
-            continue;
-        if (p->nFile == 0 && p->nBlockPos == 0 && p != pindexGenesisBlock)
-            continue; // header-only / no block data -> cannot be connected
-        if (p->nHeight >= FORK_HEIGHT_DAG && !p->IsProofOfStake() &&
-            !g_dagManager.HasDAGData(p->GetBlockHash()))
-            continue; // no vertex: its trust is not comparable to the DAG-scored tips
-        vCandidates.push_back(p);
-    }
+        if (IsReselectCandidate(it->second))
+            vCandidates.push_back(it->second);
     std::sort(vCandidates.begin(), vCandidates.end(),
               BetterTip);
+    bool fTransientFailure = false;
     for (size_t i = 0; i < vCandidates.size(); i++)
     {
         CBlockIndex* pbest = vCandidates[i];
@@ -17927,8 +17990,12 @@ static bool ReselectBestValidChain(CTxDB& txdb)
         }
         CBlock block;
         if (!block.ReadFromDisk(pbest))
-            return error("ReselectBestValidChain() : ReadFromDisk failed for %s",
-                         pbest->GetBlockHash().ToString().substr(0,20).c_str());
+        {
+            error("ReselectBestValidChain() : ReadFromDisk failed for %s",
+                  pbest->GetBlockHash().ToString().substr(0,20).c_str());
+            fTransientFailure = true;
+            continue;
+        }
         bool fPermanentInvalid = false;
         CBlockFailReason failReason;
         bool fPolicyRefused = false;
@@ -17937,8 +18004,13 @@ static bool ReselectBestValidChain(CTxDB& txdb)
         if (fPolicyRefused)
             continue;
         if (!fPermanentInvalid)
-            return error("ReselectBestValidChain() : switching to %s failed transiently",
-                         pbest->GetBlockHash().ToString().substr(0,20).c_str());
+        {
+            // Left unflagged for a later retry; a lighter candidate may still connect.
+            error("ReselectBestValidChain() : switching to %s failed transiently",
+                  pbest->GetBlockHash().ToString().substr(0,20).c_str());
+            fTransientFailure = true;
+            continue;
+        }
         // Flag the block that actually failed and its descendants (vertices stay), then try
         // the next candidate.
         CBlockIndex* pFailed = pbest;
@@ -17966,7 +18038,18 @@ static bool ReselectBestValidChain(CTxDB& txdb)
                pFailed->GetBlockHash().ToString().substr(0,20).c_str(), pFailed->nHeight,
                (int)vFlagged.size() - 1, fFlagCommitted ? "" : " (flag write FAILED)");
     }
-    return true; // nothing switchable beats the current tip -> no-op
+    return !fTransientFailure; // nothing switchable beats the current tip -> no-op
+}
+
+// The pre-check RetryHeavierTip uses: a candidate ReselectBestValidChain would attempt.
+static bool IsHeldTipSwitchable(CBlockIndex* p)
+{
+    if (!IsReselectCandidate(p) || !AllowReorgByPolicy(pindexBest, p))
+        return false;
+    int nForkHeight = 0, nFinalCur = 0, nFinalLatch = 0, nAsOfEpoch = 0;
+    const ReorgFinalityVerdict verdict = BestChainSwitchVerdict(p, nForkHeight, nFinalCur, nFinalLatch, nAsOfEpoch);
+    // Missing state is reported by the reselect itself.
+    return verdict == REORG_FINALITY_ALLOW || verdict == REORG_FINALITY_STATE_MISSING;
 }
 
 // A heavier valid tip that never connected leaves the node on a lighter one. Retried at most
@@ -17974,13 +18057,22 @@ static bool ReselectBestValidChain(CTxDB& txdb)
 bool RetryHeavierTip()
 {
     static int64_t nLastTry = 0;
-    if (!pindexBest || GetTime() - nLastTry < 60)
+    static int64_t nBackoff = 60;
+    static CBlockIndex* pLastTip = NULL;
+    if (!pindexBest)
+        return false;
+    if (pindexBest != pLastTip)
+    {
+        pLastTip = pindexBest;
+        nBackoff = 60;
+    }
+    if (GetTime() - nLastTry < nBackoff)
         return false;
     nLastTry = GetTime();
     if (!DAGKnightForkChoiceActive(pindexBest))
     {
         CBlockIndex* pHeavier = SelectBestIndexFromLeaves(pindexBest, [](CBlockIndex* p, const CBlockIndex* pBest) {
-            return p != pBest && !p->IsInvalid() && (p->nFile != 0 || p->nBlockPos != 0) && BeatsBestTip(p);
+            return pBest == pindexBest && p != pBest && IsHeldTipSwitchable(p); // any one suffices
         });
         if (pHeavier == pindexBest)
             return false;
@@ -17991,6 +18083,8 @@ bool RetryHeavierTip()
     CBlockIndex* pBefore = pindexBest;
     CTxDB txdb;
     ReselectBestValidChain(txdb);
+    if (pindexBest == pBefore)
+        nBackoff = std::min<int64_t>(nBackoff * 2, 10 * 60);
     return pindexBest != pBefore;
 }
 
@@ -19640,12 +19734,19 @@ uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex)
     return nBase + pindex->GetDAGBlockWork();
 }
 
-// Load-time trust of a post-fork index: its anchor record's blue score (the arrival value),
-// else the index-only value for an index without a vertex.
+// Load-time trust of a DAG-era index: its anchor record's blue score, else its persisted
+// DAG score (the arrival value), else the index-only value for an index without a vertex.
 uint256 GetLoadedChainTrust(CBlockIndex* pindex)
 {
     if (!IsDAGWorkActiveAtHeight(pindex->nHeight))
-        return GetIndexOnlyChainTrust(pindex);
+    {
+        if (pindex->nHeight < FORK_HEIGHT_DAG || !g_dagManager.HasDAGData(pindex->GetBlockHash()))
+            return GetIndexOnlyChainTrust(pindex);
+        CDAGAnchorRecord rec;
+        const uint256 nScore = g_dagManager.GetAnchorRecord(pindex->GetBlockHash(), rec)
+                                   ? rec.nScore : g_dagManager.ComputeDAGScore(pindex);
+        return nScore != 0 ? nScore : GetIndexOnlyChainTrust(pindex);
+    }
     CDAGAnchorRecord rec;
     const uint256 nScore = g_dagManager.GetAnchorRecord(pindex->GetBlockHash(), rec)
                                ? rec.nScore : g_dagManager.ComputeDAGScore(pindex);
@@ -21435,6 +21536,15 @@ string GetWarnings(string strFor)
 //
 
 
+// A held verified header that builds on our tip or reaches our best header height. cs_main.
+bool InvExtendsBestHeader(const uint256& hash)
+{
+    const CDAGSkeletonNode* pnode = DAGHeaderSkeleton().Find(hash);
+    if (!pnode)
+        return false;
+    return pnode->hashPrev == hashBestChain || pnode->nHeight >= std::max(nBestHeaderHeight, nBestHeight + 1);
+}
+
 bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
 {
     switch (inv.type)
@@ -21927,8 +22037,15 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             CBlock block;
             vRecv >> block;
             LOCK(cs_main);
-            auto it = mapBlockDataRepair.find(block.GetHash());
-            return it == mapBlockDataRepair.end() || RepairBlockData(block, it->second);
+            const uint256 hashRepair = block.GetHash();
+            auto it = mapBlockDataRepair.find(hashRepair);
+            if (it == mapBlockDataRepair.end())
+            {
+                if (!mapBlockIndex.count(hashRepair))
+                    pfrom->Misbehaving(1, "unrequested block during startup repair");
+                return true;
+            }
+            return RepairBlockData(block, it->second);
         }
         if (strCommand != "version" && strCommand != "verack" &&
             strCommand != "ping" && strCommand != "pong" && strCommand != "getdata")
@@ -22196,15 +22313,23 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             return error("message inv size() = %" PRIszu"", vInv.size());
         }
 
+        bool fDropNonBlockInvs = false;
         if (!pfrom->fWhitelisted)
         {
             int64_t nNow = GetTime();
             if (nNow - pfrom->nInvWindowStart >= (int64_t)INV_RATE_LIMIT_WINDOW)
             {
                 pfrom->nInvCount = 0;
+                pfrom->nTxInvCount = 0;
                 pfrom->nInvWindowStart = nNow;
             }
-            pfrom->nInvCount += vInv.size();
+            unsigned int nBlockInvs = 0;
+            for (const CInv& invCount : vInv)
+                if (invCount.type == MSG_BLOCK || invCount.type == MSG_FILTERED_BLOCK)
+                    nBlockInvs++;
+            pfrom->nInvCount += nBlockInvs;
+            pfrom->nTxInvCount += vInv.size() - nBlockInvs;
+            fDropNonBlockInvs = pfrom->nTxInvCount > INV_RATE_LIMIT_TX_ITEMS;
 
             bool fSyncing = IsInitialBlockDownload() ||
                             (pindexBest != NULL && pindexBest->GetBlockTime() < GetTime() - 300);
@@ -22275,7 +22400,20 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             if (inv.type == MSG_BLOCK && !fAlreadyHave)
                 LiftOrphanBlockRequestSuppressionIfConnectable(inv.hash);
             if (!fAlreadyHave)
-                pfrom->AskFor(inv);
+            {
+                const bool fBlockInv = inv.type == MSG_BLOCK || inv.type == MSG_FILTERED_BLOCK;
+                if (!fBlockInv)
+                {
+                    if (!fDropNonBlockInvs)
+                        pfrom->AskFor(inv);
+                }
+                else if (pfrom->nQueuedBlockAsks < MAX_PEER_QUEUED_BLOCK_ASKS ||
+                         pfrom->setQueuedBlockAsks.count(inv.hash) || InvExtendsBestHeader(inv.hash))
+                    pfrom->AskFor(inv);
+                else if (fDebugNet)
+                    printf("inv: block ask queue full (%" PRIszu"), dropped %s peer=%s\n",
+                           pfrom->nQueuedBlockAsks, inv.hash.ToString().substr(0,20).c_str(), pfrom->addrName.c_str());
+            }
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
                 pfrom->PushGetBlocksForOrphan(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash].pblock));
 				//PushGetBlocks(pfrom, pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
@@ -22603,7 +22741,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 return error("header %s has invalid proof of work", hash.ToString().c_str());
             }
 
-            if (header.GetBlockTime() > FutureDrift(GetAdjustedTime()))
+            const int64_t nHeaderMaxFuture = IsMergesetActiveAtHeight(nHeaderHeight)
+                ? GetAdjustedTime() + MERGESET_MAX_FUTURE_DRIFT
+                : FutureDrift(GetAdjustedTime());
+            if (header.GetBlockTime() > nHeaderMaxFuture)
             {
                 pfrom->Misbehaving(10, "header timestamp too far in future");
                 return error("header %s timestamp too far in future", hash.ToString().c_str());
@@ -23267,12 +23408,33 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             std::vector<uint256> vTips;
             vRecv >> vTips;
 
-            // Older peers reply uncapped: the excess is ignored, not penalised.
+            // A slow reply is dropped, not scored; only replies beyond asks plus one are.
+            const int64_t nAsked = pfrom->nDAGTipsAskPending;
+            pfrom->nDAGTipsAskPending = 0;
+            if (--pfrom->nDAGTipsAsksOutstanding < -1)
+            {
+                pfrom->nDAGTipsAsksOutstanding = -1;
+                pfrom->Misbehaving(10, "unsolicited dagtips");
+                return true;
+            }
+            if (nAsked == 0 || GetTime() - nAsked > DAG_TIPS_REPLY_TIMEOUT)
+            {
+                if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 12))
+                    pfrom->Misbehaving(10, "oversize dagtips");
+                return true;
+            }
+            // Older peers reply uncapped; only a reply far past the cap is penalised.
             if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 3))
+            {
+                if (vTips.size() > (unsigned int)(MAX_DAG_PARENTS * 12))
+                    pfrom->Misbehaving(10, "oversize dagtips");
                 vTips.resize(MAX_DAG_PARENTS * 3);
+            }
             LOCK(cs_main);
             for (const uint256& hashTip : vTips)
             {
+                if (pfrom->nQueuedBlockAsks >= DAG_TIPS_MAX_QUEUED_ASKS)
+                    break;
                 if (!mapBlockIndex.count(hashTip) && !mapOrphanBlocks.count(hashTip))
                     pfrom->AskFor(CInv(MSG_BLOCK, hashTip));
             }
@@ -23652,9 +23814,12 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
     // sync, and fork choice then runs on a different leaf set. Ask each peer for its tips.
     if (pto->fSuccessfullyConnected && !fImporting && !fReindex && pindexBest &&
         pindexBest->nHeight >= FORK_HEIGHT_DAG && !IsInitialBlockDownload() &&
-        GetTime() - pto->nLastDAGTipsAsk >= DAG_TIPS_ASK_INTERVAL)
+        GetTime() - pto->nLastDAGTipsAsk >= DAG_TIPS_ASK_INTERVAL &&
+        (pto->nDAGTipsAskPending == 0 || GetTime() - pto->nDAGTipsAskPending > DAG_TIPS_REPLY_TIMEOUT))
     {
         pto->nLastDAGTipsAsk = GetTime();
+        pto->nDAGTipsAskPending = GetTime();
+        ++pto->nDAGTipsAsksOutstanding;
         pto->PushMessage("getdagtips");
     }
 
@@ -23951,7 +24116,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             {
                 if (pto->IsBlockInFlight(inv.hash))
                 {
-                    pto->mapAskFor.erase(itAsk++);
+                    itAsk = pto->EraseAsk(itAsk);
                     continue;
                 }
                 if (pto->setBlocksInFlight.size() >= MAX_BLOCKS_IN_FLIGHT_PER_PEER)
@@ -23966,7 +24131,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                     // queue order, and drop the later duplicate.
                     if (!setDeferredThisPass.insert(inv.hash).second)
                     {
-                        pto->mapAskFor.erase(itAsk++);
+                        itAsk = pto->EraseAsk(itAsk);
                         continue;
                     }
                     ++itAsk;
@@ -24007,7 +24172,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 LOCK(cs_mapAlreadyAskedFor);
                 mapAlreadyAskedFor[inv] = nNow;
             }
-            pto->mapAskFor.erase(itAsk++);
+            itAsk = pto->EraseAsk(itAsk);
         }
         if (fLockMissed)
         {

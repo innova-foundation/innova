@@ -35,6 +35,7 @@ Notes:
 #include <time.h>
 #include <deque>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <sstream>
 #include <errno.h>
@@ -3062,11 +3063,9 @@ static void NyxGroupCatchUpTo(const NyxGroupState& st, const std::vector<NyxGrou
     }
 }
 
-static void NyxGroupCatchUpReceive(const std::string& local, const std::string& peer,
-                                  const NyxGroupRec& rec, int64_t received)
+static void NyxGroupCatchUpReceive(const std::vector<NyxGroupRow>& rows, const std::string& local,
+                                  const std::string& peer, const NyxGroupRec& rec, int64_t received)
 {
-    std::vector<NyxGroupRow> rows;
-    NyxCollectGroupRows(rows);
     std::vector<NyxGroupEvent> events;
     for (const auto& row : rows)
         if (row.ev.rec.gid == rec.gid)
@@ -3076,6 +3075,9 @@ static void NyxGroupCatchUpReceive(const std::string& local, const std::string& 
     if (it != states.end())
         NyxGroupCatchUpTo(it->second, rows, local, peer, rec, received);
 }
+
+static const int64_t NYX_GROUP_CATCHUP_INTERVAL = 60;
+static const int NYX_GROUP_CATCHUP_BURST = 16;
 
 struct NyxLegacyGroupCatchUp
 {
@@ -3112,8 +3114,31 @@ void SecureMsgGroupCatchUp()
         LOCK(cs_groupCatchUp);
         pending.swap(groupCatchUp);
     }
+    if (pending.empty())
+        return;
+    // Per (peer, group): a few distinct heads per interval, never the same head twice.
+    struct CatchUpBudget { int64_t start; int count; std::set<std::string> heads; };
+    static std::map<std::string, CatchUpBudget> mapLastReply;
+    const int64_t now = GetTime();
+    for (auto it = mapLastReply.begin(); it != mapLastReply.end();)
+        it = now - it->second.start >= NYX_GROUP_CATCHUP_INTERVAL ? mapLastReply.erase(it) : std::next(it);
+    std::vector<NyxGroupRow> rows;
+    bool fRows = false;
     for (const auto& request : pending)
-        NyxGroupCatchUpReceive(request.local, request.peer, request.rec, request.received);
+    {
+        CatchUpBudget& budget = mapLastReply.emplace(request.peer + "|" + request.rec.gid,
+                                                     CatchUpBudget{now, 0, {}}).first->second;
+        const std::string head = std::to_string(request.rec.epoch) + "|" + request.rec.prev;
+        if (budget.count >= NYX_GROUP_CATCHUP_BURST || !budget.heads.insert(head).second)
+            continue;
+        budget.count++;
+        if (!fRows)
+        {
+            NyxCollectGroupRows(rows);
+            fRows = true;
+        }
+        NyxGroupCatchUpReceive(rows, request.local, request.peer, request.rec, request.received);
+    }
 }
 
 static bool NyxLoadGroupState(const std::string& gid, NyxGroupState& out, std::string& sError)

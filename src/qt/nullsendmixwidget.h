@@ -7,6 +7,8 @@
 #include <QPointer>
 #include <QWidget>
 
+#include <functional>
+
 #include <memory>
 
 class QComboBox;
@@ -52,7 +54,8 @@ private:
     void joinChecked(const QString& key, qint64 nSlot);
     void showRounds(bool fOk, const QList<Iv5Rpc::MixRoundRow>& rounds,
                     const QStringList& failures, const QString& error);
-    bool applySetting(const QString& name, const QString& value);
+    void applySetting(const QString& name, const QString& value, QPushButton* button,
+                      std::function<void()> onApplied = std::function<void()>());
     // The listed round whose coordinator and slot are in the join fields, or -1.
     int listedRoundIndex() const;
     // Empty when a note can take the seat; otherwise why not, for the user.

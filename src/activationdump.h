@@ -15,6 +15,7 @@
 #include "dag.h"
 #include "finality.h"
 #include "namecoin.h"
+#include "dagknight_shadow.h"
 #include "version.h"
 
 #include <sstream>
@@ -219,6 +220,26 @@ inline std::string GetActivationLadderJSON()
     // signatures active everywhere disables this gate.
     { "FORK_HEIGHT_IDNS_RESET", "GetForkHeightIDNSReset", "src/main.h",
       &GetForkHeightIDNSReset, true, NULL, NULL, NULL, false, NULL, "activates_at", "disabled_when_zero", NULL },
+    { "FORK_HEIGHT_CN_PAYEE", "GetForkHeightCNPayee", "src/main.h",
+      &GetForkHeightCNPayee, false,
+      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
+      NULL, false, "-regtestcnpayee", "activates_at", NULL, NULL },
+    { "FORK_HEIGHT_PRIVATE_FINALITY", "GetForkHeightPrivateFinality", "src/main.h",
+      &GetForkHeightPrivateFinality, false,
+      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
+      NULL, false, "-regtestprivatefinality", "activates_at", NULL, NULL },
+    { "FORK_HEIGHT_DAG_WORK", "GetForkHeightDAGWork", "src/main.h",
+      &GetForkHeightDAGWork, false,
+      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
+      NULL, false, "-regtestdagwork", "activates_at", NULL, NULL },
+    { "IDNS_COMMIT_HEIGHT", "GetForkHeightIDNSCommit", "src/namecoin.h",
+      &GetForkHeightIDNSCommit, false,
+      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
+      NULL, false, "-regtestidnscommit", "activates_at", NULL, NULL },
+    { "DAGKNIGHT_CONSENSUS_HEIGHT", "GetDAGKnightConsensusHeight", "src/dagknight_shadow.h",
+      &GetDAGKnightConsensusHeight, false,
+      &PRIVACY_VNEXT_HEIGHT_UNSET, "PRIVACY_VNEXT_HEIGHT_UNSET",
+      NULL, false, "-regtestdagknightconsensus", "activates_at", NULL, NULL },
     // The one height gate outside the FORK_HEIGHT_ family; predates the ladder
     // and does not move with the shift.
     { "RELEASE_HEIGHT", "GetIDNSReleaseHeight", "src/namecoin.h",
@@ -335,6 +356,11 @@ inline std::string GetActivationLadderJSON()
     ss << "    \"nRegtestMergesetHeight\": " << nRegtestMergesetHeight << ",\n";
     ss << "    \"nRegtestMigrationHeight\": " << nRegtestMigrationHeight << ",\n";
     ss << "    \"nRegtestMsTimestampHeight\": " << nRegtestMsTimestampHeight << ",\n";
+    ss << "    \"nRegtestCNPayeeHeight\": " << nRegtestCNPayeeHeight << ",\n";
+    ss << "    \"nRegtestPrivateFinalityHeight\": " << nRegtestPrivateFinalityHeight << ",\n";
+    ss << "    \"nRegtestDAGWorkHeight\": " << nRegtestDAGWorkHeight << ",\n";
+    ss << "    \"nRegtestIDNSCommitHeight\": " << nRegtestIDNSCommitHeight << ",\n";
+    ss << "    \"nRegtestDAGKnightConsensusHeight\": " << nRegtestDAGKnightConsensusHeight << ",\n";
     ss << "    \"fRegtestShieldedVNextRehearsal\": " << ActivationJsonBool(fRegtestShieldedVNextRehearsal) << ",\n";
     ss << "    \"fRegtestHoldPrivacyVNextLeafIndex\": " << ActivationJsonBool(fRegtestHoldPrivacyVNextLeafIndex) << ",\n";
     ss << "    \"nTargetSpacing\": " << nTargetSpacing << "\n";

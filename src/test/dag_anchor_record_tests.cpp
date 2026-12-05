@@ -402,6 +402,49 @@ BOOST_AUTO_TEST_CASE(restart_across_the_fork_restores_arrival_trust)
     BOOST_CHECK(next->nChainTrust == tip->nChainTrust + next->GetDAGBlockWork());
 }
 
+// Below the work fork a reload restores the arrival blue score, not the pprev-only sum.
+BOOST_AUTO_TEST_CASE(restart_before_the_work_fork_restores_arrival_trust)
+{
+    Dag dag;
+    CBlockIndex* base = dag.Add(std::vector<uint256>());
+    CBlockIndex* tip = dag.Chain(base, 2);
+    nRegtestMergesetHeight = tip->nHeight + 1;
+    std::vector<CBlockIndex*> v = dag.Burst(tip, 4);
+    tip = dag.Chain(tip, 2);
+    tip = dag.MergeBurst(tip, v, 4);
+    dag.Chain(tip, 3);
+    tip = dag.Chain(tip, 4);
+    BOOST_REQUIRE(!IsDAGWorkActiveAtHeight(tip->nHeight));
+
+    std::vector<uint256> vArrival;
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+        vArrival.push_back(dag.vBlocks[i]->nChainTrust);
+    uint256 nLinear = 0;
+    for (CBlockIndex* p = tip; p; p = p->pprev)
+        nLinear = nLinear + p->GetBlockTrust();
+    BOOST_CHECK(nLinear < tip->nChainTrust);
+
+    g_dagManager.TestClearAnchorCaches();
+    std::vector<std::pair<int, size_t> > vByHeight;
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+        vByHeight.push_back(std::make_pair(dag.vBlocks[i]->nHeight, i));
+    std::sort(vByHeight.begin(), vByHeight.end());
+    for (size_t k = 0; k < vByHeight.size(); k++)
+        dag.vBlocks[vByHeight[k].second]->nChainTrust =
+            GetIndexOnlyChainTrust(dag.vBlocks[vByHeight[k].second]);
+    for (size_t k = 0; k < vByHeight.size(); k++)
+    {
+        CBlockIndex* p = dag.vBlocks[vByHeight[k].second];
+        p->nChainTrust = GetLoadedChainTrust(p);
+    }
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+        BOOST_CHECK_MESSAGE(dag.vBlocks[i]->nChainTrust == vArrival[i],
+                            "block " << i << " loads to a different trust");
+    g_dagManager.RebuildDAGOrder();
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+        BOOST_CHECK(dag.vBlocks[i]->nChainTrust == vArrival[i]);
+}
+
 // A restart inside the walk window after DAGKNIGHT reloads every record the fork choice
 // reads, including pre-fork ancestors whose records were built after their links were written.
 static void RestartAfterActivation(int nOffset, bool fDropPreFork)

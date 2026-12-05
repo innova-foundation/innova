@@ -394,6 +394,46 @@ BOOST_AUTO_TEST_CASE(epoch_records_leave_as_the_chain_built_them)
     CheckEpochRecordsAreTheChains("on exit");
 }
 
+// A heavier candidate that fails transiently leaves the next one eligible.
+BOOST_AUTO_TEST_CASE(a_transient_failure_falls_through_to_a_lighter_candidate)
+{
+    BOOST_REQUIRE(fRegTest);
+    g_anchors.Restore();
+    KeepEpochClearFor(20);
+    CBlockIndex* pFork = BestIndex();
+    MineTo(pFork->nHeight + 3);
+    CBlockIndex* pTipA = BestIndex();
+    CBlockIndex* pA1 = AncestorAt(pTipA, pFork->nHeight + 1);
+    BOOST_REQUIRE(Invalidate(pA1));
+    BOOST_REQUIRE(BestIndex() == pFork);
+    MineTo(pFork->nHeight + 5);
+    CBlockIndex* pB5 = BestIndex();
+    CBlockIndex* pB4 = pB5->pprev;
+    CBlockIndex* pB1 = AncestorAt(pB5, pFork->nHeight + 1);
+    BOOST_REQUIRE(pB1 != pA1);
+    BOOST_REQUIRE(Invalidate(pB1));
+    BOOST_REQUIRE(Reconsider(pA1));
+    BOOST_REQUIRE(BestIndex() == pTipA);
+
+    // B5's body cannot be read: the heaviest candidate fails without a verdict.
+    const unsigned int nSavedFile = pB5->nFile, nSavedPos = pB5->nBlockPos;
+    {
+        LOCK(cs_main);
+        pB5->nFile = pTipA->nFile;
+        pB5->nBlockPos = pTipA->nBlockPos;
+    }
+    BOOST_CHECK(Reconsider(pB1));
+    BOOST_CHECK_MESSAGE(BestIndex() == pB4, "reselection stopped at the failed heavier candidate");
+    BOOST_CHECK(!pB5->IsInvalid());
+    {
+        LOCK(cs_main);
+        pB5->nFile = nSavedFile;
+        pB5->nBlockPos = nSavedPos;
+    }
+    ReselectTip();
+    BOOST_CHECK(BestIndex() == pB5);
+}
+
 BOOST_AUTO_TEST_CASE(startup_body_repair_preserves_the_finalized_anchor)
 {
     LOCK(cs_main);

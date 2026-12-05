@@ -12,6 +12,9 @@
 #include "coincontrol.h"
 #include <limits>
 
+// Registrations relayed by this process; guarded by cs_wallet.
+static std::set<uint256> setCNRegistrationRelayed;
+
 static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key,
                                     const CPubKey& pubkey, std::string& reason,
                                     bool* pfConfirmed = NULL)
@@ -53,12 +56,16 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
     }
     if (pendingTx && pendingPubkey == pubkey)
     {
-        if (!mempool.exists(pendingTx->GetHash()))
+        // A restart reloads the mempool from the wallet without relaying it.
+        const uint256 hash = pendingTx->GetHash();
+        if (!mempool.exists(hash))
         {
             if (!pendingTx->AcceptWalletTransaction(db))
             { reason = "Pending CN registration could not be rebroadcast; check its fee inputs or abandon it before retrying"; return false; }
-            pendingTx->RelayWalletTransaction(db);
+            setCNRegistrationRelayed.erase(hash);
         }
+        if (setCNRegistrationRelayed.insert(hash).second)
+            pendingTx->RelayWalletTransaction(db);
         return true;
     }
     // Only a new registration needs the full unlock.
@@ -111,6 +118,7 @@ static bool BroadcastCNRegistration(const COutPoint& collateral, const CKey& key
     }
     if (!pwalletMain->CommitTransaction(transaction, reserve))
     { reason = "CN registration broadcast failed"; return false; }
+    setCNRegistrationRelayed.insert(transaction.GetHash());
     return true;
 }
 

@@ -805,8 +805,8 @@ BOOST_AUTO_TEST_CASE(both_reorg_sites_still_route_through_the_shared_guard)
     BOOST_CHECK_EQUAL(CountOccurrences(strMain, "nForkHeight < nFinal"), 0u);
 
     // Selection sites read the verdict through BestChainSwitchVerdict, which must stay
-    // persistence-free.
-    BOOST_CHECK_EQUAL(CountOccurrences(strMain, "BestChainSwitchVerdict("), 5u);
+    // persistence-free. The held-tip retry pre-check reads it too.
+    BOOST_CHECK_EQUAL(CountOccurrences(strMain, "BestChainSwitchVerdict("), 6u);
     const size_t nSwitch = strMain.find("ReorgFinalityVerdict BestChainSwitchVerdict(");
     BOOST_REQUIRE(nSwitch != std::string::npos);
     const size_t nSwitchEnd = strMain.find("\n}\n", nSwitch);

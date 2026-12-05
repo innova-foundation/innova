@@ -269,7 +269,7 @@ BOOST_AUTO_TEST_CASE(record_round_trip_and_tag)
         r.key[i] = i;
         r.sha256[i] = 255 - i;
     }
-    r.size = 123456789;
+    r.size = 12345678;
     r.mime = "image/png";
     r.name = "holiday photo.png";
     const std::string t = IpfsAttachEncode(r);
@@ -290,6 +290,14 @@ BOOST_AUTO_TEST_CASE(record_round_trip_and_tag)
     r.cid = "bafk1";
     r.name = "../../evil";
     BOOST_CHECK(!IpfsAttachDecode(IpfsAttachEncode(r), d));
+    r.name = "a.bin";
+    BOOST_CHECK(IpfsAttachDecode(IpfsAttachEncode(r), d));
+    r.size = IpfsMaxFileBytes() + 1;
+    BOOST_CHECK(!IpfsAttachDecode(IpfsAttachEncode(r), d));
+    r.size = ~0ULL;
+    BOOST_CHECK(!IpfsAttachDecode(IpfsAttachEncode(r), d));
+    BOOST_CHECK_EQUAL(IpfsAttachCipherSize(~0ULL, "a", "b"), ~0ULL);
+    BOOST_CHECK_EQUAL(IpfsAttachCipherSize(~0ULL - 1000, "a", "b"), ~0ULL);
 
     BOOST_CHECK_EQUAL(IpfsAttachCleanName("/home/u/a/b.txt"), "b.txt");
     BOOST_CHECK_EQUAL(IpfsAttachCleanName("C:\\x\\.hidden"), "hidden");

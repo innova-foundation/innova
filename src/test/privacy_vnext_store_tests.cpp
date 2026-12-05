@@ -220,6 +220,32 @@ BOOST_AUTO_TEST_CASE(growing_a_store_that_lags_the_frontier_fails_closed)
     BOOST_CHECK_EQUAL(nStored, 0U);
 }
 
+// A grow inside a batch the caller holds commits or drops with that batch.
+BOOST_AUTO_TEST_CASE(a_grow_in_a_caller_batch_is_dropped_with_it)
+{
+    CTxDB txdb("r+");
+    std::string strError;
+
+    std::vector<PrivacyVNextOutputLeaf> vLeaves;
+    for (uint64_t i = 0; i < 12; ++i)
+        vLeaves.push_back(StoreTestLeaf(6000 + i));
+
+    std::vector<unsigned char> state = EmptyVNextTreeState();
+    ResetStore(txdb, state);
+    BOOST_REQUIRE(txdb.TxnBegin());
+    BOOST_REQUIRE_MESSAGE(
+        GrowPrivacyVNextTreeStore(txdb, vLeaves, state, strError), strError);
+    uint64_t nStored = 0;
+    BOOST_REQUIRE(ReadPrivacyVNextTreeStoreSize(txdb, nStored));
+    BOOST_CHECK_EQUAL(nStored, 12U);
+    txdb.TxnAbort();
+
+    BOOST_REQUIRE(ReadPrivacyVNextTreeStoreSize(txdb, nStored));
+    BOOST_CHECK_EQUAL(nStored, 0U);
+    std::vector<unsigned char> vchLeaf;
+    BOOST_CHECK(!txdb.ReadPrivacyVNextTreeLeaf(0, vchLeaf));
+}
+
 // Trimming lowers the recorded size before erasing, so an interrupted trim can never leave
 // the store claiming leaves it no longer holds.
 BOOST_AUTO_TEST_CASE(a_trim_never_claims_more_than_it_holds)

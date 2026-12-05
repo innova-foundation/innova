@@ -686,32 +686,39 @@ void NullSendMixWidget::refreshSettings()
     });
 }
 
-bool NullSendMixWidget::applySetting(const QString& name, const QString& value)
+void NullSendMixWidget::applySetting(const QString& name, const QString& value,
+                                     QPushButton* button, std::function<void()> onApplied)
 {
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("mixsetsetting", QStringList() << name << value, result, error))
-    {
-        report(tr("mixsetsetting %1 failed").arg(name), error);
-        QMessageBox::warning(this, tr("Mix settings"), error);
-        return false;
-    }
-    report(tr("mixsetsetting %1").arg(name), result);
-    fSettingsLoaded = false;
-    refreshSettings();
-    onRefreshStatus();
-    return true;
+    button->setEnabled(false);
+    QPointer<QPushButton> pButton(button);
+    Iv5Rpc::CallAsync(this, "mixsetsetting", QStringList() << name << value,
+        [this, name, pButton, onApplied](const Iv5Rpc::CallReply& r) {
+            if (pButton)
+                pButton->setEnabled(true);
+            if (!r.fOk)
+            {
+                report(tr("mixsetsetting %1 failed").arg(name), r.error);
+                QMessageBox::warning(this, tr("Mix settings"), r.error);
+                return;
+            }
+            report(tr("mixsetsetting %1").arg(name), r.result);
+            fSettingsLoaded = false;
+            refreshSettings();
+            onRefreshStatus();
+            if (onApplied)
+                onApplied();
+        });
 }
 
 void NullSendMixWidget::onApplyDirectories()
 {
-    applySetting("mixdir", directoriesEdit->text().trimmed());
+    applySetting("mixdir", directoriesEdit->text().trimmed(), applyDirectoriesButton);
 }
 
 void NullSendMixWidget::onApplyProxy()
 {
-    if (applySetting("mixproxy", proxyEdit->text().trimmed()))
-        onCheckProxy();
+    applySetting("mixproxy", proxyEdit->text().trimmed(), applyProxyButton,
+                 [this]() { onCheckProxy(); });
 }
 
 void NullSendMixWidget::onCheckProxy()
@@ -890,14 +897,21 @@ void NullSendMixWidget::onCancelSeat()
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
         QMessageBox::Yes)
         return;
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("mixcancel", QStringList() << id, result, error))
-    {
-        if (!error.contains("force"))
+    cancelSeatButton->setEnabled(false);
+    Iv5Rpc::CallAsync(this, "mixcancel", QStringList() << id, [this, id](const Iv5Rpc::CallReply& r) {
+        if (r.fOk)
         {
-            report(tr("mixcancel %1 refused").arg(id), error);
-            QMessageBox::warning(this, tr("Cancel a seat"), error);
+            cancelSeatButton->setEnabled(true);
+            report(tr("mixcancel %1").arg(id), r.result);
+            onRefreshStatus();
+            onRefreshNotes();
+            return;
+        }
+        if (!r.error.contains("force"))
+        {
+            cancelSeatButton->setEnabled(true);
+            report(tr("mixcancel %1 refused").arg(id), r.error);
+            QMessageBox::warning(this, tr("Cancel a seat"), r.error);
             onRefreshStatus();
             return;
         }
@@ -908,27 +922,36 @@ void NullSendMixWidget::onCancelSeat()
                "seat in it.\n\nCancel anyway?"),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (reply != QMessageBox::Yes)
-            return;
-        if (!Iv5Rpc::Call("mixcancel", QStringList() << id << "true", result, error))
         {
-            report(tr("mixcancel %1 true refused").arg(id), error);
-            QMessageBox::warning(this, tr("Cancel a seat"), error);
-            onRefreshStatus();
+            cancelSeatButton->setEnabled(true);
             return;
         }
-    }
-    report(tr("mixcancel %1").arg(id), result);
-    onRefreshStatus();
-    onRefreshNotes();
+        Iv5Rpc::CallAsync(this, "mixcancel", QStringList() << id << "true",
+            [this, id](const Iv5Rpc::CallReply& r2) {
+                cancelSeatButton->setEnabled(true);
+                if (!r2.fOk)
+                {
+                    report(tr("mixcancel %1 true refused").arg(id), r2.error);
+                    QMessageBox::warning(this, tr("Cancel a seat"), r2.error);
+                    onRefreshStatus();
+                    return;
+                }
+                report(tr("mixcancel %1").arg(id), r2.result);
+                onRefreshStatus();
+                onRefreshNotes();
+            });
+    });
 }
 
 void NullSendMixWidget::onClearFinished()
 {
-    QString result;
-    QString error;
-    if (!Iv5Rpc::Call("mixclear", QStringList(), result, error))
-        report(tr("mixclear failed"), error);
-    else
-        report(tr("mixclear"), result);
-    onRefreshStatus();
+    clearFinishedButton->setEnabled(false);
+    Iv5Rpc::CallAsync(this, "mixclear", QStringList(), [this](const Iv5Rpc::CallReply& r) {
+        clearFinishedButton->setEnabled(true);
+        if (!r.fOk)
+            report(tr("mixclear failed"), r.error);
+        else
+            report(tr("mixclear"), r.result);
+        onRefreshStatus();
+    });
 }

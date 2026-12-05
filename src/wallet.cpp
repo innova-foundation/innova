@@ -2987,6 +2987,8 @@ void CWalletTx::RelayWalletTransaction(CTxDB& txdb, bool fForceRelay)
               !IsShieldedVNextConsensusReady())))
             return;
         uint256 hash = GetHash();
+        if (mapValue.count("privrelay"))
+            MarkPrivateRelayOrigin(hash);
         // Only what our mempool accepts: a conflicted spend would get us banned.
         if (!txdb.ContainsTx(hash) && mempool.exists(hash))
         {
@@ -13273,6 +13275,13 @@ bool CWallet::BuildPrivacyVNextMixMaterial(CTxDB& txdb, const CMixRoundAnnouncem
         nSeats > iv5::MAX_NULLSEND_INPUTS)
     {
         strErrorOut = "a mix attempt needs a positive amount and a seat count a round can carry";
+        return false;
+    }
+
+    AssertLockHeld(cs_main);
+    if (!CatchUpPrivacyVNextTreeStore(250) || fPrivacyVNextTreeStoreStale)
+    {
+        strErrorOut = MIX_MATERIAL_TREE_CATCHING_UP;
         return false;
     }
 

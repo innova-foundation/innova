@@ -418,6 +418,7 @@ obj/test/idag_connect_rule_tests.o obj/test/iv5_privacy_coverage_tests.o \
     obj/test/finality_cert_precedence_tests.o \
     obj/test/dag_merge_set_bound_tests.o \
     obj/test/sync_notfound_recovery_tests.o \
+    obj/test/dagtips_solicit_tests.o \
     obj/test/v4_script_parity_tests.o \
     obj/test/note_vote_connect_tests.o \
     obj/test/note_vote_wallet_tests.o \

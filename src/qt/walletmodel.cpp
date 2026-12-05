@@ -433,7 +433,7 @@ bool WalletModel::validateAddress(const QString &address)
     return addressParsed.IsValid();
 }
 
-WalletModel::SendCoinsReturn WalletModel::prepareSend(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl, PendingSend& pending)
+WalletModel::SendCoinsReturn WalletModel::prepareSend(CWallet* wallet, const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl, PendingSend& pending)
 {
     qint64 total = 0;
     QSet<QString> setAddress;
@@ -656,7 +656,7 @@ WalletModel::SendCoinsReturn WalletModel::prepareSend(const QList<SendCoinsRecip
     return OK;
 }
 
-WalletModel::SendCoinsReturn WalletModel::commitSend(const QList<SendCoinsRecipient> &recipients, PendingSend& pending)
+WalletModel::SendCoinsReturn WalletModel::commitSend(CWallet* wallet, const QList<SendCoinsRecipient> &recipients, PendingSend& pending)
 {
     QString hex;
     {
@@ -710,11 +710,10 @@ void WalletModel::sendCoinsAsync(const QList<SendCoinsRecipient> &recipients, co
     if (coinControl)
         cc = std::make_shared<CCoinControl>(*coinControl);
     QPointer<WalletModel> self(this);
-    Iv5Rpc::RunLongAsync(this, [self, recipients, cc, pending]() -> SendCoinsReturn {
-        if (!self)
-            return Aborted;
-        return self->prepareSend(recipients, cc.get(), *pending);
-    }, [self, recipients, pending, done](SendCoinsReturn r) {
+    CWallet* pwallet = wallet;
+    Iv5Rpc::RunLongAsync(this, [pwallet, recipients, cc, pending]() -> SendCoinsReturn {
+        return prepareSend(pwallet, recipients, cc.get(), *pending);
+    }, [self, pwallet, recipients, pending, done](SendCoinsReturn r) {
         if (!self)
             return;
         if (r.status != OK)
@@ -728,10 +727,8 @@ void WalletModel::sendCoinsAsync(const QList<SendCoinsRecipient> &recipients, co
             done(Aborted);
             return;
         }
-        Iv5Rpc::RunLongAsync(self.data(), [self, recipients, pending]() -> SendCoinsReturn {
-            if (!self)
-                return TransactionCommitFailed;
-            return self->commitSend(recipients, *pending);
+        Iv5Rpc::RunLongAsync(self.data(), [pwallet, recipients, pending]() -> SendCoinsReturn {
+            return commitSend(pwallet, recipients, *pending);
         }, done);
     });
 }

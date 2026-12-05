@@ -740,7 +740,8 @@ void StakingPage::updateBalances()
         if (!fShutdown && pwalletMain)
         {
             if (mode == 1)
-                r.nShielded = pwalletMain->GetShieldedBalance();
+                r.nShielded = pwalletMain->GetPrivacyVNextBalance() +
+                              pwalletMain->GetPrivacyVNextUnconfirmedBalance();
             else if (mode == 2)
                 r.nCold = pwalletMain->GetColdStakingBalance();
         }
@@ -778,9 +779,9 @@ void StakingPage::applyBalances(int mode, qint64 nShieldedIn, qint64 nColdIn)
     {
         int64_t nShielded = nShieldedIn;
         int64_t nTransparent = model->getCachedSpendableBalance();
-        labelStakingBalance->setText(tr("Shielded Balance: %1")
+        labelStakingBalance->setText(tr("Private Balance (IV5): %1")
             .arg(BitcoinUnits::formatWithUnit(unit, nShielded)));
-        labelShieldedBalance->setText(tr("Shielded Balance: %1")
+        labelShieldedBalance->setText(tr("Private Balance (IV5): %1")
             .arg(BitcoinUnits::formatWithUnit(unit, nShielded)));
 
         // Shield button always enabled when transparent coins exist (ease of use)
@@ -990,22 +991,29 @@ void StakingPage::onDelegateClicked()
         WalletModel::UnlockContext ctx(model->requestUnlock());
         if (!ctx.isValid())
             return;
-        QString result, error;
+        std::shared_ptr<WalletModel::UnlockContext> unlock =
+            std::make_shared<WalletModel::UnlockContext>(ctx);
         QStringList args; args << stakerAddr << amountStr;
-        if (Iv5Rpc::Call("delegatestake", args, result, error))
-        {
+        btnDelegate->setEnabled(false);
+        btnDelegate->setText(tr("Delegating..."));
+        Iv5Rpc::CallLongAsync(this, "delegatestake", args, [this, unlock](const Iv5Rpc::CallReply& r) {
+            btnDelegate->setEnabled(true);
+            btnDelegate->setText(tr("Delegate Stake"));
+            if (!r.fOk)
+            {
+                QMessageBox::warning(this, tr("Delegate Stake"),
+                    tr("Delegation failed:\n\n%1").arg(r.error));
+                return;
+            }
             QString txid, owner;
-            Iv5Rpc::ReadField(result, "txid", txid);
-            Iv5Rpc::ReadField(result, "owner_address", owner);
+            Iv5Rpc::ReadField(r.result, "txid", txid);
+            Iv5Rpc::ReadField(r.result, "owner_address", owner);
             QMessageBox::information(this, tr("Delegate Stake"),
                 tr("Cold-staking delegation submitted.\n\nTransaction: %1\nOwner address: %2")
                     .arg(txid, owner));
             editDelegateAmount->clear();
             onRefreshDelegations();
-        }
-        else
-            QMessageBox::warning(this, tr("Delegate Stake"),
-                tr("Delegation failed:\n\n%1").arg(error));
+        });
     }
 }
 
@@ -1049,19 +1057,24 @@ void StakingPage::onRevokeDelegation()
     if (!ctx.isValid())
         return;
 
-    QString result, error;
-    if (!Iv5Rpc::Call("revokecoldstaking", QStringList() << txid << QString::number(vout),
-                      result, error))
-    {
-        QMessageBox::warning(this, tr("Revoke Delegation"),
-            tr("Revocation failed:\n\n%1").arg(error));
-        return;
-    }
-    QString revokeTxid;
-    Iv5Rpc::ReadField(result, "txid", revokeTxid);
-    QMessageBox::information(this, tr("Revoke Delegation"),
-        tr("Revocation submitted.\n\nTransaction: %1").arg(revokeTxid));
-    onRefreshDelegations();
+    std::shared_ptr<WalletModel::UnlockContext> unlock =
+        std::make_shared<WalletModel::UnlockContext>(ctx);
+    btnRevokeDelegation->setEnabled(false);
+    Iv5Rpc::CallLongAsync(this, "revokecoldstaking", QStringList() << txid << QString::number(vout),
+                          [this, unlock](const Iv5Rpc::CallReply& r) {
+        btnRevokeDelegation->setEnabled(true);
+        if (!r.fOk)
+        {
+            QMessageBox::warning(this, tr("Revoke Delegation"),
+                tr("Revocation failed:\n\n%1").arg(r.error));
+            return;
+        }
+        QString revokeTxid;
+        Iv5Rpc::ReadField(r.result, "txid", revokeTxid);
+        QMessageBox::information(this, tr("Revoke Delegation"),
+            tr("Revocation submitted.\n\nTransaction: %1").arg(revokeTxid));
+        onRefreshDelegations();
+    });
 }
 
 void StakingPage::onRefreshDelegations()

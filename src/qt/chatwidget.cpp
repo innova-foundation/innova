@@ -106,7 +106,6 @@ bool ChatWidget::isFileMessage(const QString& text)
     if (!text.startsWith("[file:") || !text.endsWith("]") || text.count(':') < 4)
         return false;
     QString cid, key, fname;
-    qint64 sz;
     // Quick inline validation
     QString inner = text.mid(6, text.length() - 7);
     int lastColon = inner.lastIndexOf(':');
@@ -959,7 +958,7 @@ void ChatWidget::setModel(MessageModel *msgModel, WalletModel *walletModel)
 
     // Check IPFS gateway connectivity on startup (async, caches result)
     QPointer<ChatWidget> self(this);
-    QtConcurrent::run([self]() {
+    (void)QtConcurrent::run([self]() {
         qint64 maxSize = checkIPFSGateway();
         QMetaObject::invokeMethod(qApp, [self, maxSize]() {
             if (!self) return;
@@ -1224,7 +1223,7 @@ void ChatWidget::onContactMenu(const QPoint& pos)
         QAction *aCopy = menu.addAction(tr("Copy group id"));
         menu.addSeparator();
         QAction *aLeave = g.fMember && !g.fRequest ? menu.addAction(tr("Leave group")) : 0;
-        QAction *aHide = menu.addAction(tr("Hide group"));
+        menu.addAction(tr("Hide group"));
         QAction *aBlock = g.myAddr != g.owner ? menu.addAction(tr("Block owner")) : 0;
         QAction *c = menu.exec(contactList->viewport()->mapToGlobal(pos));
         if (!c)
@@ -3298,7 +3297,7 @@ void ChatWidget::onFileDownloadClicked(const QString& cid, const QString& encKey
     // Capture by value for the worker thread
     QString capCid = cid, capKey = encKeyHex, capSavePath = savePath;
     QPointer<ChatWidget> self(this);
-    QtConcurrent::run([self, capCid, capKey, capSavePath]() {
+    (void)QtConcurrent::run([self, capCid, capKey, capSavePath]() {
         QByteArray decryptedData;
         QString err;
         bool ok = downloadAndDecryptFile(capCid, capKey, decryptedData, err);
