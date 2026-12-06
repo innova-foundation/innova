@@ -1969,6 +1969,13 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdb)
         CWalletTx& wtx = (*ret.first).second;
         wtx.BindWallet(this);
         bool fInsertedNew = ret.second;
+        if (wtx.IsCoinBase() && coinbaseKeyID != CKeyID())
+        {
+            const CScript scriptCoinbase = GetScriptForDestination(coinbaseKeyID);
+            BOOST_FOREACH(const CTxOut& out, wtx.vout)
+                if (out.scriptPubKey == scriptCoinbase)
+                    coinbaseKeyID = CKeyID();
+        }
         if (fInsertedNew)
         {
             wtx.nTimeReceived = GetAdjustedTime();
@@ -4349,6 +4356,15 @@ bool SumSendAmounts(const vector<pair<CScript, int64_t> >& vecSend, int64_t& nTo
     return true;
 }
 
+// A coin-control change address that one of the spent inputs pays to is replaced by a fresh key.
+bool ScriptMatchesAnyInput(const CScript& script, const set<pair<const CWalletTx*,unsigned int> >& setCoins)
+{
+    BOOST_FOREACH(const PAIRTYPE(const CWalletTx*,unsigned int)& coin, setCoins)
+        if (coin.first->vout[coin.second].scriptPubKey == script)
+            return true;
+    return false;
+}
+
 bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey, int64_t& nFeeRet, int32_t& nChangePos, const CCoinControl* coinControl, const CScript* scriptChangeOverride, std::string* strFailReason)
 {
     int64_t nValue = 0;
@@ -4471,7 +4487,8 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                     if (scriptChangeOverride && !scriptChangeOverride->empty())
                         scriptChange = *scriptChangeOverride;
                     // coin control: send change to custom address
-                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange) &&
+                             !ScriptMatchesAnyInput(GetScriptForDestination(coinControl->destChange), setCoins))
                         scriptChange.SetDestination(coinControl->destChange);
 
                     // no coin control: send change to newly generated address
@@ -4753,7 +4770,8 @@ bool CWallet::CreateTransactionInner(const vector<pair<CScript, CAmount> >& vecS
                     if (scriptChangeOverride && !scriptChangeOverride->empty())
                         scriptChange = *scriptChangeOverride;
                     // coin control: send change to custom address
-                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange) &&
+                             !ScriptMatchesAnyInput(GetScriptForDestination(coinControl->destChange), setCoins))
                         scriptChange = GetScriptForDestination(coinControl->destChange);
 
                     // no coin control: send change to newly generated address
@@ -7397,6 +7415,21 @@ bool CWallet::GetKeyFromPool(CPubKey& result, bool fAllowReuse)
         KeepKey(nIndex);
         result = keypool.vchPubKey;
     }
+    return true;
+}
+
+bool CWallet::GetCoinbaseKey(CKeyID& keyID)
+{
+    LOCK(cs_wallet);
+    if (coinbaseKeyID == CKeyID())
+    {
+        CPubKey pubkey;
+        if (!GetKeyFromPool(pubkey, false))
+            return false;
+        coinbaseKeyID = pubkey.GetID();
+        SetAddressBookName(coinbaseKeyID, "");
+    }
+    keyID = coinbaseKeyID;
     return true;
 }
 

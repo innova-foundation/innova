@@ -1193,6 +1193,9 @@ public:
     void KeepKey(int64_t nIndex);
     void ReturnKey(int64_t nIndex);
     bool GetKeyFromPool(CPubKey &key, bool fAllowReuse=true);
+    // Coinbase payout key: held across templates, replaced once a coinbase paying it reaches the wallet.
+    bool GetCoinbaseKey(CKeyID& keyID);
+    CKeyID coinbaseKeyID;
     int64_t GetOldestKeyPoolTime();
     void GetAllReserveKeys(std::set<CKeyID>& setAddress) const;
 
@@ -2270,5 +2273,7 @@ private:
 
 bool GetWalletFile(CWallet* pwallet, std::string &strWalletFileOut);
 void SendName(CScript scriptPubKey, CAmount nValue, CWalletTx& wtxNew, const CWalletTx &wtxNameIn, CAmount nFeeInput);
+
+bool ScriptMatchesAnyInput(const CScript& script, const std::set<std::pair<const CWalletTx*,unsigned int> >& setCoins);
 
 #endif

@@ -1303,4 +1303,55 @@ BOOST_AUTO_TEST_CASE(send_amount_total_stays_in_money_range)
     BOOST_CHECK(!SumSendAmounts(v, nTotal));
 }
 
+
+BOOST_AUTO_TEST_CASE(change_never_pays_an_input_script)
+{
+    CKey kIn, kOther;
+    kIn.MakeNewKey(true);
+    kOther.MakeNewKey(true);
+    CScript scriptIn = GetScriptForDestination(kIn.GetPubKey().GetID());
+    CScript scriptOther = GetScriptForDestination(kOther.GetPubKey().GetID());
+
+    CTransaction tx;
+    tx.vout.push_back(CTxOut(COIN, scriptOther));
+    tx.vout.push_back(CTxOut(COIN, scriptIn));
+    CWalletTx wtx(&wallet, tx);
+
+    std::set<std::pair<const CWalletTx*, unsigned int> > setCoins;
+    BOOST_CHECK(!ScriptMatchesAnyInput(scriptIn, setCoins));
+    setCoins.insert(std::make_pair(&wtx, 0u));
+    BOOST_CHECK(!ScriptMatchesAnyInput(scriptIn, setCoins));
+    BOOST_CHECK(ScriptMatchesAnyInput(scriptOther, setCoins));
+    setCoins.insert(std::make_pair(&wtx, 1u));
+    BOOST_CHECK(ScriptMatchesAnyInput(scriptIn, setCoins));
+}
+
+// Pins the transparent block-signature rule: vout[1] must carry the raw key.
+BOOST_AUTO_TEST_CASE(coinstake_block_signature_needs_pay_to_pubkey)
+{
+    CKey key;
+    key.MakeNewKey(true);
+    CBlock block;
+    CTransaction coinbase;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vout.resize(1);
+    coinbase.vout[0].SetEmpty();
+    CTransaction coinstake;
+    coinstake.vin.push_back(CTxIn(uint256(1), 0));
+    coinstake.vout.resize(1);
+    coinstake.vout[0].SetEmpty();
+    coinstake.vout.push_back(CTxOut(COIN, CScript() << key.GetPubKey() << OP_CHECKSIG));
+    block.vtx.push_back(coinbase);
+    block.vtx.push_back(coinstake);
+    BOOST_REQUIRE(block.IsProofOfStake());
+    BOOST_REQUIRE(key.Sign(block.GetHash(), block.vchBlockSig));
+    BOOST_CHECK(block.CheckBlockSignature());
+
+    block.vtx[1].vout[1].scriptPubKey = GetScriptForDestination(key.GetPubKey().GetID());
+    block.vchBlockSig.clear();
+    BOOST_REQUIRE(key.Sign(block.GetHash(), block.vchBlockSig));
+    BOOST_CHECK(!block.CheckBlockSignature());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
