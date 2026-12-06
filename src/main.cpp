@@ -3753,6 +3753,230 @@ void ThreadPrivacyVNextBackgroundVerify(void* parg)
     }
 }
 
+bool CPoolAuditPool::Matches() const
+{
+    if (!fHaveRecord)
+        return !fActive && tally.nBalance == 0;
+    return nRecorded == tally.nBalance;
+}
+
+bool ApplyPoolAuditDelta(CPoolAuditTally& tally, int64_t nDelta, std::string& strError)
+{
+    if (nDelta == std::numeric_limits<int64_t>::min() ||
+        (nDelta < 0 && tally.nBalance < -nDelta) ||
+        (nDelta > 0 && tally.nBalance > MAX_MONEY - nDelta))
+    {
+        strError = strprintf("pool delta %" PRId64 " out of range at balance %" PRId64,
+                             nDelta, tally.nBalance);
+        return false;
+    }
+    tally.nBalance += nDelta;
+    if (nDelta > 0)
+        tally.nDeposits += nDelta;
+    else
+        tally.nReleases -= nDelta;
+    return true;
+}
+
+bool AccumulateShieldedPoolAudit(const std::vector<CTransaction>& vtx,
+                                 CPoolAuditTally& tally, std::string& strError)
+{
+    for (const CTransaction& tx : vtx)
+    {
+        if (!tx.IsShielded())
+            continue;
+        if (tx.nValueBalance == std::numeric_limits<int64_t>::min() ||
+            !ApplyPoolAuditDelta(tally, -tx.nValueBalance, strError))
+        {
+            strError = strprintf("shielded tx %s: %s",
+                                 tx.GetHash().ToString().substr(0, 10).c_str(),
+                                 strError.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AccumulatePrivacyVNextPoolAudit(const std::vector<const CTransaction*>& vtx,
+                                     CPoolAuditTally& tally, std::string& strError)
+{
+    for (const CTransaction* ptx : vtx)
+    {
+        if (!ptx->IsPrivacyVNext())
+            continue;
+        PrivacyVNextStateEffects effects;
+        const PrivacyVNextPayloadValidation validation =
+            ExtractPrivacyVNextConnectedPayloadEffects(
+                static_cast<uint32_t>(ptx->nVersion), ptx->privacyVNext.vchPayload, effects);
+        int64_t nDelta = 0;
+        if (!validation.IsValid())
+            strError = "payload does not decode: " + validation.strError;
+        if (!validation.IsValid() ||
+            !GetPrivacyVNextPoolDelta(effects, nDelta, strError) ||
+            !ApplyPoolAuditDelta(tally, nDelta, strError))
+        {
+            strError = strprintf("IV5 tx %s: %s",
+                                 ptx->GetHash().ToString().substr(0, 10).c_str(),
+                                 strError.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RunPoolAudit(CPoolAuditResult& result, std::string& strError)
+{
+    result = CPoolAuditResult();
+    std::vector<CBlockIndex*> vChain;
+    {
+        LOCK(cs_main);
+        if (pindexBest == NULL)
+        {
+            strError = "no chain";
+            return false;
+        }
+        result.nHeight = pindexBest->nHeight;
+        result.hashTip = pindexBest->GetBlockHash();
+        result.shielded.fActive = result.nHeight >= FORK_HEIGHT_SHIELDED;
+        result.vnext.fActive = IsBoundaryBActiveAtHeight(result.nHeight);
+
+        CTxDB txdb("r");
+        int64_t nValue = 0;
+        if (txdb.ReadShieldedPoolValue(nValue))
+        {
+            result.shielded.fHaveRecord = true;
+            result.shielded.nRecorded = nValue;
+        }
+        const TxDBReadStatus status = txdb.ReadPrivacyVNextPoolValueStatus(nValue);
+        if (status == TXDB_READ_ERROR)
+        {
+            strError = "IV5 pool balance record is corrupt";
+            return false;
+        }
+        if (status == TXDB_READ_FOUND)
+        {
+            result.vnext.fHaveRecord = true;
+            result.vnext.nRecorded = nValue;
+        }
+
+        const int nStart = std::min(FORK_HEIGHT_SHIELDED, FORK_HEIGHT_BOUNDARY_B);
+        for (CBlockIndex* p = pindexBest; p && p->nHeight >= nStart; p = p->pprev)
+            vChain.push_back(p);
+    }
+    std::reverse(vChain.begin(), vChain.end());
+
+    for (CBlockIndex* pindex : vChain)
+    {
+        if (fShutdown)
+        {
+            strError = "shutdown";
+            return false;
+        }
+        const bool fShielded = pindex->nHeight >= FORK_HEIGHT_SHIELDED;
+        const bool fVNext = IsBoundaryBActiveAtHeight(pindex->nHeight);
+        if (!fShielded && !fVNext)
+            continue;
+
+        CBlock block;
+        if (!block.ReadFromDisk(pindex, true))
+        {
+            strError = strprintf("block %d unreadable", pindex->nHeight);
+            return false;
+        }
+        CTxDB txdb("r");
+        std::set<uint256> setSkipped;
+        if (pindex->nHeight >= FORK_HEIGHT_DAG)
+        {
+            std::string strActiveSetError;
+            if (txdb.ReadDAGSkippedTxsStatus(block, setSkipped, strActiveSetError) !=
+                TXDB_READ_FOUND)
+            {
+                strError = strprintf("DAG active set unavailable at height %d", pindex->nHeight);
+                return false;
+            }
+        }
+        const CBlock activeBlock = GetDAGActiveBlock(block, setSkipped);
+
+        if (fShielded && !AccumulateShieldedPoolAudit(activeBlock.vtx, result.shielded.tally, strError))
+        {
+            strError = strprintf("height %d: %s", pindex->nHeight, strError.c_str());
+            return false;
+        }
+        if (fVNext)
+        {
+            std::vector<CTransaction> vMerged;
+            if (IsMergesetActiveAtHeight(pindex->nHeight))
+            {
+                CMergesetAcceptRecord rec;
+                if (!txdb.ReadMergesetAccept(pindex->GetBlockHash(), rec) ||
+                    !ReadMergesetAcceptedTxs(rec, vMerged))
+                {
+                    strError = strprintf("merged transactions at height %d unavailable",
+                                         pindex->nHeight);
+                    return false;
+                }
+            }
+            // Connect order: coinbase, merged, own.
+            std::vector<const CTransaction*> vOrder;
+            for (size_t i = 0; i < activeBlock.vtx.size(); i++)
+            {
+                vOrder.push_back(&activeBlock.vtx[i]);
+                if (i == 0)
+                    for (const CTransaction& tx : vMerged)
+                        vOrder.push_back(&tx);
+            }
+            if (!AccumulatePrivacyVNextPoolAudit(vOrder, result.vnext.tally, strError))
+            {
+                strError = strprintf("height %d: %s", pindex->nHeight, strError.c_str());
+                return false;
+            }
+        }
+        ++result.nBlocksWalked;
+    }
+    return true;
+}
+
+static void LogPoolAuditPool(const char* pszName, const CPoolAuditPool& pool)
+{
+    printf("pool audit: %s recorded=%s recomputed=%s deposits=%s releases=%s %s\n", pszName,
+           pool.fHaveRecord ? FormatMoney(pool.nRecorded).c_str() : "none",
+           FormatMoney(pool.tally.nBalance).c_str(), FormatMoney(pool.tally.nDeposits).c_str(),
+           FormatMoney(pool.tally.nReleases).c_str(), pool.Matches() ? "ok" : "MISMATCH");
+}
+
+void ThreadPoolAudit(void* parg)
+{
+    (void)parg;
+    RenameThread("innova-poolaudit");
+    while (!fShutdown && (IsInitialBlockDownload() || IsBlockDataRepairPending()))
+        MilliSleep(5000);
+    for (int nAttempt = 0; nAttempt < 3 && !fShutdown; nAttempt++)
+    {
+        CPoolAuditResult result;
+        std::string strError;
+        if (!RunPoolAudit(result, strError))
+        {
+            if (fShutdown)
+                return;
+            // A reorg under the walk can remove what it reads; try again.
+            printf("pool audit: incomplete at height %d: %s\n", result.nHeight, strError.c_str());
+            MilliSleep(30000);
+            continue;
+        }
+        LogPoolAuditPool("shielded", result.shielded);
+        LogPoolAuditPool("iv5", result.vnext);
+        if (result.Matches())
+            printf("pool audit: ok at height %d (%d blocks)\n", result.nHeight, result.nBlocksWalked);
+        else
+        {
+            printf("pool audit: MISMATCH at height %d; -reindex rebuilds the pool records\n",
+                   result.nHeight);
+            strMiscWarning = _("Warning: shielded pool balance does not match the chain; see debug.log, -reindex recommended.");
+        }
+        return;
+    }
+}
+
 // The assume-valid gate: true only when the block is an ancestor of the configured hash
 // (never a height test). -assumevalid=<hash> overrides, -assumevalid=0 disables; unset
 // on testnet. Resolved once, except on regtest where tests move it.

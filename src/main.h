@@ -1852,6 +1852,49 @@ bool IsPrivacyVNextAssumeValidConfigured();
  *  derived from the same ancestry the gate uses, so nothing records which blocks were
  *  skipped; progress is one height. */
 void ThreadPrivacyVNextBackgroundVerify(void* parg);
+
+/** Pool value audit: the recorded legacy shielded and IV5 pool balances against a
+ *  recompute from every deposit and release on the active chain. Node-local. */
+struct CPoolAuditTally
+{
+    int64_t nBalance;
+    int64_t nDeposits;
+    int64_t nReleases;
+    CPoolAuditTally() : nBalance(0), nDeposits(0), nReleases(0) {}
+};
+
+struct CPoolAuditPool
+{
+    bool fActive;
+    bool fHaveRecord;
+    int64_t nRecorded;
+    CPoolAuditTally tally;
+    CPoolAuditPool() : fActive(false), fHaveRecord(false), nRecorded(0) {}
+    bool Matches() const;
+};
+
+struct CPoolAuditResult
+{
+    int nHeight;
+    uint256 hashTip;
+    int nBlocksWalked;
+    CPoolAuditPool shielded;
+    CPoolAuditPool vnext;
+    CPoolAuditResult() : nHeight(-1), nBlocksWalked(0) {}
+    bool Matches() const { return shielded.Matches() && vnext.Matches(); }
+};
+
+// Apply one delta (deposit > 0, release < 0) with the ConnectBlock range rules.
+bool ApplyPoolAuditDelta(CPoolAuditTally& tally, int64_t nDelta, std::string& strError);
+// Legacy shielded transactions: the pool takes -nValueBalance.
+bool AccumulateShieldedPoolAudit(const std::vector<CTransaction>& vtx,
+                                 CPoolAuditTally& tally, std::string& strError);
+// IV5 transactions in connect order.
+bool AccumulatePrivacyVNextPoolAudit(const std::vector<const CTransaction*>& vtx,
+                                     CPoolAuditTally& tally, std::string& strError);
+// Snapshots the tip and records under cs_main, then walks without it.
+bool RunPoolAudit(CPoolAuditResult& result, std::string& strError);
+void ThreadPoolAudit(void* parg);
 /** How long the background verification walk waits before its next pass: nothing when it
  *  found work and the tip stood still, the full interval otherwise. */
 int64_t PrivacyVNextVerifyPacingMs(bool fWorkRemained, bool fTipMoved, int64_t nSleepMs);

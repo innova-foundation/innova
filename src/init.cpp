@@ -896,6 +896,7 @@ std::string HelpMessage()
         "  -statedigestinterval=<n> " + _("Append a chain state digest every n blocks (default: 0, off)") + "\n" +
         "  -statedigestfile=<path> " + _("State digest output (default: <datadir>/statedigest.jsonl)") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 288, 0 = all)") + "\n" +
+        "  -poolaudit             " + _("Recompute the shielded pool balances from the chain in the background after startup (default: 1)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-1, default: 1)") + "\n" +
         "  -maxreorgdepth=<n>     " + _("Local maximum post-DAG reorganization depth outside sync (default: 1440, 0 disables)") + "\n" +
         "  -rebuildforwardlinks   " + _("Force a main-chain forward-link rebuild at startup (now automatic; retained for forcing)") + "\n" +
@@ -3721,6 +3722,8 @@ bool AppInit2()
     // Re-proves the payloads assume-valid skipped, so a node that synced fast does not
     // trust this binary's assertion forever.
     NewThread(ThreadPrivacyVNextBackgroundVerify, NULL);
+    if (GetBoolArg("-poolaudit", true))
+        NewThread(ThreadPoolAudit, NULL);
     fPrivacyVNextTreeStoreStale = true;
     NewThread(ThreadPrivacyVNextTreeStore, NULL);
     LoadFinalityVoteLaneHistory();
