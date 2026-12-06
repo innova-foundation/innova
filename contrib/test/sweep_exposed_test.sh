@@ -72,6 +72,7 @@ ex={(e['address'],e['exposure']) for e in d['exposed']}
 assert d['dryrun'] is True
 assert ('$A','p2pkh-spent') in ex, ex
 assert ('$C','p2pk') in ex, ex
+assert any(e['txid']=='$PTX' and e['exposure']=='p2pk' for e in d['exposed']), d['exposed']
 assert not any(a=='$B' for a,_ in ex), ex
 assert not any(a=='$D1' for a,_ in ex), ex
 " || fail "dryrun classification"
@@ -95,6 +96,20 @@ done
 for a in $ADDRS; do
     rpc validateaddress "$a" | js 'assert d["ismine"]' || fail "$a not ours"
 done
+PVOUT=$(rpc getrawtransaction "$PTX" 1 | js 'print([o["n"] for o in d["vout"] if o["scriptPubKey"]["type"]=="pubkey"][0])')
+[ -n "$PVOUT" ] || fail "P2PK output not found in $PTX"
+for t in $TXS; do rpc getrawtransaction "$t" 1; done | python3 -c "
+import json,sys
+dec=json.JSONDecoder(); s=sys.stdin.read(); i=0; ins=set()
+while i<len(s):
+    s2=s[i:].lstrip()
+    if not s2: break
+    o,n=dec.raw_decode(s2); i=len(s)-len(s2)+n
+    ins|={(v['txid'],v['vout']) for v in o['vin']}
+assert ('$PTX',$PVOUT) in ins, ins
+" || fail "P2PK output $PTX:$PVOUT not swept"
+rpc gettxout "$PTX" "$PVOUT" | grep -q '"value"' && fail "P2PK output still unspent"
+echo "P2PK output $PTX:$PVOUT swept"
 AFTER=$(rpc sweepexposed)
 echo "$AFTER" | js "
 assert d['count']==0, d['exposed']

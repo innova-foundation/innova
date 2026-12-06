@@ -7,7 +7,9 @@
 #include "key.h"
 #include "script.h"
 
+#include <functional>
 #include <set>
+#include <string>
 #include <vector>
 
 class CTransaction;
@@ -29,7 +31,14 @@ void CollectScriptSigKeys(const CScript& scriptSig, std::set<CKeyID>& setOut);
 
 SweepExposure ClassifyExposure(const CScript& scriptPubKey, const std::set<CKeyID>& setPublished);
 
+// Inserts the key IDs of both the compressed and uncompressed forms of pk.
+void AddPublishedKey(const CPubKey& pk, std::set<CKeyID>& setOut);
+
 // Splits n inputs into consecutive batches of at most nMaxInputs.
 std::vector<std::vector<size_t> > PlanSweepBatches(size_t n, size_t nMaxInputs);
+
+// Runs fnBatch for batches 0..nBatches-1 and stops at the first that throws.
+// Returns the number that completed; on a failure strError/nCode carry its message and RPC code (0 if none).
+size_t RunSweepBatches(size_t nBatches, const std::function<void(size_t)>& fnBatch, std::string& strError, int& nCode);
 
 #endif
