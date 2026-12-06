@@ -60,6 +60,7 @@ else
 #define BUILD_DIRTY 0"
 fi
 
+mkdir -p "$(dirname "$FILE")"
 TMPFILE="$FILE.tmp.$$"
 printf '%s\n' "$NEWINFO" >"$TMPFILE"
 if [ ! -f "$FILE" ] || ! cmp -s "$TMPFILE" "$FILE"; then
