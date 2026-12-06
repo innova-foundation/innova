@@ -3257,6 +3257,14 @@ bool AppInit2()
         printf(" rescan      %15" PRId64"ms\n", GetTimeMillis() - nStart);
     };
 
+    {
+        LOCK(pwalletMain->cs_wallet);
+        if (pwalletMain->nHDScanGapHeight >= 0)
+            InitWarning(strprintf(_("The wallet was locked during a rescan and may be missing "
+                "transparent outputs from height %d. Unlock it with walletpassphrase to rescan "
+                "from there, or run scanforalltxns while unlocked."), pwalletMain->nHDScanGapHeight));
+    }
+
     if (fRepairWalletLocator &&
         !pwalletMain->SetBestChainChecked(CBlockLocator(pindexBest)))
         return InitError("Wallet rescan completed but its best-block locator could not be persisted; check wallet storage and restart with -rescan.");

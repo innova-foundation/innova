@@ -398,6 +398,8 @@ public:
     bool WriteHDChainRecord(const CHDChainRecord& record);
     bool WriteCoinbaseKeys(const std::vector<CKeyID>& vRing, uint32_t nPos, const CKeyID& keyHD);
     bool ReadHDChainRecord(CHDChainRecord& recordOut);
+    bool WriteHDScanGap(int nHeight);
+    bool EraseHDScanGap();
 
     bool AdvancePrivacyVNextSeedIndex(
         const CPrivacyVNextSeedRecord& expected,

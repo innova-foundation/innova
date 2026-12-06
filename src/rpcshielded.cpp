@@ -454,7 +454,10 @@ Value z_importphrase(const Array& params, bool fHelp)
             "only if the original left a long run of addresses unused.\n"
             "\n"
             "Transparent keys are derived -transparentgaplimit past the highest one used;\n"
-            "restart with -rescan to find transparent funds, mined coinbases included.\n");
+            "run scanforalltxns 0 while unlocked to find transparent funds, mined coinbases\n"
+            "included. A -rescan restart of an encrypted wallet starts locked: it records a\n"
+            "transparent scan gap and rescans from it on the next unlock.\n"
+            "Re-running with the same phrase resumes an import that failed part way.\n");
 
     EnsureWalletIsUnlocked();
 
@@ -484,9 +487,15 @@ Value z_importphrase(const Array& params, bool fHelp)
     }
     const bool fRescan = params.size() > 2 ? params[2].get_bool() : true;
 
-    if (!pwalletMain->ImportPrivacyVNextSeed(seed, nAddressIndexHint, strError))
+    if (!pwalletMain->HoldsPrivacyVNextSeed(seed) &&
+        !pwalletMain->ImportPrivacyVNextSeed(seed, nAddressIndexHint, strError))
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
-    if (!pwalletMain->AdoptHDChainFromSeed(strError))
+    bool fHasChain;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        fHasChain = pwalletMain->hdChainRecord.IsPresent();
+    }
+    if (!fHasChain && !pwalletMain->AdoptHDChainFromSeed(strError))
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
     uint32_t nLookahead = 0;
     {
@@ -3193,6 +3202,11 @@ Value z_getshieldedinfo(const Array& params, bool fHelp)
                            pwalletMain->GetPrivacyVNextScanGapWalkHeight()));
         obj.push_back(Pair("privacy_vnext_scan_gap_close_error",
                            pwalletMain->GetPrivacyVNextScanGapCloseError()));
+        // Transparent rescan gap left by a locked rescan; -1 means none.
+        {
+            LOCK(pwalletMain->cs_wallet);
+            obj.push_back(Pair("transparent_scan_gap_height", pwalletMain->nHDScanGapHeight));
+        }
     }
     obj.push_back(Pair("privacy_vnext_max_inputs",
                        (int)vnextAbi.nMaxInputs));

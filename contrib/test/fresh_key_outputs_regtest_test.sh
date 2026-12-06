@@ -170,12 +170,24 @@ encrypt_and_restart || { fail "no restart after encrypting the fresh wallet"; ex
 IMP="$(rpc z_importphrase "$PHRASE" 0 false)"
 LOOK="$(echo "$IMP" | json 'd.get("transparent_lookahead",0)')"
 [ "${LOOK:-0}" -ge "$GAP" ] && pass "phrase import derives a look-ahead of $LOOK keys" || fail "import: $IMP"
+# Restart with -rescan: the wallet starts locked, so the look-ahead cannot extend.
+stop_node
+start_node -rescan || { fail "no restart with -rescan"; exit 1; }
+TGAP="$(rpc z_getshieldedinfo | json 'd.get("transparent_scan_gap_height",-1)')"
+NCB_LOCKED="$(echo $(coinbases) | wc -w | tr -d ' ')"
+[ "${TGAP:--1}" -ge 0 ] && pass "locked -rescan records a transparent scan gap at $TGAP ($NCB_LOCKED coinbases so far)" \
+    || fail "locked -rescan recorded no transparent scan gap ($TGAP, $NCB_LOCKED coinbases)"
 unlock
-rpc scanforalltxns 0 >/dev/null 2>&1
+for _ in $(seq 1 300); do
+    [ "$(rpc z_getshieldedinfo | json 'd.get("transparent_scan_gap_height",-1)')" = "-1" ] && break
+    sleep 1
+done
+TGAP="$(rpc z_getshieldedinfo | json 'd.get("transparent_scan_gap_height",-1)')"
+[ "$TGAP" = "-1" ] && pass "unlock rescans from the gap and closes it" || fail "gap still open after unlock ($TGAP)"
 CB_AFTER="$(coinbases)"; UTXO_AFTER="$(utxos)"; BAL_AFTER="$(rpc getbalance | tr -d '[:space:]')"
 NCB_AFTER="$(echo $CB_AFTER | wc -w | tr -d ' ')"
 [ "$NCB_BEFORE" -ge "$TARGET" ] && [ "$CB_AFTER" = "$CB_BEFORE" ] \
-    && pass "phrase restore finds every coinbase ($NCB_AFTER of $NCB_BEFORE, gap limit $GAP)" \
+    && pass "phrase restore finds every coinbase after unlock ($NCB_AFTER of $NCB_BEFORE, gap limit $GAP)" \
     || fail "phrase restore found $NCB_AFTER of $NCB_BEFORE coinbases"
 [ -n "$UTXO_BEFORE" ] && [ "$UTXO_AFTER" = "$UTXO_BEFORE" ] && [ "$BAL_AFTER" = "$BAL_BEFORE" ] \
     && pass "restored unspent set and balance match ($BAL_AFTER)" \

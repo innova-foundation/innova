@@ -1207,6 +1207,7 @@ public:
     CKeyID coinbaseHDKey;
     bool fCoinbaseRingChecked = false;
     bool fCoinbaseFallbackLogged = false;
+    bool fCoinbaseKeysDirty = false;
 
     // Transparent gap limit: derived external keys kept ahead of the highest used index so a
     // phrase restore and rescan find every key paid to.
@@ -1217,8 +1218,19 @@ public:
     std::set<CKeyID> setHDUsedSeen;
     bool fHDLookaheadLockedLogged = false;
     bool fHDScanActive = false;
+    bool fHDLookaheadShort = false;
+    // Lowest height a locked rescan may have missed transparent outputs from; -1 if none.
+    int nHDScanGapHeight = -1;
+    bool fHDScanGapCloseRequested = false;
+    int64_t nKeyPoolIndexHigh = 0;
+    bool MarkHDScanGap(int nHeight);
+    bool ClearHDScanGap();
+    bool HDScanGapClosePending();
+    bool CloseHDScanGap(std::string& strError);
+    bool HoldsPrivacyVNextSeed(const CKeyingMaterial& seed);
     void NoteHDKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta);
-    bool EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& strError);
+    bool EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& strError,
+                           uint32_t nMaxNew = 0);
     void MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb);
     unsigned int PruneUsedKeyPool();
     int64_t GetOldestKeyPoolTime();
