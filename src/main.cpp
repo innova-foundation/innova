@@ -3753,6 +3753,352 @@ void ThreadPrivacyVNextBackgroundVerify(void* parg)
     }
 }
 
+bool CPoolAuditPool::Matches() const
+{
+    if (tally.fOutOfRange)
+        return false;
+    if (!fHaveRecord)
+        return !fActive && tally.nBalance == 0;
+    return nRecorded == tally.nBalance;
+}
+
+bool ApplyPoolAuditDelta(CPoolAuditTally& tally, int64_t nDelta, std::string& strError)
+{
+    if (nDelta == std::numeric_limits<int64_t>::min() ||
+        (nDelta < 0 && tally.nBalance < -nDelta) ||
+        (nDelta > 0 && tally.nBalance > MAX_MONEY - nDelta))
+    {
+        strError = strprintf("pool delta %" PRId64 " out of range at balance %" PRId64,
+                             nDelta, tally.nBalance);
+        tally.fOutOfRange = true;
+        return false;
+    }
+    tally.nBalance += nDelta;
+    if (nDelta > 0)
+        tally.nDeposits += nDelta;
+    else
+        tally.nReleases -= nDelta;
+    return true;
+}
+
+bool AccumulateShieldedPoolAudit(const std::vector<CTransaction>& vtx,
+                                 CPoolAuditTally& tally, std::string& strError)
+{
+    for (const CTransaction& tx : vtx)
+    {
+        if (!tx.IsShielded())
+            continue;
+        if (tx.nValueBalance == std::numeric_limits<int64_t>::min())
+        {
+            tally.fOutOfRange = true;
+            strError = "value balance out of range";
+        }
+        if (tally.fOutOfRange || !ApplyPoolAuditDelta(tally, -tx.nValueBalance, strError))
+        {
+            strError = strprintf("shielded tx %s: %s",
+                                 tx.GetHash().ToString().substr(0, 10).c_str(),
+                                 strError.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AccumulatePrivacyVNextPoolAudit(const std::vector<const CTransaction*>& vtx,
+                                     CPoolAuditTally& tally, std::string& strError)
+{
+    for (const CTransaction* ptx : vtx)
+    {
+        if (!ptx->IsPrivacyVNext())
+            continue;
+        PrivacyVNextStateEffects effects;
+        const PrivacyVNextPayloadValidation validation =
+            ExtractPrivacyVNextConnectedPayloadEffects(
+                static_cast<uint32_t>(ptx->nVersion), ptx->privacyVNext.vchPayload, effects);
+        int64_t nDelta = 0;
+        if (!validation.IsValid())
+            strError = "payload does not decode: " + validation.strError;
+        if (!validation.IsValid() ||
+            !GetPrivacyVNextPoolDelta(effects, nDelta, strError) ||
+            !ApplyPoolAuditDelta(tally, nDelta, strError))
+        {
+            strError = strprintf("IV5 tx %s: %s",
+                                 ptx->GetHash().ToString().substr(0, 10).c_str(),
+                                 strError.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+// Recent main-chain disconnects as (sequence, hash), for walks that read hash-keyed records.
+static CCriticalSection cs_poolAuditDisconnects;
+static std::deque<std::pair<uint64_t, uint256> > dequePoolAuditDisconnects;
+static uint64_t nPoolAuditDisconnectSeq = 0;
+static const size_t POOL_AUDIT_DISCONNECT_KEEP = 4096;
+
+void NotePoolAuditDisconnect(const uint256& hash)
+{
+    LOCK(cs_poolAuditDisconnects);
+    dequePoolAuditDisconnects.push_back(std::make_pair(++nPoolAuditDisconnectSeq, hash));
+    if (dequePoolAuditDisconnects.size() > POOL_AUDIT_DISCONNECT_KEEP)
+        dequePoolAuditDisconnects.pop_front();
+}
+
+uint64_t GetMainChainDisconnectCount()
+{
+    LOCK(cs_poolAuditDisconnects);
+    return nPoolAuditDisconnectSeq;
+}
+
+// True when a block in the walked range was disconnected after nSeq and is connected again,
+// so its records may differ from what the walk read. Conservative if the log rolled over.
+static bool PoolAuditWalkDisturbed(uint64_t nSeq, int nFromHeight)
+{
+    std::vector<uint256> vHashes;
+    {
+        LOCK(cs_poolAuditDisconnects);
+        if (nPoolAuditDisconnectSeq == nSeq)
+            return false;
+        if (dequePoolAuditDisconnects.empty() || dequePoolAuditDisconnects.front().first > nSeq + 1)
+            return true;
+        for (const std::pair<uint64_t, uint256>& e : dequePoolAuditDisconnects)
+            if (e.first > nSeq)
+                vHashes.push_back(e.second);
+    }
+    LOCK(cs_main);
+    for (const uint256& hash : vHashes)
+    {
+        std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
+        if (mi == mapBlockIndex.end() || !mi->second)
+            continue;
+        const CBlockIndex* p = mi->second;
+        if (p->nHeight >= nFromHeight && (p == pindexBest || p->pnext))
+            return true;
+    }
+    return false;
+}
+
+static void PoolAuditFault(CPoolAuditPool& pool, int nHeight, const std::string& strError)
+{
+    pool.strFault = strprintf("height %d: %s", nHeight, strError.c_str());
+}
+
+bool RunPoolAudit(CPoolAuditResult& result, std::string& strError, bool fFull)
+{
+    result = CPoolAuditResult();
+    std::vector<CBlockIndex*> vChain;
+    const uint64_t nDisconnectsBefore = GetMainChainDisconnectCount();
+    {
+        LOCK(cs_main);
+        if (pindexBest == NULL)
+        {
+            strError = "no chain";
+            return false;
+        }
+        result.nHeight = pindexBest->nHeight;
+        result.hashTip = pindexBest->GetBlockHash();
+        result.shielded.fActive = result.nHeight >= FORK_HEIGHT_SHIELDED;
+        result.vnext.fActive = IsBoundaryBActiveAtHeight(result.nHeight);
+
+        CTxDB txdb("r");
+        int64_t nValue = 0;
+        if (txdb.ReadShieldedPoolValue(nValue))
+        {
+            result.shielded.fHaveRecord = true;
+            result.shielded.nRecorded = nValue;
+        }
+        const TxDBReadStatus status = txdb.ReadPrivacyVNextPoolValueStatus(nValue);
+        if (status == TXDB_READ_ERROR)
+        {
+            strError = "IV5 pool balance record is corrupt";
+            return false;
+        }
+        if (status == TXDB_READ_FOUND)
+        {
+            result.vnext.fHaveRecord = true;
+            result.vnext.nRecorded = nValue;
+            if (fRegTest)
+                result.vnext.nRecorded += GetArg("-poolaudittestoffset", 0);
+        }
+
+        int nStart = std::min(FORK_HEIGHT_SHIELDED, FORK_HEIGHT_BOUNDARY_B);
+        CPoolAuditCheckpoint cp;
+        if (!fFull && txdb.ReadPoolAuditCheckpoint(cp) && cp.nVersion == 1 &&
+            cp.nHeight <= result.nHeight)
+        {
+            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(cp.hashBlock);
+            CBlockIndex* pcp = mi == mapBlockIndex.end() ? NULL : mi->second;
+            if (pcp && pcp->nHeight == cp.nHeight && (pcp == pindexBest || pcp->pnext))
+            {
+                result.nResumedFrom = cp.nHeight;
+                result.shielded.tally.nBalance = cp.nShieldedBalance;
+                result.shielded.tally.nDeposits = cp.nShieldedDeposits;
+                result.shielded.tally.nReleases = cp.nShieldedReleases;
+                result.vnext.tally.nBalance = cp.nVNextBalance;
+                result.vnext.tally.nDeposits = cp.nVNextDeposits;
+                result.vnext.tally.nReleases = cp.nVNextReleases;
+                nStart = std::max(nStart, cp.nHeight + 1);
+            }
+        }
+        for (CBlockIndex* p = pindexBest; p && p->nHeight >= nStart; p = p->pprev)
+            vChain.push_back(p);
+    }
+    std::reverse(vChain.begin(), vChain.end());
+
+    for (CBlockIndex* pindex : vChain)
+    {
+        if (fShutdown)
+        {
+            strError = "shutdown";
+            return false;
+        }
+        const bool fShielded = pindex->nHeight >= FORK_HEIGHT_SHIELDED;
+        const bool fVNext = IsBoundaryBActiveAtHeight(pindex->nHeight);
+        if (!fShielded && !fVNext)
+            continue;
+
+        CBlock block;
+        if (!block.ReadFromDisk(pindex, true))
+        {
+            strError = strprintf("block %d unreadable", pindex->nHeight);
+            return false;
+        }
+        CTxDB txdb("r");
+        std::set<uint256> setSkipped;
+        if (pindex->nHeight >= FORK_HEIGHT_DAG)
+        {
+            std::string strActiveSetError;
+            if (txdb.ReadDAGSkippedTxsStatus(block, setSkipped, strActiveSetError) !=
+                TXDB_READ_FOUND)
+            {
+                strError = strprintf("DAG active set unavailable at height %d", pindex->nHeight);
+                return false;
+            }
+        }
+        const CBlock activeBlock = GetDAGActiveBlock(block, setSkipped);
+
+        if (fShielded && !AccumulateShieldedPoolAudit(activeBlock.vtx, result.shielded.tally, strError))
+        {
+            if (!result.shielded.tally.fOutOfRange)
+            {
+                strError = strprintf("height %d: %s", pindex->nHeight, strError.c_str());
+                return false;
+            }
+            PoolAuditFault(result.shielded, pindex->nHeight, strError);
+            break;
+        }
+        if (fVNext)
+        {
+            std::vector<CTransaction> vMerged;
+            if (IsMergesetActiveAtHeight(pindex->nHeight))
+            {
+                CMergesetAcceptRecord rec;
+                if (!txdb.ReadMergesetAccept(pindex->GetBlockHash(), rec) ||
+                    !ReadMergesetAcceptedTxsUnlocked(rec, vMerged))
+                {
+                    strError = strprintf("merged transactions at height %d unavailable",
+                                         pindex->nHeight);
+                    return false;
+                }
+            }
+            // Connect order: coinbase, merged, own.
+            std::vector<const CTransaction*> vOrder;
+            for (size_t i = 0; i < activeBlock.vtx.size(); i++)
+            {
+                vOrder.push_back(&activeBlock.vtx[i]);
+                if (i == 0)
+                    for (const CTransaction& tx : vMerged)
+                        vOrder.push_back(&tx);
+            }
+            if (!AccumulatePrivacyVNextPoolAudit(vOrder, result.vnext.tally, strError))
+            {
+                if (!result.vnext.tally.fOutOfRange)
+                {
+                    strError = strprintf("height %d: %s", pindex->nHeight, strError.c_str());
+                    return false;
+                }
+                PoolAuditFault(result.vnext, pindex->nHeight, strError);
+                break;
+            }
+        }
+        ++result.nBlocksWalked;
+    }
+
+    // Records are keyed by hash and outlive a disconnect; judge only an undisturbed walk.
+    if (PoolAuditWalkDisturbed(nDisconnectsBefore, vChain.empty() ? 0 : vChain.front()->nHeight))
+    {
+        strError = "chain reorganized during the walk";
+        return false;
+    }
+    strError.clear();
+    if (result.Matches())
+    {
+        CPoolAuditCheckpoint cp;
+        cp.nHeight = result.nHeight;
+        cp.hashBlock = result.hashTip;
+        cp.nShieldedBalance = result.shielded.tally.nBalance;
+        cp.nShieldedDeposits = result.shielded.tally.nDeposits;
+        cp.nShieldedReleases = result.shielded.tally.nReleases;
+        cp.nVNextBalance = result.vnext.tally.nBalance;
+        cp.nVNextDeposits = result.vnext.tally.nDeposits;
+        cp.nVNextReleases = result.vnext.tally.nReleases;
+        CTxDB txdb;
+        if (!txdb.WritePoolAuditCheckpoint(cp))
+            printf("pool audit: checkpoint write failed at height %d\n", cp.nHeight);
+    }
+    return true;
+}
+
+static void LogPoolAuditPool(const char* pszName, const CPoolAuditPool& pool)
+{
+    printf("pool audit: %s recorded=%s recomputed=%s deposits=%s releases=%s %s%s%s\n", pszName,
+           pool.fHaveRecord ? FormatMoney(pool.nRecorded).c_str() : "none",
+           FormatMoney(pool.tally.nBalance).c_str(), FormatMoney(pool.tally.nDeposits).c_str(),
+           FormatMoney(pool.tally.nReleases).c_str(), pool.Matches() ? "ok" : "MISMATCH",
+           pool.strFault.empty() ? "" : " ", pool.strFault.c_str());
+}
+
+void ThreadPoolAudit(void* parg)
+{
+    (void)parg;
+    RenameThread("innova-poolaudit");
+    while (!fShutdown && (IsInitialBlockDownload() || IsBlockDataRepairPending()))
+        MilliSleep(5000);
+    std::string strError;
+    for (int nAttempt = 0; nAttempt < 3 && !fShutdown; nAttempt++)
+    {
+        CPoolAuditResult result;
+        const int64_t nStartMs = GetTimeMillis();
+        if (!RunPoolAudit(result, strError))
+        {
+            if (fShutdown)
+                return;
+            printf("pool audit: incomplete at height %d: %s\n", result.nHeight, strError.c_str());
+            MilliSleep(30000);
+            continue;
+        }
+        LogPoolAuditPool("shielded", result.shielded);
+        LogPoolAuditPool("iv5", result.vnext);
+        if (result.Matches())
+            printf("pool audit: ok at height %d (%d blocks after %d, %" PRId64 " ms)\n",
+                   result.nHeight, result.nBlocksWalked, result.nResumedFrom,
+                   GetTimeMillis() - nStartMs);
+        else
+        {
+            printf("pool audit: MISMATCH at height %d; -reindex rebuilds the pool records\n",
+                   result.nHeight);
+            strMiscWarning = _("Warning: shielded pool balance does not match the chain; see debug.log, -reindex recommended.");
+        }
+        return;
+    }
+    if (!fShutdown)
+    {
+        printf("pool audit: gave up after 3 attempts: %s\n", strError.c_str());
+        strMiscWarning = _("Warning: the shielded pool audit could not complete; see debug.log, run z_poolaudit to retry.");
+    }
+}
+
 // The assume-valid gate: true only when the block is an ancestor of the configured hash
 // (never a height test). -assumevalid=<hash> overrides, -assumevalid=0 disables; unset
 // on testnet. Resolved once, except on regtest where tests move it.
@@ -10234,6 +10580,8 @@ bool CTransaction::ConnectInputs(CTxDB& txdb, MapPrevTx inputs, map<uint256, CTx
 
 bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fWriteNames)
 {
+    if (pindex)
+        NotePoolAuditDisconnect(pindex->GetBlockHash());
     if (pindex && IsCNPayeeActiveAtHeight(pindex->nHeight) &&
         !UndoCNPayeeState(txdb, pindex))
         return error("DisconnectBlock() : public collateral undo unavailable");
@@ -12827,7 +13175,9 @@ static void NoteMergedMixRendezvous(CTxDB& txdb, const CBlock& block, const CBlo
     NoteMergedMixRendezvousTxs(vAccepted, block.nTime, fConnect);
 }
 
-bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs)
+static bool ReadMergesetAcceptedTxsFrom(const CMergesetAcceptRecord& rec,
+                                        const std::map<uint256, CBlockIndex*>& mapIndex,
+                                        std::vector<CTransaction>& vTxs)
 {
     vTxs.clear();
     std::map<uint256, CBlock> mapCarrying;
@@ -12836,9 +13186,9 @@ bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTran
         std::map<uint256, CBlock>::iterator ci = mapCarrying.find(accepted.first);
         if (ci == mapCarrying.end())
         {
-            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(accepted.first);
+            std::map<uint256, CBlockIndex*>::const_iterator mi = mapIndex.find(accepted.first);
             CBlock blockCarrying;
-            if (mi == mapBlockIndex.end() || !mi->second || !blockCarrying.ReadFromDisk(mi->second))
+            if (mi == mapIndex.end() || !mi->second || !blockCarrying.ReadFromDisk(mi->second))
                 return false;
             ci = mapCarrying.insert(std::make_pair(accepted.first, blockCarrying)).first;
         }
@@ -12856,6 +13206,27 @@ bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTran
             return false;
     }
     return true;
+}
+
+bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs)
+{
+    return ReadMergesetAcceptedTxsFrom(rec, mapBlockIndex, vTxs);
+}
+
+// Resolves the carrying blocks under cs_main, reads them without it.
+bool ReadMergesetAcceptedTxsUnlocked(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs)
+{
+    std::map<uint256, CBlockIndex*> mapIndex;
+    {
+        LOCK(cs_main);
+        for (const std::pair<uint256, uint256>& accepted : rec.vAccepted)
+        {
+            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(accepted.first);
+            if (mi != mapBlockIndex.end())
+                mapIndex[accepted.first] = mi->second;
+        }
+    }
+    return ReadMergesetAcceptedTxsFrom(rec, mapIndex, vTxs);
 }
 
 bool SimulateMergesetAcceptance(CTxDB& txdb, CBlockIndex* pindexTemplate,

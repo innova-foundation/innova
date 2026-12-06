@@ -896,6 +896,7 @@ std::string HelpMessage()
         "  -statedigestinterval=<n> " + _("Append a chain state digest every n blocks (default: 0, off)") + "\n" +
         "  -statedigestfile=<path> " + _("State digest output (default: <datadir>/statedigest.jsonl)") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 288, 0 = all)") + "\n" +
+        "  -poolaudit             " + _("Recompute the shielded pool balances from the chain in the background after startup (default: 1)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-1, default: 1)") + "\n" +
         "  -maxreorgdepth=<n>     " + _("Local maximum post-DAG reorganization depth outside sync (default: 1440, 0 disables)") + "\n" +
         "  -rebuildforwardlinks   " + _("Force a main-chain forward-link rebuild at startup (now automatic; retained for forcing)") + "\n" +
@@ -906,6 +907,7 @@ std::string HelpMessage()
         "  -fullreplayverify      " + _("Force full ECDSA verification of all historic blocks (no checkpoint signature skip)") + "\n" +
         "  -acceptepochstate      " + _("Grandfather epoch-state records under an older schema marker: pre-marker records as deterministic, and schema V3/V4 records as V5 when every record already names an epoch boundary; otherwise resync") + "\n" +
         "  -regtestboundaryb=<n>  " + _("Regtest only: Boundary-B rehearsal activation height") + "\n" +
+        "  -poolaudittestoffset=<n> " + _("Regtest only: add n satoshis to the recorded IV5 pool balance the audit reads") + "\n" +
         "  -regtestidnsreset=<n>  " + _("Regtest only: IDNS name-reset rehearsal height (default: 0, no reset)") + "\n" +
         "  -regtestmstimestamp=<n> " + _("Regtest only: millisecond block-timestamp activation height (default: 9)") + "\n" +
         "  -regtestcnpayments=<n>  " + _("Regtest only: collateralnode payment and enforcement activation height (default: 0, payments disabled)") + "\n" +
@@ -1619,6 +1621,9 @@ bool AppInit2()
         printf("Supply-cap rehearsal: height=%d cap=%" PRId64 " (regtest only)\n",
                FORK_HEIGHT_SUPPLY_CAP, GetSupplyCapAmount());
     }
+
+    if (mapArgs.count("-poolaudittestoffset") && !fRegTest)
+        return InitError(_("-poolaudittestoffset requires -regtest"));
 
     // Boundary-B rehearsal knobs. Regtest only, and independent by design: a
     // height must never imply the vNext implementation is consensus ready.
@@ -3721,6 +3726,8 @@ bool AppInit2()
     // Re-proves the payloads assume-valid skipped, so a node that synced fast does not
     // trust this binary's assertion forever.
     NewThread(ThreadPrivacyVNextBackgroundVerify, NULL);
+    if (GetBoolArg("-poolaudit", true))
+        NewThread(ThreadPoolAudit, NULL);
     fPrivacyVNextTreeStoreStale = true;
     NewThread(ThreadPrivacyVNextTreeStore, NULL);
     LoadFinalityVoteLaneHistory();

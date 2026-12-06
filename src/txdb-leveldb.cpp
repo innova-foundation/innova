@@ -1050,6 +1050,16 @@ bool CTxDB::ReadShieldedPoolValue(int64_t& nValue)
     return Read(string("sv"), nValue);
 };
 
+bool CTxDB::WritePoolAuditCheckpoint(const CPoolAuditCheckpoint& cp)
+{
+    return Write(string("pacp"), cp);
+}
+
+bool CTxDB::ReadPoolAuditCheckpoint(CPoolAuditCheckpoint& cp)
+{
+    return Read(string("pacp"), cp);
+}
+
 bool CTxDB::WriteShieldedCommitment(uint64_t nIndex, const CPedersenCommitment& commit)
 {
     return Write(make_pair(string("sc"), nIndex), commit);

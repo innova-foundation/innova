@@ -2112,6 +2112,51 @@ static bool PoolMigrationAddressHasFreeCoins(const std::string& strAddress)
     return false;
 }
 
+static Object PoolAuditToJSON(const CPoolAuditPool& pool)
+{
+    Object obj;
+    obj.push_back(Pair("active", pool.fActive));
+    obj.push_back(Pair("recorded", pool.fHaveRecord ? ValueFromAmount(pool.nRecorded) : Value::null));
+    obj.push_back(Pair("recomputed", ValueFromAmount(pool.tally.nBalance)));
+    obj.push_back(Pair("deposits", ValueFromAmount(pool.tally.nDeposits)));
+    obj.push_back(Pair("releases", ValueFromAmount(pool.tally.nReleases)));
+    obj.push_back(Pair("difference", ValueFromAmount(
+        (pool.fHaveRecord ? pool.nRecorded : 0) - pool.tally.nBalance)));
+    if (!pool.strFault.empty())
+        obj.push_back(Pair("fault", pool.strFault));
+    obj.push_back(Pair("status", pool.Matches() ? "ok" : "mismatch"));
+    return obj;
+}
+
+Value z_poolaudit(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() > 1)
+        throw runtime_error(
+            "z_poolaudit ( full )\n"
+            "Recompute the legacy shielded and IV5 pool balances from every deposit and\n"
+            "release on the active chain and compare them with the recorded balances.\n"
+            "Resumes after the last matching audit; full=true rereads from the shielded fork.\n"
+            "Result: {height, bestblockhash, blocks, shielded:{...}, privacy_vnext:{...}, status}\n"
+            "difference is recorded minus recomputed; status is ok or mismatch; a pool that left\n"
+            "the money range mid-walk is a mismatch with a fault.");
+
+    CPoolAuditResult result;
+    std::string strError;
+    const bool fFull = params.size() > 0 && params[0].get_bool();
+    if (!RunPoolAudit(result, strError, fFull))
+        throw JSONRPCError(RPC_MISC_ERROR, "pool audit incomplete: " + strError);
+
+    Object obj;
+    obj.push_back(Pair("height", result.nHeight));
+    obj.push_back(Pair("bestblockhash", result.hashTip.GetHex()));
+    obj.push_back(Pair("blocks", result.nBlocksWalked));
+    obj.push_back(Pair("resumed_from", result.nResumedFrom));
+    obj.push_back(Pair("shielded", PoolAuditToJSON(result.shielded)));
+    obj.push_back(Pair("privacy_vnext", PoolAuditToJSON(result.vnext)));
+    obj.push_back(Pair("status", result.Matches() ? "ok" : "mismatch"));
+    return obj;
+}
+
 Value z_shieldall(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() > 2)

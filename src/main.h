@@ -1491,6 +1491,8 @@ bool SimulateMergesetAcceptance(CTxDB& txdb, CBlockIndex* pindexTemplate,
                                 const std::vector<std::pair<uint256, bool> >& vMergeSet,
                                 int64_t nTxBudget, CMergesetSimulation& sim, std::string& strError);
 bool ReadMergesetAcceptedTxs(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs);
+// Same, for callers that do not hold cs_main.
+bool ReadMergesetAcceptedTxsUnlocked(const CMergesetAcceptRecord& rec, std::vector<CTransaction>& vTxs);
 bool MergesetOwnTxKeyConflict(const CTransaction& tx, const std::set<uint256>& setSpentKeyImages,
                               const std::set<uint256>& setAttestedKeyImages);
 /** Epoch tx room for one block, one coinbase reserved per later height. */
@@ -1852,6 +1854,80 @@ bool IsPrivacyVNextAssumeValidConfigured();
  *  derived from the same ancestry the gate uses, so nothing records which blocks were
  *  skipped; progress is one height. */
 void ThreadPrivacyVNextBackgroundVerify(void* parg);
+
+/** Pool value audit: the recorded legacy shielded and IV5 pool balances against a
+ *  recompute from every deposit and release on the active chain. Node-local. */
+struct CPoolAuditTally
+{
+    int64_t nBalance;
+    int64_t nDeposits;
+    int64_t nReleases;
+    bool fOutOfRange; // a delta left the money range: a hard mismatch
+    CPoolAuditTally() : nBalance(0), nDeposits(0), nReleases(0), fOutOfRange(false) {}
+};
+
+struct CPoolAuditPool
+{
+    bool fActive;
+    bool fHaveRecord;
+    int64_t nRecorded;
+    CPoolAuditTally tally;
+    std::string strFault;
+    CPoolAuditPool() : fActive(false), fHaveRecord(false), nRecorded(0) {}
+    bool Matches() const;
+};
+
+struct CPoolAuditResult
+{
+    int nHeight;
+    uint256 hashTip;
+    int nBlocksWalked;
+    int nResumedFrom; // checkpoint height the walk started after, -1 for a full walk
+    CPoolAuditPool shielded;
+    CPoolAuditPool vnext;
+    CPoolAuditResult() : nHeight(-1), nBlocksWalked(0), nResumedFrom(-1) {}
+    bool Matches() const { return shielded.Matches() && vnext.Matches(); }
+};
+
+// Tallies through a block that last matched; the next walk resumes after it.
+struct CPoolAuditCheckpoint
+{
+    int nVersion;
+    int nHeight;
+    uint256 hashBlock;
+    int64_t nShieldedBalance, nShieldedDeposits, nShieldedReleases;
+    int64_t nVNextBalance, nVNextDeposits, nVNextReleases;
+    CPoolAuditCheckpoint() : nVersion(1), nHeight(-1), nShieldedBalance(0), nShieldedDeposits(0),
+        nShieldedReleases(0), nVNextBalance(0), nVNextDeposits(0), nVNextReleases(0) {}
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(nVersion);
+        READWRITE(nHeight);
+        READWRITE(hashBlock);
+        READWRITE(nShieldedBalance);
+        READWRITE(nShieldedDeposits);
+        READWRITE(nShieldedReleases);
+        READWRITE(nVNextBalance);
+        READWRITE(nVNextDeposits);
+        READWRITE(nVNextReleases);
+    )
+};
+
+// Apply one delta (deposit > 0, release < 0) with the ConnectBlock range rules.
+bool ApplyPoolAuditDelta(CPoolAuditTally& tally, int64_t nDelta, std::string& strError);
+// Legacy shielded transactions: the pool takes -nValueBalance.
+bool AccumulateShieldedPoolAudit(const std::vector<CTransaction>& vtx,
+                                 CPoolAuditTally& tally, std::string& strError);
+// IV5 transactions in connect order.
+bool AccumulatePrivacyVNextPoolAudit(const std::vector<const CTransaction*>& vtx,
+                                     CPoolAuditTally& tally, std::string& strError);
+// Snapshots the tip and records under cs_main, then walks without it. Resumes from the
+// stored checkpoint unless fFull; a matching walk stores a new one.
+bool RunPoolAudit(CPoolAuditResult& result, std::string& strError, bool fFull = false);
+// Disconnect log the audit checks so a walk across a reorg retries instead of judging.
+void NotePoolAuditDisconnect(const uint256& hash);
+uint64_t GetMainChainDisconnectCount();
+void ThreadPoolAudit(void* parg);
 /** How long the background verification walk waits before its next pass: nothing when it
  *  found work and the tip stood still, the full interval otherwise. */
 int64_t PrivacyVNextVerifyPacingMs(bool fWorkRemained, bool fTipMoved, int64_t nSleepMs);
