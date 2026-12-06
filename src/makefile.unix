@@ -280,6 +280,7 @@ OBJS= \
     obj/sync.o \
     obj/util.o \
     obj/wallet.o \
+    obj/sweepexposed.o \
     obj/walletdb.o \
     obj/noui.o \
     obj/kernel.o \
@@ -436,6 +437,7 @@ TEST_OBJS= \
     obj/test/pool_migration_tests.o \
     obj/test/hdroot_tests.o \
     obj/test/hmac_sha512_tests.o \
+    obj/test/sweep_exposed_tests.o \
     obj/test/bignum_tests.o \
     obj/test/key_tests.o \
     obj/test/uint160_tests.o \
