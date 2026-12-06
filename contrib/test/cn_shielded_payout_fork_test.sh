@@ -93,7 +93,7 @@ assert_capsule_coinbase() {
 import json,sys
 r=json.load(sys.stdin)
 assert r["version"]==2008, r["version"]
-' 
+'
 }
 
 test -x "$INNOVAD"

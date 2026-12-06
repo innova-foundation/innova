@@ -364,6 +364,12 @@ OBJS= \
     obj/nyxext.o \
     obj/nyxgroup.o \
     obj/nyxparts.o \
+    obj/nyxcert.o \
+    obj/nyxidentity.o \
+    obj/nyxsession.o \
+    obj/nyxsessionwire.o \
+    obj/ipfsattach.o \
+    obj/nyxkeyring.o \
     obj/nyxpo.o \
     obj/nyxsafety.o \
     obj/nyxui.o \
@@ -471,6 +477,12 @@ OBJS= \
     obj/nyxext.o \
     obj/nyxgroup.o \
     obj/nyxparts.o \
+    obj/nyxcert.o \
+    obj/nyxidentity.o \
+    obj/nyxsession.o \
+    obj/nyxsessionwire.o \
+    obj/ipfsattach.o \
+    obj/nyxkeyring.o \
     obj/nyxpo.o \
     obj/nyxsafety.o \
     obj/nyxui.o \

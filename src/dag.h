@@ -695,6 +695,7 @@ public:
     void TestClearAnchorCaches() const;
     bool TestLoadedStateMatchesCached(const uint256& hash, std::string& strWhy) const;
     void TestEraseAnchorRecord(const uint256& hash);
+    void TestSetDAGScore(const uint256& hash, const uint256& nScore);
     void TestSetRecordSelectedParent(const uint256& hash, const uint256& hashParent);
     void TestSetAllowFrontierSeed(bool fAllow) { fAllowFrontierSeed = fAllow; }
     bool TestEnsureAnchorState(const uint256& hash) const;

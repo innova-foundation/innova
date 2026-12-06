@@ -5430,6 +5430,14 @@ void CDAGManager::TestEraseAnchorRecord(const uint256& hash)
     mapDAGKnightAnchorCache.erase(hash);
 }
 
+void CDAGManager::TestSetDAGScore(const uint256& hash, const uint256& nScore)
+{
+    LOCK(cs_dag);
+    std::map<uint256, CBlockDAGData>::iterator it = mapDAGData.find(hash);
+    if (it != mapDAGData.end())
+        it->second.nDAGScore = nScore;
+}
+
 bool CDAGManager::TestEnsureAnchorState(const uint256& hash) const
 {
     LOCK(cs_dag);
