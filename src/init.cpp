@@ -907,6 +907,7 @@ std::string HelpMessage()
         "  -fullreplayverify      " + _("Force full ECDSA verification of all historic blocks (no checkpoint signature skip)") + "\n" +
         "  -acceptepochstate      " + _("Grandfather epoch-state records under an older schema marker: pre-marker records as deterministic, and schema V3/V4 records as V5 when every record already names an epoch boundary; otherwise resync") + "\n" +
         "  -regtestboundaryb=<n>  " + _("Regtest only: Boundary-B rehearsal activation height") + "\n" +
+        "  -poolaudittestoffset=<n> " + _("Regtest only: add n satoshis to the recorded IV5 pool balance the audit reads") + "\n" +
         "  -regtestidnsreset=<n>  " + _("Regtest only: IDNS name-reset rehearsal height (default: 0, no reset)") + "\n" +
         "  -regtestmstimestamp=<n> " + _("Regtest only: millisecond block-timestamp activation height (default: 9)") + "\n" +
         "  -regtestcnpayments=<n>  " + _("Regtest only: collateralnode payment and enforcement activation height (default: 0, payments disabled)") + "\n" +
@@ -1620,6 +1621,9 @@ bool AppInit2()
         printf("Supply-cap rehearsal: height=%d cap=%" PRId64 " (regtest only)\n",
                FORK_HEIGHT_SUPPLY_CAP, GetSupplyCapAmount());
     }
+
+    if (mapArgs.count("-poolaudittestoffset") && !fRegTest)
+        return InitError(_("-poolaudittestoffset requires -regtest"));
 
     // Boundary-B rehearsal knobs. Regtest only, and independent by design: a
     // height must never imply the vNext implementation is consensus ready.

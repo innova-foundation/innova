@@ -3857,6 +3857,8 @@ bool RunPoolAudit(CPoolAuditResult& result, std::string& strError)
         {
             result.vnext.fHaveRecord = true;
             result.vnext.nRecorded = nValue;
+            if (fRegTest)
+                result.vnext.nRecorded += GetArg("-poolaudittestoffset", 0);
         }
 
         const int nStart = std::min(FORK_HEIGHT_SHIELDED, FORK_HEIGHT_BOUNDARY_B);
