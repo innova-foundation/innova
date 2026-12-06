@@ -2274,6 +2274,6 @@ private:
 bool GetWalletFile(CWallet* pwallet, std::string &strWalletFileOut);
 void SendName(CScript scriptPubKey, CAmount nValue, CWalletTx& wtxNew, const CWalletTx &wtxNameIn, CAmount nFeeInput);
 
-bool ScriptMatchesAnyInput(const CScript& script, const std::set<std::pair<const CWalletTx*,unsigned int> >& setCoins);
+bool ScriptMatchesAnyInput(const CKeyStore* keystore, const CScript& script, const std::set<std::pair<const CWalletTx*,unsigned int> >& setCoins);
 
 #endif

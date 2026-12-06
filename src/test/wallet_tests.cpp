@@ -1318,12 +1318,53 @@ BOOST_AUTO_TEST_CASE(change_never_pays_an_input_script)
     CWalletTx wtx(&wallet, tx);
 
     std::set<std::pair<const CWalletTx*, unsigned int> > setCoins;
-    BOOST_CHECK(!ScriptMatchesAnyInput(scriptIn, setCoins));
+    BOOST_CHECK(!ScriptMatchesAnyInput(NULL, scriptIn, setCoins));
     setCoins.insert(std::make_pair(&wtx, 0u));
-    BOOST_CHECK(!ScriptMatchesAnyInput(scriptIn, setCoins));
-    BOOST_CHECK(ScriptMatchesAnyInput(scriptOther, setCoins));
+    BOOST_CHECK(!ScriptMatchesAnyInput(NULL, scriptIn, setCoins));
+    BOOST_CHECK(ScriptMatchesAnyInput(NULL, scriptOther, setCoins));
     setCoins.insert(std::make_pair(&wtx, 1u));
-    BOOST_CHECK(ScriptMatchesAnyInput(scriptIn, setCoins));
+    BOOST_CHECK(ScriptMatchesAnyInput(NULL, scriptIn, setCoins));
+}
+
+static CScript PayToPubKey(const CPubKey& pub)
+{
+    CScript s;
+    s << std::vector<unsigned char>(pub.begin(), pub.end()) << OP_CHECKSIG;
+    return s;
+}
+
+// Change paying any form of an input's key matches that input.
+BOOST_AUTO_TEST_CASE(change_matches_every_form_of_an_input_key)
+{
+    CKey key, keyOther;
+    key.MakeNewKey(true);
+    keyOther.MakeNewKey(true);
+    CPubKey pubC = key.GetPubKey();
+    CPubKey pubU = pubC;
+    BOOST_CHECK(pubU.Decompress());
+    BOOST_CHECK(!pubU.IsCompressed());
+
+    CBasicKeyStore keystore;
+    BOOST_CHECK(keystore.AddKeyPubKey(key, pubC));
+
+    std::vector<CScript> forms;
+    forms.push_back(PayToPubKey(pubC));
+    forms.push_back(PayToPubKey(pubU));
+    forms.push_back(GetScriptForDestination(pubC.GetID()));
+    forms.push_back(GetScriptForDestination(pubU.GetID()));
+    CScript scriptOther = GetScriptForDestination(keyOther.GetPubKey().GetID());
+
+    for (size_t i = 0; i < forms.size(); i++)
+    {
+        CTransaction tx;
+        tx.vout.push_back(CTxOut(COIN, forms[i]));
+        CWalletTx wtx(&wallet, tx);
+        std::set<std::pair<const CWalletTx*, unsigned int> > setCoins;
+        setCoins.insert(std::make_pair(&wtx, 0u));
+        for (size_t j = 0; j < forms.size(); j++)
+            BOOST_CHECK_MESSAGE(ScriptMatchesAnyInput(&keystore, forms[j], setCoins), "input form " << i << " change form " << j);
+        BOOST_CHECK(!ScriptMatchesAnyInput(&keystore, scriptOther, setCoins));
+    }
 }
 
 // Pins the transparent block-signature rule: vout[1] must carry the raw key.

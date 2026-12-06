@@ -4356,12 +4356,59 @@ bool SumSendAmounts(const vector<pair<CScript, int64_t> >& vecSend, int64_t& nTo
     return true;
 }
 
-// A coin-control change address that one of the spent inputs pays to is replaced by a fresh key.
-bool ScriptMatchesAnyInput(const CScript& script, const set<pair<const CWalletTx*,unsigned int> >& setCoins)
+// Key IDs a script pays, each in compressed and uncompressed form.
+static void ScriptKeyIDs(const CKeyStore* keystore, const CScript& script, set<CKeyID>& ids)
 {
+    txnouttype type;
+    vector<vector<unsigned char> > vSol;
+    if (!Solver(script, type, vSol))
+        return;
+    CPubKey pub;
+    if (type == TX_PUBKEY)
+        pub = CPubKey(vSol[0]);
+    else if (type == TX_PUBKEYHASH)
+    {
+        CKeyID id = CKeyID(uint160(vSol[0]));
+        ids.insert(id);
+        if (!keystore || !keystore->GetPubKey(id, pub))
+            return;
+    }
+    else
+        return;
+    if (!pub.IsValid())
+        return;
+    ids.insert(pub.GetID());
+    vector<unsigned char> v(pub.begin(), pub.end());
+    if (pub.IsCompressed())
+    {
+        CPubKey full(v);
+        if (full.Decompress())
+            ids.insert(full.GetID());
+    }
+    else if (v.size() == 65)
+    {
+        vector<unsigned char> c(v.begin(), v.begin() + 33);
+        c[0] = 0x02 | (v[64] & 1);
+        ids.insert(CPubKey(c).GetID());
+    }
+}
+
+// True when the script pays, in any form, a key that one of the spent inputs pays.
+bool ScriptMatchesAnyInput(const CKeyStore* keystore, const CScript& script, const set<pair<const CWalletTx*,unsigned int> >& setCoins)
+{
+    set<CKeyID> idsChange;
+    ScriptKeyIDs(keystore, script, idsChange);
     BOOST_FOREACH(const PAIRTYPE(const CWalletTx*,unsigned int)& coin, setCoins)
-        if (coin.first->vout[coin.second].scriptPubKey == script)
+    {
+        const CScript& scriptIn = coin.first->vout[coin.second].scriptPubKey;
+        if (scriptIn == script)
             return true;
+        set<CKeyID> idsIn;
+        ScriptKeyIDs(keystore, scriptIn, idsIn);
+        BOOST_FOREACH(const CKeyID& id, idsIn)
+            if (idsChange.count(id))
+                return true;
+    }
     return false;
 }
 
@@ -4487,9 +4534,15 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                     if (scriptChangeOverride && !scriptChangeOverride->empty())
                         scriptChange = *scriptChangeOverride;
                     // coin control: send change to custom address
-                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange) &&
-                             !ScriptMatchesAnyInput(GetScriptForDestination(coinControl->destChange), setCoins))
+                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    {
+                        if (ScriptMatchesAnyInput(this, GetScriptForDestination(coinControl->destChange), setCoins))
+                        {
+                            if (strFailReason) *strFailReason = _("Change address must not be the address of a spent input");
+                            return false;
+                        }
                         scriptChange.SetDestination(coinControl->destChange);
+                    }
 
                     // no coin control: send change to newly generated address
                     else
@@ -4770,9 +4823,15 @@ bool CWallet::CreateTransactionInner(const vector<pair<CScript, CAmount> >& vecS
                     if (scriptChangeOverride && !scriptChangeOverride->empty())
                         scriptChange = *scriptChangeOverride;
                     // coin control: send change to custom address
-                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange) &&
-                             !ScriptMatchesAnyInput(GetScriptForDestination(coinControl->destChange), setCoins))
+                    else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    {
+                        if (ScriptMatchesAnyInput(this, GetScriptForDestination(coinControl->destChange), setCoins))
+                        {
+                            strFailReason = _("Change address must not be the address of a spent input");
+                            return false;
+                        }
                         scriptChange = GetScriptForDestination(coinControl->destChange);
+                    }
 
                     // no coin control: send change to newly generated address
                     else
