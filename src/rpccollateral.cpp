@@ -762,7 +762,7 @@ Value collateralnode(const Array& params, bool fHelp)
     		statusObj.push_back(Pair("errorMessage", "could not find alias in config. Verify with list-conf."));
     	}
 
-    	RestoreCNStartUnlock(restore);
+	RestoreCNStartUnlock(restore);
     	return statusObj;
 
     }
