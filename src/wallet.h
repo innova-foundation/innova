@@ -1219,10 +1219,12 @@ public:
     bool fHDLookaheadLockedLogged = false;
     bool fHDScanActive = false;
     bool fHDLookaheadShort = false;
+    int nHDScanStartHeight = 0;
     // Lowest height a locked rescan may have missed transparent outputs from; -1 if none.
     int nHDScanGapHeight = -1;
     bool fHDScanGapCloseRequested = false;
     int64_t nKeyPoolIndexHigh = 0;
+    int64_t nKeyPoolResetBelow = 0;
     bool MarkHDScanGap(int nHeight);
     bool ClearHDScanGap();
     bool HDScanGapClosePending();
@@ -1231,7 +1233,7 @@ public:
     void NoteHDKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta);
     bool EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& strError,
                            uint32_t nMaxNew = 0);
-    void MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb);
+    void MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb, int nHeight);
     unsigned int PruneUsedKeyPool();
     int64_t GetOldestKeyPoolTime();
     void GetAllReserveKeys(std::set<CKeyID>& setAddress) const;

@@ -891,8 +891,6 @@ bool CWallet::EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& 
         return true;
     if (IsLocked() || !IsPrivacyVNextSeedUnlocked())
     {
-        if (fHDScanActive)
-            fHDLookaheadShort = true;
         strError = "wallet locked: transparent look-ahead not extended";
         if (!fHDLookaheadLockedLogged)
             printf("HD: %s past index %u\n", strError.c_str(), nHDLookaheadEnd);
@@ -947,7 +945,7 @@ bool CWallet::EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& 
 
 // An output paying a derived external key moves the issued count past it, so the key is
 // never handed out again, and extends the look-ahead once one is established.
-void CWallet::MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb)
+void CWallet::MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb, int nHeight)
 {
     AssertLockHeld(cs_wallet);
     if (mapHDExternalIndex.empty() || !hdChainRecord.IsPresent())
@@ -986,12 +984,26 @@ void CWallet::MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb)
         }
         hdChainRecord = advanced;
     }
-    if (fLookahead)
-    {
-        // Outside a rescan this runs in block connect: bound it, later blocks catch up.
-        std::string strError;
-        EnsureHDLookahead(nMax + 1, pdb, strError, fHDScanActive ? 0 : 64);
-    }
+    if (!fLookahead)
+        return;
+    // Block connect extends at most 64 keys a call unless near the end.
+    const uint32_t nGap = TransparentGapLimit();
+    const bool fNearEnd = nHDLookaheadEnd < nMax + 1 + nGap / 2;
+    std::string strError;
+    if (EnsureHDLookahead(nMax + 1, pdb, strError, (fHDScanActive || fNearEnd) ? 0 : 64))
+        return;
+    if ((!IsLocked() && IsPrivacyVNextSeedUnlocked()) || nHDLookaheadEnd >= nMax + 1 + nGap)
+        return;
+    // Locked with a paid index within a gap of the end: later outputs may go unseen.
+    if (fHDScanActive)
+        fHDLookaheadShort = true;
+    const int nGapHeight = fHDScanActive ? nHDScanStartHeight : std::max(0, nHeight);
+    const int nPrev = nHDScanGapHeight;
+    if (!MarkHDScanGap(nGapHeight))
+        printf("HD: could not record the transparent scan gap at height %d\n", nGapHeight);
+    else if (nHDScanGapHeight != nPrev)
+        printf("HD: wallet locked, transparent outputs from height %d are rescanned on unlock\n",
+               nHDScanGapHeight);
 }
 
 // Drop keypool entries a rescan found already paid, so they are not issued again.
@@ -1356,15 +1368,15 @@ bool CWallet::AdoptHDChainFromSeed(std::string& strErrorOut)
     nCoinbaseRingPos = 0;
     coinbaseHDKey = CKeyID();
     fCoinbaseRingChecked = false;
-    if (!WriteCoinbaseKeys(&walletdb))
-    {
-        strErrorOut = "could not reset the coinbase keys";
-        return false;
-    }
     // Pooled keys predate the phrase; refill so new addresses and change are derived.
     if (!NewKeyPool())
     {
         strErrorOut = "could not refill the key pool from the phrase";
+        return false;
+    }
+    if (!WriteCoinbaseKeys(&walletdb))
+    {
+        strErrorOut = "could not reset the coinbase keys";
         return false;
     }
     return true;
@@ -2199,7 +2211,14 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdb)
                     printf("AddToWallet: could not record the paid coinbase key\n");
             }
         }
-        MarkHDKeysUsed(wtx, pwalletdb);
+        int nTxHeight = nBestHeight;
+        if (wtx.hashBlock != 0)
+        {
+            std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(wtx.hashBlock);
+            if (mi != mapBlockIndex.end() && mi->second)
+                nTxHeight = mi->second->nHeight;
+        }
+        MarkHDKeysUsed(wtx, pwalletdb, nTxHeight);
         if (fInsertedNew)
         {
             wtx.nTimeReceived = GetAdjustedTime();
@@ -2973,6 +2992,7 @@ bool CWallet::ScanForWalletTransactionsChecked(CBlockIndex* pindexStart,
             std::string strLookaheadError;
             fHDScanActive = true;
             fHDLookaheadShort = false;
+            nHDScanStartHeight = nRescanStartHeight;
             if (hdChainRecord.IsPresent())
                 EnsureHDLookahead(0, NULL, strLookaheadError);
         }
@@ -3093,8 +3113,11 @@ bool CWallet::ScanForWalletTransactionsChecked(CBlockIndex* pindexStart,
                 printf("rescan: wallet locked, transparent look-ahead ran out; "
                        "outputs from height %d are rescanned on unlock\n", nRescanStartHeight);
             }
-            else if (nHDScanGapHeight >= nRescanStartHeight)
-                ClearHDScanGap();
+            else if (nHDScanGapHeight >= nRescanStartHeight && !ClearHDScanGap())
+            {
+                strErrorOut = "could not clear the transparent scan gap";
+                return false;
+            }
         }
 
         uiInterface.InitMessage(_("Rescanning complete."));
@@ -7584,6 +7607,7 @@ bool CWallet::NewKeyPool()
             nKeyPoolIndexHigh = std::max(nKeyPoolIndexHigh, nIndex);
         }
         setKeyPool.clear();
+        nKeyPoolResetBelow = nKeyPoolIndexHigh + 1;
 
         if (IsLocked())
             return false;
@@ -7711,7 +7735,13 @@ void CWallet::ReturnKey(int64_t nIndex)
     // Return to key pool
     {
         LOCK(cs_wallet);
-        // NewKeyPool may have erased it while reserved.
+        // Reserved before a NewKeyPool: the pool it came from was replaced.
+        if (nIndex < nKeyPoolResetBelow)
+        {
+            if (fFileBacked)
+                CWalletDB(strWalletFile).ErasePool(nIndex);
+            return;
+        }
         CKeyPool keypool;
         if (fFileBacked && !CWalletDB(strWalletFile).ReadPool(nIndex, keypool))
             return;
@@ -17537,6 +17567,11 @@ bool CWallet::CloseHDScanGap(std::string& strError)
     fHDScanGapCloseRequested = false;
     if (nHDScanGapHeight < 0)
         return true;
+    if (IsLocked() || !IsPrivacyVNextSeedUnlocked())
+    {
+        strError = "wallet relocked before the rescan";
+        return false;
+    }
     CBlockIndex* pindex = FindBlockByHeight(std::max(0, nHDScanGapHeight));
     if (!pindex)
         pindex = pindexGenesisBlock;
