@@ -349,6 +349,7 @@ OBJS= \
     obj/sync.o \
     obj/util.o \
     obj/wallet.o \
+    obj/sweepexposed.o \
     obj/walletdb.o \
     obj/noui.o \
     obj/kernel.o \
@@ -462,6 +463,7 @@ OBJS= \
     obj/sync.o \
     obj/util.o \
     obj/wallet.o \
+    obj/sweepexposed.o \
     obj/walletdb.o \
     obj/noui.o \
     obj/kernel.o \
