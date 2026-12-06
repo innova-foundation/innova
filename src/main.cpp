@@ -19753,6 +19753,21 @@ uint256 GetLoadedChainTrust(CBlockIndex* pindex)
     return nScore >= DAG_WORK_BASE ? nScore : GetIndexOnlyChainTrust(pindex);
 }
 
+// Re-reads every DAG-era index's trust, in height order, from the current records and scores.
+void ReloadDAGEraChainTrust()
+{
+    std::vector<std::pair<int, CBlockIndex*> > vDAGEra;
+    for (std::map<uint256, CBlockIndex*>::const_iterator it = mapBlockIndex.begin();
+         it != mapBlockIndex.end(); ++it)
+        if (it->second && it->second->nHeight >= FORK_HEIGHT_DAG)
+            vDAGEra.push_back(std::make_pair(it->second->nHeight, it->second));
+    std::sort(vDAGEra.begin(), vDAGEra.end());
+    for (size_t i = 0; i < vDAGEra.size(); i++)
+        vDAGEra[i].second->nChainTrust = GetLoadedChainTrust(vDAGEra[i].second);
+    if (pindexBest)
+        nBestChainTrust = pindexBest->nChainTrust;
+}
+
 // Strictly beats the current tip; equal post-fork trust breaks on the lower hash.
 bool BeatsBestTip(const CBlockIndex* pindex)
 {
