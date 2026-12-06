@@ -888,6 +888,7 @@ std::string HelpMessage()
         "  -enforcecanonical      " + _("Enforce transaction scripts to use canonical PUSH operators (default: 1)") + "\n" +
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
+        "  -transparentgaplimit=<n> " + _("Derived transparent keys kept past the highest one used, for phrase restores (default: 1000)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -reindex               " + _("Rebuild the chain database from the local blk*.dat files; an interrupted reindex resumes at the next start") + "\n" +
         "  -repairstalltimeout=<n> " + _("Fail startup block data repair after <n> seconds without a block (default: 1800)") + "\n" +

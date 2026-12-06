@@ -1379,6 +1379,14 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
         {
             ssValue >> pwallet->nOrderPosNext;
         }
+        else if (strType == "cbring")
+        {
+            std::vector<CKeyID> vRing;
+            uint32_t nPos = 0;
+            CKeyID keyHD;
+            ssValue >> vRing >> nPos >> keyHD;
+            pwallet->LoadCoinbaseKeys(vRing, nPos, keyHD);
+        }
         else if (strType == "hdchain")
         {
             CHDChainRecord record;
@@ -1734,6 +1742,12 @@ bool CWalletDB::WriteHDChainRecord(const CHDChainRecord& record)
 {
     nWalletDBUpdated++;
     return Write(std::string("hdchain"), record, true);
+}
+
+bool CWalletDB::WriteCoinbaseKeys(const std::vector<CKeyID>& vRing, uint32_t nPos, const CKeyID& keyHD)
+{
+    nWalletDBUpdated++;
+    return Write(std::string("cbring"), std::make_pair(std::make_pair(vRing, nPos), keyHD), true);
 }
 
 bool CWalletDB::ReadHDChainRecord(CHDChainRecord& recordOut)

@@ -1193,9 +1193,34 @@ public:
     void KeepKey(int64_t nIndex);
     void ReturnKey(int64_t nIndex);
     bool GetKeyFromPool(CPubKey &key, bool fAllowReuse=true);
-    // Coinbase payout key: held across templates, replaced once a coinbase paying it reaches the wallet.
-    bool GetCoinbaseKey(CKeyID& keyID);
-    CKeyID coinbaseKeyID;
+    // Coinbase payout keys. An HD wallet pays each found block to a fresh external-chain key,
+    // held until a coinbase paying it arrives. Otherwise a fixed ring drawn once from the keypool.
+    static constexpr unsigned int COINBASE_RING_SIZE = 20;
+    bool GetCoinbaseKey(CKeyID& keyID, std::string& strError);
+    void LoadCoinbaseKeys(const std::vector<CKeyID>& vRing, uint32_t nPos, const CKeyID& keyHD)
+    {
+        vCoinbaseRing = vRing; nCoinbaseRingPos = nPos; coinbaseHDKey = keyHD;
+    }
+    bool WriteCoinbaseKeys(CWalletDB* pdb = NULL);
+    std::vector<CKeyID> vCoinbaseRing;
+    uint32_t nCoinbaseRingPos = 0;
+    CKeyID coinbaseHDKey;
+    bool fCoinbaseRingChecked = false;
+    bool fCoinbaseFallbackLogged = false;
+
+    // Transparent gap limit: derived external keys kept ahead of the highest used index so a
+    // phrase restore and rescan find every key paid to.
+    static constexpr unsigned int DEFAULT_TRANSPARENT_GAP_LIMIT = 1000;
+    static unsigned int TransparentGapLimit();
+    std::map<CKeyID, uint32_t> mapHDExternalIndex;
+    uint32_t nHDLookaheadEnd = 0;
+    std::set<CKeyID> setHDUsedSeen;
+    bool fHDLookaheadLockedLogged = false;
+    bool fHDScanActive = false;
+    void NoteHDKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta);
+    bool EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& strError);
+    void MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb);
+    unsigned int PruneUsedKeyPool();
     int64_t GetOldestKeyPoolTime();
     void GetAllReserveKeys(std::set<CKeyID>& setAddress) const;
 

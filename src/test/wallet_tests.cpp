@@ -1189,6 +1189,7 @@ BOOST_AUTO_TEST_CASE(getbalances_matches_individual_getters)
 
         CWalletTx wtxCoinbase(&wallet);
         wtxCoinbase.vin.push_back(CTxIn());
+        wtxCoinbase.vin[0].scriptSig = CScript() << std::vector<unsigned char>(4, 0);
         wtxCoinbase.vout.push_back(CTxOut(50000, scriptMine));
         BOOST_REQUIRE(wallet.AddToWallet(wtxCoinbase));
     }
@@ -1393,6 +1394,87 @@ BOOST_AUTO_TEST_CASE(coinstake_block_signature_needs_pay_to_pubkey)
     block.vchBlockSig.clear();
     BOOST_REQUIRE(key.Sign(block.GetHash(), block.vchBlockSig));
     BOOST_CHECK(!block.CheckBlockSignature());
+}
+
+// Coinbase keys rotate within a fixed ring drawn from the keypool: every key mined to is in a
+// pre-mining backup, the ring survives a reload, and a restart draws nothing.
+BOOST_AUTO_TEST_CASE(coinbase_keys_stay_within_a_backed_up_ring)
+{
+    const std::string walletFile("wallet-coinbase-ring-test.dat");
+    std::set<CKeyID> setBackup;
+    std::vector<CKeyID> vRing;
+    CKeyID keyAfter;
+    {
+        CWallet wallet(walletFile);
+        bool fFirstRun;
+        DBErrors err = wallet.LoadWallet(fFirstRun);
+        BOOST_REQUIRE_MESSAGE(err == DB_LOAD_OK, "LoadWallet returned " << (int)err);
+        {
+            // The mock database is shared with the test wallet: pool at indices it never uses.
+            LOCK(wallet.cs_wallet);
+            wallet.setKeyPool.clear();
+            wallet.setKeyPool.insert(1000000);
+            wallet.TopUpKeyPool();
+            wallet.setKeyPool.erase(1000000);
+        }
+        wallet.GetAllReserveKeys(setBackup);
+        BOOST_REQUIRE(setBackup.size() >= CWallet::COINBASE_RING_SIZE);
+
+        std::string strErr;
+        CKeyID first, again;
+        BOOST_REQUIRE(wallet.GetCoinbaseKey(first, strErr));
+        BOOST_CHECK(strErr.empty());
+        BOOST_REQUIRE(wallet.GetCoinbaseKey(again, strErr));
+        BOOST_CHECK(first == again);
+        BOOST_REQUIRE_EQUAL(wallet.vCoinbaseRing.size(), CWallet::COINBASE_RING_SIZE);
+        vRing = wallet.vCoinbaseRing;
+        BOOST_FOREACH(const CKeyID& id, vRing)
+        {
+            BOOST_CHECK(setBackup.count(id));
+            BOOST_CHECK(wallet.HaveKey(id));
+            BOOST_CHECK(!wallet.mapAddressBook.count(id));
+        }
+
+        std::set<CKeyID> setPaid;
+        const unsigned int nBlocks = 2 * CWallet::COINBASE_RING_SIZE + 5;
+        for (unsigned int i = 0; i < nBlocks; i++)
+        {
+            CKeyID id;
+            BOOST_REQUIRE(wallet.GetCoinbaseKey(id, strErr));
+            BOOST_CHECK(std::find(vRing.begin(), vRing.end(), id) != vRing.end());
+            setPaid.insert(id);
+            CWalletTx wtx(&wallet);
+            wtx.vin.resize(1);
+            wtx.vin[0].prevout.SetNull();
+            wtx.vin[0].scriptSig = CScript() << (int64_t)(i + 1) << std::vector<unsigned char>(4, 0);
+            wtx.vout.push_back(CTxOut(COIN, GetScriptForDestination(id)));
+            BOOST_REQUIRE(wtx.IsCoinBase());
+            LOCK2(cs_main, wallet.cs_wallet);
+            BOOST_REQUIRE(wallet.AddToWallet(wtx));
+            CKeyID next;
+            BOOST_REQUIRE(wallet.GetCoinbaseKey(next, strErr));
+            BOOST_CHECK(next != id);
+        }
+        BOOST_CHECK_EQUAL(setPaid.size(), (size_t)CWallet::COINBASE_RING_SIZE);
+        BOOST_CHECK(wallet.vCoinbaseRing == vRing);
+        BOOST_REQUIRE(wallet.GetCoinbaseKey(keyAfter, strErr));
+    }
+    {
+        CWallet reloaded(walletFile);
+        bool fFirstRun;
+        DBErrors err = reloaded.LoadWallet(fFirstRun);
+        BOOST_REQUIRE_MESSAGE(err == DB_LOAD_OK, "LoadWallet returned " << (int)err);
+        BOOST_CHECK(reloaded.vCoinbaseRing == vRing);
+        std::set<CKeyID> setPoolBefore;
+        reloaded.GetAllReserveKeys(setPoolBefore);
+        std::string strErr;
+        CKeyID id;
+        BOOST_REQUIRE(reloaded.GetCoinbaseKey(id, strErr));
+        BOOST_CHECK(id == keyAfter);
+        std::set<CKeyID> setPoolAfter;
+        reloaded.GetAllReserveKeys(setPoolAfter);
+        BOOST_CHECK(setPoolBefore == setPoolAfter);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
