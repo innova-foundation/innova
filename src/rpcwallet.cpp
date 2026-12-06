@@ -18,6 +18,8 @@
 #include "txdb.h"
 #include "nullsend_driver.h"
 #include "sweepexposed.h"
+#include "collateralnode.h"
+#include "collateralnodeconfig.h"
 
 #include <openssl/crypto.h>
 
@@ -654,10 +656,14 @@ Value sweepexposed(const Array& params, bool fHelp)
             "outputs, including coinstake outputs, and P2PKH outputs of keys that have\n"
             "signed a spend) and, unless dryrun, moves each batch of up to [maxinputs]\n"
             "of them to a fresh keypool P2PKH address. Locked and immature coins are\n"
-            "left alone. Sweeping resets the swept coins' stake age. If a batch fails\n"
-            "after earlier ones committed or were skipped, or after the wallet recorded\n"
-            "its transaction, the result lists the error (and that txid) in failed;\n"
-            "later batches are not attempted."
+            "left alone, and collateral outputs (the collateralnode amount or an outpoint\n"
+            "in collateralnode.conf or the collateralnode list) are never swept; they are\n"
+            "listed under collateral. Exposure is judged from this wallet's own\n"
+            "transactions only. Each batch merges its inputs into one output, which links\n"
+            "their addresses on chain. Sweeping resets the swept coins' stake age. If a\n"
+            "batch fails after earlier ones committed or were skipped, or after the wallet\n"
+            "recorded its transaction, the result lists the error (and that txid, which is\n"
+            "abandoned) in failed; later batches are not attempted."
             + HelpRequiringPassphrase());
 
     bool fDryRun = true;
@@ -676,6 +682,15 @@ Value sweepexposed(const Array& params, bool fHelp)
 
     if (!fDryRun)
         EnsureWalletIsUnlocked();
+
+    std::set<COutPoint> setCollateral;
+    BOOST_FOREACH(const CCollateralnodeConfig::CCollateralnodeEntry& e, collateralnodeConfig.getEntries())
+        setCollateral.insert(COutPoint(uint256(e.getTxHash()), atoi(e.getOutputIndex().c_str())));
+    {
+        LOCK(cs_collateralnodes);
+        BOOST_FOREACH(const CCollateralNode& mn, vecCollateralnodes)
+            setCollateral.insert(mn.vin.prevout);
+    }
 
     LOCK2(cs_main, pwalletMain->cs_wallet);
 
@@ -696,14 +711,26 @@ Value sweepexposed(const Array& params, bool fHelp)
     pwalletMain->AvailableCoins(vCoins, true);
 
     vector<std::pair<COutput, SweepExposure> > vExposed;
+    Array aCollateral;
     BOOST_FOREACH(const COutput& out, vCoins)
     {
         const CTxOut& txout = out.tx->vout[out.i];
         if (!out.fSpendable || out.nDepth < nMinConf || txout.IsAnonOutput())
             continue;
         SweepExposure e = ClassifyExposure(txout.scriptPubKey, setPublished);
-        if (e != EXPOSURE_NONE)
-            vExposed.push_back(std::make_pair(out, e));
+        if (e == EXPOSURE_NONE)
+            continue;
+        if (IsSweepCollateral(COutPoint(out.tx->GetHash(), out.i), txout.nValue, GetMNCollateral() * COIN, setCollateral))
+        {
+            Object o;
+            o.push_back(Pair("txid", out.tx->GetHash().GetHex()));
+            o.push_back(Pair("vout", out.i));
+            o.push_back(Pair("exposure", SweepExposureName(e)));
+            o.push_back(Pair("amount", ValueFromAmount(txout.nValue)));
+            aCollateral.push_back(o);
+            continue;
+        }
+        vExposed.push_back(std::make_pair(out, e));
     }
     std::sort(vExposed.begin(), vExposed.end(), [](const std::pair<COutput, SweepExposure>& a, const std::pair<COutput, SweepExposure>& b) {
         if (a.first.tx->GetHash() != b.first.tx->GetHash())
@@ -737,6 +764,7 @@ Value sweepexposed(const Array& params, bool fHelp)
     result.push_back(Pair("count", (int)vExposed.size()));
     result.push_back(Pair("total", ValueFromAmount(nTotal)));
     result.push_back(Pair("batches", (int)vBatches.size()));
+    result.push_back(Pair("collateral", aCollateral));
     if (fDryRun)
         return result;
 
@@ -744,6 +772,7 @@ Value sweepexposed(const Array& params, bool fHelp)
     Array aSkipped;
     int nKeysPassed = 0;
     std::string strFailedTx;
+    bool fFailedAbandoned = false;
     auto fnBatch = [&](size_t iBatch)
     {
         const std::vector<size_t>& batch = vBatches[iBatch];
@@ -800,19 +829,21 @@ Value sweepexposed(const Array& params, bool fHelp)
         // The keypool can hand back a key a mined block already paid; draw past it.
         CKeyID keyID;
         int nDraws = 0;
+        std::unique_ptr<CReserveKey> reservekey;
         for (;;)
         {
+            reservekey.reset(new CReserveKey(pwalletMain));
             CPubKey newKey;
-            if (!pwalletMain->GetKeyFromPool(newKey, false))
+            if (!reservekey->GetReservedKey(newKey))
                 throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first");
             keyID = newKey.GetID();
             if (!setPublished.count(keyID) && !setPaid.count(keyID))
                 break;
+            reservekey->KeepKey();
             nKeysPassed++;
             if (++nDraws >= 1000)
                 throw JSONRPCError(RPC_WALLET_ERROR, "keypool returned only keys already seen on chain");
         }
-        setPaid.insert(keyID);
         wtxNew.vout[0].scriptPubKey.SetDestination(keyID);
         {
             int nIn = 0;
@@ -820,19 +851,24 @@ Value sweepexposed(const Array& params, bool fHelp)
                 if (!SignSignature(*pwalletMain, *vExposed[k].first.tx, wtxNew, nIn++))
                     throw JSONRPCError(RPC_WALLET_ERROR, "failed to sign a sweep transaction");
         }
-        pwalletMain->SetAddressBookName(keyID, "sweep");
         {
             CTxDB txdb("r");
             wtxNew.AddSupportingTransactions(txdb);
         }
-        CReserveKey reservekey(pwalletMain);
-        if (!pwalletMain->CommitTransaction(wtxNew, reservekey))
+        if (!pwalletMain->CommitTransaction(wtxNew, *reservekey))
         {
-            LOCK(pwalletMain->cs_wallet);
             if (pwalletMain->mapWallet.count(wtxNew.GetHash()))
+            {
+                reservekey->KeepKey();
+                pwalletMain->SetAddressBookName(keyID, "sweep");
                 strFailedTx = wtxNew.GetHash().GetHex();
+                fFailedAbandoned = pwalletMain->AbandonTransaction(wtxNew.GetHash());
+            }
             throw JSONRPCError(RPC_WALLET_ERROR, "sweep transaction created but not committed; see debug.log");
         }
+        reservekey->KeepKey();
+        setPaid.insert(keyID);
+        pwalletMain->SetAddressBookName(keyID, "sweep");
         b.push_back(Pair("txid", wtxNew.GetHash().GetHex()));
         b.push_back(Pair("address", CBitcoinAddress(keyID).ToString()));
         b.push_back(Pair("fee", ValueFromAmount(nFee)));
@@ -850,7 +886,10 @@ Value sweepexposed(const Array& params, bool fHelp)
         f.push_back(Pair("inputs", (int)vBatches[nDone].size()));
         f.push_back(Pair("error", strError));
         if (!strFailedTx.empty())
+        {
             f.push_back(Pair("txid", strFailedTx));
+            f.push_back(Pair("abandoned", fFailedAbandoned));
+        }
         f.push_back(Pair("code", nCode ? nCode : (int)RPC_WALLET_ERROR));
         f.push_back(Pair("notattempted", (int)(vBatches.size() - nDone - 1)));
         result.push_back(Pair("failed", f));

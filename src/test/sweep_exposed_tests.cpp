@@ -182,4 +182,17 @@ BOOST_AUTO_TEST_CASE(batch_failure_keeps_committed)
     BOOST_CHECK_EQUAL(n, 0U);
 }
 
+BOOST_AUTO_TEST_CASE(collateral_never_swept)
+{
+    const int64_t nColl = GetMNCollateral() * COIN;
+    std::set<COutPoint> setReg;
+    COutPoint a(uint256(1), 0), b(uint256(2), 1);
+    BOOST_CHECK(IsSweepCollateral(a, nColl, nColl, setReg));
+    BOOST_CHECK(!IsSweepCollateral(a, nColl - 1, nColl, setReg));
+    BOOST_CHECK(!IsSweepCollateral(a, 5 * COIN, nColl, setReg));
+    setReg.insert(b);
+    BOOST_CHECK(IsSweepCollateral(b, 5 * COIN, nColl, setReg));
+    BOOST_CHECK(!IsSweepCollateral(COutPoint(uint256(2), 0), 5 * COIN, nColl, setReg));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

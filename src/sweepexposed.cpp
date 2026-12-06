@@ -92,6 +92,11 @@ SweepExposure ClassifyExposure(const CScript& scriptPubKey, const std::set<CKeyI
     return EXPOSURE_NONE;
 }
 
+bool IsSweepCollateral(const COutPoint& outpoint, int64_t nValue, int64_t nCollateralValue, const std::set<COutPoint>& setRegistered)
+{
+    return nValue == nCollateralValue || setRegistered.count(outpoint) > 0;
+}
+
 std::vector<std::vector<size_t> > PlanSweepBatches(size_t n, size_t nMaxInputs)
 {
     std::vector<std::vector<size_t> > v;

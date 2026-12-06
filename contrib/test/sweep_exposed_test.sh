@@ -35,6 +35,35 @@ trap 'rpc stop >/dev/null; iv5_wait_daemons_gone "-datadir=$D" 30 >/dev/null 2>&
 start || fail "daemon start"
 mine_to 340 || fail "mine"
 
+for _ in $(seq 1 20); do
+    python3 -c "import sys; sys.exit(0 if float('$(rpc getbalance | tr -d '"[:space:]')')>25100 else 1)" && break
+    mine_to $(( $(h) + 60 )) || fail "mine for collateral"
+done
+BAL=$(rpc getbalance | tr -d '"[:space:]')
+COLL=0
+if python3 -c "import sys; sys.exit(0 if float('$BAL')>25100 else 1)"; then
+    # A collateral-sized output on a key that has signed.
+    E=$(rpc getnewaddress | tr -d '"[:space:]')
+    F=$(rpc getnewaddress | tr -d '"[:space:]')
+    for x in 5000 5000 5000 5000 5000.02; do rpc sendtoaddress "$F" $x | grep -qi error && fail "fund F"; done
+    mine_to $(( $(h) + 2 )) || fail "mine"
+    IN=$(rpc listunspent 1 9999999 "[\"$F\"]" | js 'import json; print(json.dumps([{"txid":u["txid"],"vout":u["vout"]} for u in d]))')
+    RAW=$(rpc createrawtransaction "$IN" "{\"$E\":25000}" | tr -d '"[:space:]')
+    SIG=$(rpc signrawtransaction "$RAW" | js 'print(d["hex"] if d["complete"] else "")')
+    [ -n "$SIG" ] || fail "sign collateral"
+    CTXID=$(rpc sendrawtransaction "$SIG" | tr -d '"[:space:]')
+    [ ${#CTXID} = 64 ] || fail "send collateral: $CTXID"
+    rpc sendtoaddress "$E" 2 >/dev/null || fail "fund E"
+    mine_to $(( $(h) + 2 )) || fail "mine"
+    read -r ETX EV EAMT < <(rpc listunspent 1 9999999 "[\"$E\"]" | js 'u=sorted(d,key=lambda x:x["amount"])[0]; print(u["txid"],u["vout"],u["amount"])')
+    D2=$(rpc getnewaddress | tr -d '"[:space:]')
+    RAW=$(rpc createrawtransaction "[{\"txid\":\"$ETX\",\"vout\":$EV}]" "{\"$D2\":$(python3 -c "print(round($EAMT-0.01,6))")}" | tr -d '"[:space:]')
+    SIG=$(rpc signrawtransaction "$RAW" | js 'print(d["hex"] if d["complete"] else "")')
+    [ -n "$SIG" ] || fail "sign E spend"
+    rpc sendrawtransaction "$SIG" | grep -qi error && fail "send E spend"
+    mine_to $(( $(h) + 2 )) || fail "mine"
+    COLL=1
+fi
 A=$(rpc getnewaddress | tr -d '"[:space:]')
 B=$(rpc getnewaddress | tr -d '"[:space:]')
 C=$(rpc getnewaddress | tr -d '"[:space:]')
@@ -51,6 +80,7 @@ RAW=$(rpc createrawtransaction "[{\"txid\":\"$ATX\",\"vout\":$AV}]" "{\"$D1\":$(
 SIG=$(rpc signrawtransaction "$RAW" | js 'print(d["hex"] if d["complete"] else "")')
 [ -n "$SIG" ] || fail "sign A spend"
 rpc sendrawtransaction "$SIG" | grep -qi error && fail "send A spend"
+
 
 # Pay C's own key as P2PK.
 UC=$(rpc listunspent 1 9999999 "[\"$C\"]")
@@ -76,6 +106,15 @@ assert any(e['txid']=='$PTX' and e['exposure']=='p2pk' for e in d['exposed']), d
 assert not any(a=='$B' for a,_ in ex), ex
 assert not any(a=='$D1' for a,_ in ex), ex
 " || fail "dryrun classification"
+if [ $COLL = 1 ]; then
+    echo "$DRY" | js "
+assert any(c['txid']=='$CTXID' and c['amount']==25000 for c in d['collateral']), d['collateral']
+assert not any(e['txid']=='$CTXID' and e['amount']==25000 for e in d['exposed']), d['exposed']
+" || fail "collateral not held back"
+    echo "collateral output $CTXID listed, not swept"
+else
+    echo "SKIP collateral check: balance $BAL"
+fi
 
 R=$(rpc sweepexposed false 1 50)
 echo "$R" | js 'print("swept", len(d["swept"]), "skipped", len(d["skipped"]), "keyspassed", d["keyspassed"])'
@@ -110,8 +149,13 @@ assert ('$PTX',$PVOUT) in ins, ins
 " || fail "P2PK output $PTX:$PVOUT not swept"
 rpc gettxout "$PTX" "$PVOUT" | grep -q '"value"' && fail "P2PK output still unspent"
 echo "P2PK output $PTX:$PVOUT swept"
+if [ $COLL = 1 ]; then
+    rpc listunspent 1 9999999 "[\"$E\"]" | js "assert any(u['txid']=='$CTXID' and u['amount']==25000 for u in d)" || fail "collateral was spent"
+    echo "collateral output still unspent"
+fi
 AFTER=$(rpc sweepexposed)
 echo "$AFTER" | js "
 assert d['count']==0, d['exposed']
+assert len(d['collateral'])==$COLL, d['collateral']
 " || fail "after sweep: $AFTER"
 echo "PASS"

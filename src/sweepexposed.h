@@ -13,6 +13,7 @@
 #include <vector>
 
 class CTransaction;
+class COutPoint;
 
 enum SweepExposure
 {
@@ -33,6 +34,9 @@ SweepExposure ClassifyExposure(const CScript& scriptPubKey, const std::set<CKeyI
 
 // Inserts the key IDs of both the compressed and uncompressed forms of pk.
 void AddPublishedKey(const CPubKey& pk, std::set<CKeyID>& setOut);
+
+// True for an output sweepexposed must never spend: the collateralnode amount or a registered outpoint.
+bool IsSweepCollateral(const COutPoint& outpoint, int64_t nValue, int64_t nCollateralValue, const std::set<COutPoint>& setRegistered);
 
 // Splits n inputs into consecutive batches of at most nMaxInputs.
 std::vector<std::vector<size_t> > PlanSweepBatches(size_t n, size_t nMaxInputs);
