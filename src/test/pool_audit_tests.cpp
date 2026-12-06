@@ -91,6 +91,47 @@ BOOST_AUTO_TEST_CASE(vnext_recompute_skips_others_and_refuses_bad_payload)
     BOOST_CHECK(!AccumulatePrivacyVNextPoolAudit(vtx, tally, strError));
     BOOST_CHECK(strError.find("IV5 tx") != std::string::npos);
     BOOST_CHECK_EQUAL(tally.nBalance, 0);
+    BOOST_CHECK(!tally.fOutOfRange); // a read failure, not a verdict
+}
+
+BOOST_AUTO_TEST_CASE(underflow_is_a_mismatch)
+{
+    CPoolAuditPool pool;
+    pool.fActive = true;
+    pool.fHaveRecord = true;
+    std::string strError;
+    std::vector<CTransaction> vtx(1, ShieldedTx(1, 1));
+    BOOST_CHECK(!AccumulateShieldedPoolAudit(vtx, pool.tally, strError));
+    BOOST_CHECK(pool.tally.fOutOfRange);
+    BOOST_CHECK_EQUAL(pool.tally.nBalance, pool.nRecorded);
+    BOOST_CHECK(!pool.Matches());
+
+    CPoolAuditTally tally;
+    vtx[0] = ShieldedTx(std::numeric_limits<int64_t>::min(), 1);
+    BOOST_CHECK(!AccumulateShieldedPoolAudit(vtx, tally, strError));
+    BOOST_CHECK(tally.fOutOfRange);
+}
+
+BOOST_AUTO_TEST_CASE(checkpoint_round_trip)
+{
+    CPoolAuditCheckpoint cp;
+    cp.nHeight = 8150040;
+    cp.hashBlock = uint256(7);
+    cp.nShieldedBalance = 1;
+    cp.nShieldedDeposits = 2;
+    cp.nShieldedReleases = 3;
+    cp.nVNextBalance = 4;
+    cp.nVNextDeposits = 5;
+    cp.nVNextReleases = 6;
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << cp;
+    CPoolAuditCheckpoint out;
+    ss >> out;
+    BOOST_CHECK_EQUAL(out.nVersion, 1);
+    BOOST_CHECK_EQUAL(out.nHeight, 8150040);
+    BOOST_CHECK(out.hashBlock == uint256(7));
+    BOOST_CHECK_EQUAL(out.nShieldedBalance + out.nShieldedDeposits + out.nShieldedReleases, 6);
+    BOOST_CHECK_EQUAL(out.nVNextBalance + out.nVNextDeposits + out.nVNextReleases, 15);
 }
 
 BOOST_AUTO_TEST_CASE(verdict)

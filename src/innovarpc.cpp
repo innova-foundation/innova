@@ -1841,6 +1841,7 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "listsinceblock"         && n > 1) ConvertTo<int64_t>(params[1]);
 
     if (strMethod == "z_shieldall"           && n > 1) ConvertTo<int64_t>(params[1]);
+    if (strMethod == "z_poolaudit"           && n > 0) ConvertTo<bool>(params[0]);
     if (strMethod == "iv5migrationshield"    && n > 0) ConvertTo<Array>(params[0]);
     if (strMethod == "iv5migrationshield"    && n > 1) ConvertTo<int64_t>(params[1]);
     if (strMethod == "iv5migrationshield"    && n > 2) ConvertTo<int64_t>(params[2]);

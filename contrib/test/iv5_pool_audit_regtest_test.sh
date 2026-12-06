@@ -399,6 +399,28 @@ for _ in $(seq 1 60); do [ "$(height 0)" -ge "$TIP_H" ] && break; sleep 1; done
 audit_ok "after reconnecting to $(height 0)"
 
 # ============================================================
+header "5b. Resume from the stored checkpoint"
+# ============================================================
+H1="$(jpath "$AUDIT" height)"
+mine_sync $(( $(height 0) + 3 )) || fail "could not mine past the checkpoint"
+audit_ok "after three more blocks"
+if [ "$(jpath "$AUDIT" resumed_from)" = "$H1" ] && [ "$(jpath "$AUDIT" blocks)" -le 3 ]; then
+    success "audit resumed after $H1 and walked $(jpath "$AUDIT" blocks) blocks"
+else
+    fail "audit did not resume from $H1: resumed_from=$(jpath "$AUDIT" resumed_from) blocks=$(jpath "$AUDIT" blocks)"
+fi
+RESUMED="$AUDIT"
+FULL="$(rpc 0 z_poolaudit true)"
+if [ "$(jpath "$FULL" resumed_from)" = "-1" ] && [ "$(jpath "$FULL" status)" = "ok" ] && \
+   [ "$(jpath "$FULL" privacy_vnext.deposits)" = "$(jpath "$RESUMED" privacy_vnext.deposits)" ] && \
+   [ "$(jpath "$FULL" privacy_vnext.releases)" = "$(jpath "$RESUMED" privacy_vnext.releases)" ] && \
+   [ "$(jpath "$FULL" shielded.recomputed)" = "$(jpath "$RESUMED" shielded.recomputed)" ]; then
+    success "a full walk of $(jpath "$FULL" blocks) blocks agrees with the resumed tallies"
+else
+    fail "full walk disagrees with the resumed one: $(echo "$FULL" | head -30)"
+fi
+
+# ============================================================
 header "6. The startup audit"
 # ============================================================
 stop_node 0 || { fail "node0 did not stop"; exit 1; }
