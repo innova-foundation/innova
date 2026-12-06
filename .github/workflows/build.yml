@@ -597,6 +597,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libtiff
             mingw-w64-ucrt-x86_64-libwebp
             mingw-w64-ucrt-x86_64-protobuf
+            mingw-w64-ucrt-x86_64-libb2
             mingw-w64-ucrt-x86_64-nsis
             make
             git
