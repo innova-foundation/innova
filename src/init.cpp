@@ -1455,6 +1455,8 @@ static bool RestoreDAGStateAtStartup()
             if (!g_dagManager.MigrateAnchorRecords(txdbRecords))
                 return InitError(_("DAG anchor records could not be written. Restart with -reindex or resync."));
         }
+        // Trust loaded before the record build is re-read from the records, as every later start does.
+        ReloadDAGEraChainTrust();
         // The lowered floor recoloured every vertex above it, not only the rebuilt ones;
         // the next start trusts records at or below its own clean height as persisted, so
         // the whole window is written back, or a restart would disagree with this start.

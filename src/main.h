@@ -1379,6 +1379,7 @@ void PeriodicHeavierTipRetry();
 bool DAGKnightFollowVirtual(CTxDB& txdb);
 uint256 GetIndexOnlyChainTrust(const CBlockIndex* pindex);
 uint256 GetLoadedChainTrust(CBlockIndex* pindex);
+void ReloadDAGEraChainTrust();
 class CTransaction;
 void SelectMergedReofferTxs(const std::vector<CTransaction>& vtx,
                             const std::set<uint256>& setSkipped,

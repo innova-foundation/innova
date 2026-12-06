@@ -445,6 +445,86 @@ BOOST_AUTO_TEST_CASE(restart_before_the_work_fork_restores_arrival_trust)
         BOOST_CHECK(dag.vBlocks[i]->nChainTrust == vArrival[i]);
 }
 
+// A datadir written without records: the first start builds them, and its trust then matches
+// every later start even when the old persisted scores sit on another scale.
+BOOST_AUTO_TEST_CASE(first_start_after_the_record_build_matches_later_starts)
+{
+    Dag dag;
+    CBlockIndex* base = dag.Add(std::vector<uint256>());
+    CBlockIndex* tip = dag.Chain(base, 2);
+    nRegtestMergesetHeight = tip->nHeight + 1;
+    std::vector<CBlockIndex*> v = dag.Burst(tip, 4);
+    tip = dag.Chain(tip, 2);
+    tip = dag.MergeBurst(tip, v, 4);
+    tip = dag.Chain(tip, 3);
+    BOOST_REQUIRE(!IsDAGWorkActiveAtHeight(tip->nHeight));
+    CBlockIndex* pOldBest = pindexBest;
+    pindexBest = tip;
+
+    std::vector<uint256> vRecord;
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+    {
+        vRecord.push_back(dag.vBlocks[i]->nChainTrust);
+        g_dagManager.TestEraseAnchorRecord(dag.vHashes[i]);
+        g_dagManager.TestSetDAGScore(dag.vHashes[i], vRecord[i] + uint256(1000));
+    }
+    g_dagManager.TestClearAnchorCaches();
+
+    std::vector<std::pair<int, size_t> > vByHeight;
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+        vByHeight.push_back(std::make_pair(dag.vBlocks[i]->nHeight, i));
+    std::sort(vByHeight.begin(), vByHeight.end());
+    for (size_t k = 0; k < vByHeight.size(); k++)
+    {
+        CBlockIndex* p = dag.vBlocks[vByHeight[k].second];
+        p->nChainTrust = GetIndexOnlyChainTrust(p);
+    }
+    for (size_t k = 0; k < vByHeight.size(); k++)
+    {
+        CBlockIndex* p = dag.vBlocks[vByHeight[k].second];
+        p->nChainTrust = GetLoadedChainTrust(p);
+    }
+    BOOST_CHECK(tip->nChainTrust == vRecord.back() + uint256(1000));
+
+    g_dagManager.TestSetAllowFrontierSeed(true);
+    {
+        CTxDB txdb;
+        BOOST_REQUIRE(g_dagManager.MigrateAnchorRecords(txdb));
+    }
+    ReloadDAGEraChainTrust();
+    std::vector<uint256> vFirst;
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+    {
+        vFirst.push_back(dag.vBlocks[i]->nChainTrust);
+        BOOST_CHECK_MESSAGE(vFirst[i] == vRecord[i], "block " << i << " first start differs from its record");
+    }
+    BOOST_CHECK(nBestChainTrust == tip->nChainTrust);
+
+    // The next start reads the records it built.
+    g_dagManager.TestClearAnchorCaches();
+    for (size_t k = 0; k < vByHeight.size(); k++)
+    {
+        CBlockIndex* p = dag.vBlocks[vByHeight[k].second];
+        p->nChainTrust = GetIndexOnlyChainTrust(p);
+    }
+    for (size_t k = 0; k < vByHeight.size(); k++)
+    {
+        CBlockIndex* p = dag.vBlocks[vByHeight[k].second];
+        p->nChainTrust = GetLoadedChainTrust(p);
+    }
+    for (size_t i = 0; i < dag.vBlocks.size(); i++)
+        BOOST_CHECK_MESSAGE(dag.vBlocks[i]->nChainTrust == vFirst[i], "block " << i << " second start differs");
+
+    {
+        CTxDB txdb;
+        BOOST_REQUIRE(txdb.TxnBegin());
+        for (size_t i = 0; i < dag.vHashes.size(); i++)
+            txdb.EraseDAGAnchorRecord(dag.vHashes[i]);
+        BOOST_REQUIRE(txdb.TxnCommit());
+    }
+    pindexBest = pOldBest;
+}
+
 // A restart inside the walk window after DAGKNIGHT reloads every record the fork choice
 // reads, including pre-fork ancestors whose records were built after their links were written.
 static void RestartAfterActivation(int nOffset, bool fDropPreFork)
