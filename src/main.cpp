@@ -18452,6 +18452,42 @@ bool ApplyRules5205LateUpgrade(std::string& strError)
                    (unsigned int)(i + 1), (unsigned int)vSteps.size());
         }
     }
+    // Invalid marks past the fork were set under the older rules; re-judge those blocks.
+    if (fOK)
+    {
+        std::vector<CBlockIndex*> vCleared;
+        for (map<uint256, CBlockIndex*>::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); ++it)
+            if (it->second && it->second->nHeight >= nFork && it->second->IsInvalid())
+                vCleared.push_back(it->second);
+        if (!vCleared.empty())
+        {
+            bool fCommitted = false;
+            if (txdb.TxnBegin())
+            {
+                bool fWritesOK = true;
+                for (size_t i = 0; i < vCleared.size(); i++)
+                {
+                    vCleared[i]->ClearFailed();
+                    fWritesOK = txdb.WriteBlockIndex(CDiskBlockIndex(vCleared[i])) && fWritesOK;
+                    txdb.EraseBlockFailReason(vCleared[i]->GetBlockHash());
+                }
+                if (fWritesOK)
+                    fCommitted = txdb.TxnCommit();
+                else
+                    txdb.TxnAbort();
+            }
+            if (!fCommitted)
+            {
+                strError = "the invalid marks past the fork could not be cleared";
+                fOK = false;
+            }
+            else
+            {
+                DAGKnightVirtualInvalidate();
+                printf("Late upgrade: cleared %u invalid marks past the fork\n", (unsigned int)vCleared.size());
+            }
+        }
+    }
     if (fOK && !g_finalityTracker.RestoreCommittedStateAfterAbort())
     {
         strError = "finality state could not be reloaded after the rewind";
