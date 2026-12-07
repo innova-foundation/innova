@@ -603,9 +603,10 @@ struct MainWalletSwap
 // file, and every case in this binary shares one mock database. Unlock() needs only a
 // master key the passphrase opens and one crypted key to verify it against.
 CWallet* NewCryptedWallet(const SecureString& strPass,
-                          CKeyingMaterial& vMasterKeyOut)
+                          CKeyingMaterial& vMasterKeyOut,
+                          const std::string& strFile = kWalletFile)
 {
-    CWallet* pwallet = new CWallet(kWalletFile);
+    CWallet* pwallet = new CWallet(strFile);
 
     CKeyingMaterial vMasterKey(WALLET_CRYPTO_KEY_SIZE);
     BOOST_REQUIRE(RAND_bytes(&vMasterKey[0], WALLET_CRYPTO_KEY_SIZE) == 1);
@@ -650,10 +651,14 @@ uint256 Iv5SeedEncryptionIV()
 
 // Seal a fresh IV5 seed under the master key and load it in memory. Not via
 // CreatePrivacyVNextSeed: the shared mock database may already hold an "iv5seed".
-void AddSealedIv5Seed(CWallet& wallet, CKeyingMaterial& vMasterKey)
+void AddSealedIv5Seed(CWallet& wallet, CKeyingMaterial& vMasterKey,
+                      const CSecret* pSeed = NULL)
 {
     CSecret seed(32, 0);
-    BOOST_REQUIRE(RAND_bytes(&seed[0], seed.size()) == 1);
+    if (pSeed)
+        seed = *pSeed;
+    else
+        BOOST_REQUIRE(RAND_bytes(&seed[0], seed.size()) == 1);
 
     CPrivacyVNextSeedRecord record;
     record.nGeneration = PRIVACY_VNEXT_WALLET_SEED_GENERATION;
@@ -1430,6 +1435,422 @@ BOOST_AUTO_TEST_CASE(a_block_disconnected_under_the_walk_is_not_applied)
     BOOST_CHECK_EQUAL(wallet.GetPrivacyVNextScanGapCloseStatus(),
                       std::string("complete"));
     BOOST_CHECK_EQUAL(wallet.GetPrivacyVNextScanGapWalkHeight(), -1);
+}
+
+namespace {
+CWalletTx CoinbasePaying(CWallet& wallet, const CKeyID& id, int n)
+{
+    CWalletTx wtx(&wallet);
+    wtx.vin.resize(1);
+    wtx.vin[0].prevout.SetNull();
+    wtx.vin[0].scriptSig = CScript() << (int64_t)n << std::vector<unsigned char>(4, 0);
+    wtx.vout.push_back(CTxOut(COIN, GetScriptForDestination(id)));
+    return wtx;
+}
+
+// Every wallet file in this binary is one mock database: write nothing a later case loads.
+struct RawWalletDB : public CWalletDB
+{
+    explicit RawWalletDB(const std::string& strFile) : CWalletDB(strFile) {}
+    using CWalletDB::Read;
+    using CWalletDB::Write;
+    using CWalletDB::Erase;
+};
+
+void EraseHDRecords(const std::string& strFile, CWallet& wallet)
+{
+    RawWalletDB db(strFile);
+    LOCK(wallet.cs_wallet);
+    for (std::map<CKeyID, CKeyMetadata>::const_iterator it = wallet.mapKeyMetadata.begin();
+         it != wallet.mapKeyMetadata.end(); ++it)
+    {
+        CPubKey pk;
+        if (!wallet.GetPubKey(it->first, pk))
+            continue;
+        db.Erase(std::make_pair(std::string("ckey"), pk));
+        db.Erase(std::make_pair(std::string("key"), pk));
+        db.Erase(std::make_pair(std::string("keymeta"), pk));
+    }
+    db.Erase(std::string("hdchain"));
+    db.Erase(std::string("cbring"));
+}
+
+// Pool entries at indices no other wallet in the binary uses.
+void TopUpIsolatedKeyPool(CWallet& wallet, unsigned int nSize)
+{
+    LOCK(wallet.cs_wallet);
+    wallet.setKeyPool.clear();
+    wallet.setKeyPool.insert(1000000);
+    BOOST_REQUIRE(wallet.TopUpKeyPool(nSize));
+    wallet.setKeyPool.erase(1000000);
+}
+
+CWallet* NewHDWallet(const std::string& strFile, const SecureString& strPass,
+                     const CSecret& seed)
+{
+    CKeyingMaterial vMasterKey;
+    CWallet* pwallet = NewCryptedWallet(strPass, vMasterKey, strFile);
+    AddSealedIv5Seed(*pwallet, vMasterKey, &seed);
+    BOOST_REQUIRE(pwallet->Unlock(strPass));
+    BOOST_REQUIRE(pwallet->IsPrivacyVNextSeedUnlocked());
+    std::string strError;
+    BOOST_REQUIRE_MESSAGE(pwallet->AdoptHDChainFromSeed(strError), strError);
+    return pwallet;
+}
+} // namespace
+
+// An HD wallet pays each found block to a fresh derived key; a wallet restored from the
+// same seed finds every one through the gap-limit look-ahead; a locked wallet with no held
+// key falls back to the ring.
+BOOST_AUTO_TEST_CASE(coinbase_pays_a_fresh_hd_key_per_block_and_a_restore_finds_them)
+{
+    mapArgs["-transparentgaplimit"] = "40";
+    mapArgs["-keypool"] = "0";
+    int nMinVersion = 0;
+    const bool fHadMinVersion =
+        RawWalletDB("wallet-coinbase-hd-test.dat").Read(std::string("minversion"), nMinVersion);
+    CSecret seed(32, 0);
+    BOOST_REQUIRE(RAND_bytes(&seed[0], seed.size()) == 1);
+    const SecureString strPass("coinbasehdpass");
+    const std::string strFile("wallet-coinbase-hd-test.dat");
+    CWallet* pw = NewHDWallet(strFile, strPass, seed);
+
+    std::vector<CWalletTx> vCoinbases;
+    std::vector<CKeyID> vPaid;
+    std::string strErr;
+    CKeyID held;
+    const int nBlocks = 120;
+    const uint32_t nBase = pw->hdChainRecord.nExternalCount;
+    for (int i = 0; i < nBlocks; i++)
+    {
+        CKeyID id, again;
+        BOOST_REQUIRE_MESSAGE(pw->GetCoinbaseKey(id, strErr), strErr);
+        BOOST_CHECK(strErr.empty());
+        BOOST_REQUIRE(pw->GetCoinbaseKey(again, strErr));
+        BOOST_CHECK(id == again);
+        BOOST_REQUIRE(pw->mapHDExternalIndex.count(id));
+        BOOST_CHECK_EQUAL(pw->mapHDExternalIndex[id], nBase + i);
+        BOOST_CHECK(!pw->mapAddressBook.count(id));
+        BOOST_CHECK(std::find(vPaid.begin(), vPaid.end(), id) == vPaid.end());
+        CWalletTx wtx = CoinbasePaying(*pw, id, i + 1);
+        BOOST_REQUIRE(wtx.IsCoinBase());
+        {
+            LOCK2(cs_main, pw->cs_wallet);
+            BOOST_REQUIRE(pw->AddToWallet(wtx));
+        }
+        vPaid.push_back(id);
+        vCoinbases.push_back(wtx);
+    }
+    BOOST_REQUIRE(pw->GetCoinbaseKey(held, strErr));
+    BOOST_CHECK_EQUAL(pw->mapHDExternalIndex[held], nBase + nBlocks);
+    BOOST_CHECK_EQUAL(pw->hdChainRecord.nExternalCount, nBase + nBlocks + 1);
+    BOOST_CHECK(pw->vCoinbaseRing.empty());
+
+    // Persistence: the held key and the issued count are on disk, and a reload maps each
+    // derived key's path back to its index.
+    {
+        RawWalletDB db(strFile);
+        CHDChainRecord rec;
+        BOOST_REQUIRE(db.ReadHDChainRecord(rec));
+        BOOST_CHECK_EQUAL(rec.nExternalCount, nBase + nBlocks + 1);
+        std::pair<std::pair<std::vector<CKeyID>, uint32_t>, CKeyID> cb;
+        BOOST_REQUIRE(db.Read(std::string("cbring"), cb));
+        BOOST_CHECK(cb.second == held);
+        CWallet reloaded;
+        LOCK(reloaded.cs_wallet);
+        reloaded.LoadCoinbaseKeys(cb.first.first, cb.first.second, cb.second);
+        BOOST_CHECK(reloaded.coinbaseHDKey == held);
+        BOOST_FOREACH(const CKeyID& id, vPaid)
+        {
+            CPubKey pk;
+            BOOST_REQUIRE(pw->GetPubKey(id, pk));
+            CKeyMetadata meta;
+            BOOST_REQUIRE(db.Read(std::make_pair(std::string("keymeta"), pk), meta));
+            reloaded.LoadKeyMetadata(pk, meta);
+            BOOST_CHECK_EQUAL(reloaded.mapHDExternalIndex[id], pw->mapHDExternalIndex[id]);
+        }
+    }
+
+    // Restore from the same seed: the look-ahead starts a gap limit past the refilled
+    // keypool and extends as coinbases are seen, so all 120 are found although 120 > 40.
+    CWallet* pr = NewHDWallet("wallet-coinbase-hd-restore.dat", strPass, seed);
+    {
+        LOCK(pr->cs_wallet);
+        BOOST_REQUIRE_MESSAGE(pr->EnsureHDLookahead(0, NULL, strErr), strErr);
+        BOOST_CHECK_EQUAL(pr->hdChainRecord.nExternalCount, nBase);
+        BOOST_CHECK_EQUAL(pr->nHDLookaheadEnd, nBase + 40);
+    }
+    int nFound = 0;
+    BOOST_FOREACH(const CWalletTx& wtx, vCoinbases)
+    {
+        LOCK2(cs_main, pr->cs_wallet);
+        if (pr->AddToWalletIfInvolvingMe(wtx, NULL, true, false))
+            nFound++;
+    }
+    BOOST_CHECK_EQUAL(nFound, nBlocks);
+    BOOST_CHECK_EQUAL(pr->hdChainRecord.nExternalCount, nBase + nBlocks);
+    BOOST_CHECK(pr->nHDLookaheadEnd >= nBase + nBlocks + 20);
+    CKeyID next;
+    BOOST_REQUIRE(pr->GetCoinbaseKey(next, strErr));
+    BOOST_CHECK(next == held);
+
+    // Locked with the held key paid: the ring, drawn from the keypool, takes over; a ring
+    // entry the wallet does not hold is dropped.
+    {
+        TopUpIsolatedKeyPool(*pw, 30);
+        LOCK2(cs_main, pw->cs_wallet);
+        BOOST_REQUIRE(pw->AddToWallet(CoinbasePaying(*pw, held, nBlocks + 1)));
+    }
+    BOOST_CHECK(pw->coinbaseHDKey == CKeyID());
+    BOOST_REQUIRE(pw->Lock());
+    CKeyID bogus;
+    bogus.begin()[0] = 1;
+    pw->vCoinbaseRing.assign(1, bogus);
+    pw->fCoinbaseRingChecked = false;
+    CKeyID fallback;
+    BOOST_REQUIRE_MESSAGE(pw->GetCoinbaseKey(fallback, strErr), strErr);
+    BOOST_CHECK(strErr.empty());
+    BOOST_CHECK_EQUAL(pw->vCoinbaseRing.size(), (size_t)CWallet::COINBASE_RING_SIZE);
+    BOOST_CHECK(std::find(pw->vCoinbaseRing.begin(), pw->vCoinbaseRing.end(), bogus) ==
+                pw->vCoinbaseRing.end());
+    BOOST_CHECK(pw->HaveKey(fallback));
+    BOOST_CHECK(std::find(vPaid.begin(), vPaid.end(), fallback) == vPaid.end());
+    BOOST_CHECK(pw->coinbaseHDKey == CKeyID());
+
+    mapArgs.erase("-transparentgaplimit");
+    mapArgs.erase("-keypool");
+    {
+        RawWalletDB db(strFile);
+        LOCK(pw->cs_wallet);
+        BOOST_FOREACH(int64_t n, pw->setKeyPool)
+            db.ErasePool(n);
+        if (fHadMinVersion)
+            db.Write(std::string("minversion"), nMinVersion);
+        else
+            db.Erase(std::string("minversion"));
+    }
+    EraseHDRecords(strFile, *pw);
+    EraseHDRecords(strFile, *pr);
+    delete pr;
+    delete pw;
+}
+
+namespace {
+struct HDCaseArgs
+{
+    int nMinVersion = 0;
+    bool fHadMinVersion;
+    std::string strFile;
+    explicit HDCaseArgs(const std::string& f) : strFile(f)
+    {
+        mapArgs["-transparentgaplimit"] = "40";
+        mapArgs["-keypool"] = "0";
+        fHadMinVersion = RawWalletDB(f).Read(std::string("minversion"), nMinVersion);
+    }
+    ~HDCaseArgs()
+    {
+        mapArgs.erase("-transparentgaplimit");
+        mapArgs.erase("-keypool");
+        RawWalletDB db(strFile);
+        if (fHadMinVersion)
+            db.Write(std::string("minversion"), nMinVersion);
+        else
+            db.Erase(std::string("minversion"));
+        db.Erase(std::string("hdscangap"));
+    }
+};
+
+void ErasePoolEntries(const std::string& strFile, CWallet& wallet)
+{
+    RawWalletDB db(strFile);
+    LOCK(wallet.cs_wallet);
+    BOOST_FOREACH(int64_t n, wallet.setKeyPool)
+        db.ErasePool(n);
+}
+} // namespace
+
+// A locked restore syncing by block connect records a gap at the first block paying a key
+// within a gap of the look-ahead end; the unlock rescan closes it and finds every coinbase.
+// A locked rescan that fails part way leaves the gap at its start height.
+BOOST_AUTO_TEST_CASE(locked_connect_records_a_transparent_gap_closed_on_unlock)
+{
+    const std::string strFile("wallet-hd-connect-test.dat");
+    HDCaseArgs args(strFile);
+    CSecret seed(32, 0);
+    BOOST_REQUIRE(RAND_bytes(&seed[0], seed.size()) == 1);
+    const SecureString strPass("hdconnectpass");
+    CWallet* pw = NewHDWallet(strFile, strPass, seed);
+
+    RescanChain chain;
+    std::set<uint256> setCoinbases;
+    std::string strErr;
+    const int nBlocks = 5, nPerBlock = 20;
+    for (int h = 1; h <= nBlocks; h++)
+    {
+        std::vector<CTransaction> vtx;
+        for (int i = 0; i < nPerBlock; i++)
+        {
+            CKeyID id;
+            BOOST_REQUIRE_MESSAGE(pw->GetCoinbaseKey(id, strErr), strErr);
+            CWalletTx wtx = CoinbasePaying(*pw, id, h * 1000 + i);
+            {
+                LOCK2(cs_main, pw->cs_wallet);
+                BOOST_REQUIRE(pw->AddToWallet(wtx));
+            }
+            vtx.push_back(wtx);
+            setCoinbases.insert(wtx.GetHash());
+        }
+        chain.Add(h, vtx);
+    }
+    chain.Add(nBlocks + 1);
+    pindexGenesisBlock = chain.Head();
+
+    CWallet* pr = NewHDWallet("wallet-hd-connect-restore.dat", strPass, seed);
+    const uint32_t nBase = pr->hdChainRecord.nExternalCount;
+    {
+        LOCK(pr->cs_wallet);
+        BOOST_REQUIRE_MESSAGE(pr->EnsureHDLookahead(0, NULL, strErr), strErr);
+        BOOST_REQUIRE_EQUAL(pr->nHDLookaheadEnd, nBase + 40);
+    }
+    BOOST_REQUIRE(pr->Lock());
+    int nFound = 0;
+    for (size_t i = 0; i < chain.vIndex.size(); i++)
+    {
+        CBlock block;
+        BOOST_REQUIRE(block.ReadFromDisk(chain.vIndex[i], true));
+        BOOST_FOREACH(const CTransaction& tx, block.vtx)
+        {
+            LOCK2(cs_main, pr->cs_wallet);
+            if (pr->AddToWalletIfInvolvingMe(tx, &block, true, false))
+                nFound++;
+        }
+    }
+    BOOST_CHECK_EQUAL(nFound, 40);
+    BOOST_CHECK_EQUAL(pr->nHDScanGapHeight, 1);
+    {
+        RawWalletDB db("wallet-hd-connect-restore.dat");
+        int nOnDisk = -1;
+        BOOST_CHECK(db.Read(std::string("hdscangap"), nOnDisk));
+        BOOST_CHECK_EQUAL(nOnDisk, 1);
+    }
+    {
+        // A second locked rescan must keep the gap.
+        int nFound2 = -1;
+        std::string strError2;
+        pr->ScanForWalletTransactionsChecked(chain.vIndex[0], true, nFound2, strError2);
+        BOOST_CHECK_EQUAL(pr->nHDScanGapHeight, 1);
+    }
+
+    BOOST_REQUIRE(pr->Unlock(strPass));
+    BOOST_REQUIRE(pr->HDScanGapClosePending());
+    {
+        // CloseHDScanGap's rescan, from the recorded height.
+        LOCK2(cs_main, pr->cs_wallet);
+        int nScanFound = 0;
+        BOOST_REQUIRE_MESSAGE(pr->ScanForWalletTransactionsChecked(chain.vIndex[0], true,
+                                                                    nScanFound, strErr), strErr);
+    }
+    BOOST_CHECK_EQUAL(pr->nHDScanGapHeight, -1);
+    BOOST_FOREACH(const uint256& h, setCoinbases)
+        BOOST_CHECK(pr->mapWallet.count(h));
+    BOOST_CHECK_EQUAL(pr->hdChainRecord.nExternalCount, nBase + nBlocks * nPerBlock);
+
+    // A locked rescan that fails after running short keeps the gap at its start height.
+    CWallet* p2 = NewHDWallet("wallet-hd-connect-restore2.dat", strPass, seed);
+    {
+        LOCK(p2->cs_wallet);
+        BOOST_REQUIRE(p2->EnsureHDLookahead(0, NULL, strErr));
+    }
+    BOOST_REQUIRE(p2->Lock());
+    chain.RemoveShieldedSnapshot(nBlocks);
+    {
+        LOCK2(cs_main, p2->cs_wallet);
+        int nScanFound = 0;
+        BOOST_CHECK(!p2->ScanForWalletTransactionsChecked(chain.vIndex[0], true,
+                                                         nScanFound, strErr));
+    }
+    BOOST_CHECK_EQUAL(p2->nHDScanGapHeight, 1);
+
+    ErasePoolEntries(strFile, *pw);
+    EraseHDRecords(strFile, *pw);
+    EraseHDRecords(strFile, *pr);
+    EraseHDRecords(strFile, *p2);
+    delete p2;
+    delete pr;
+    delete pw;
+}
+
+// Adopting a phrase drops the pre-phrase coinbase ring and pooled keys; the refilled pool is
+// derived, sits above any reserved index, and a late return of a dropped entry is ignored.
+BOOST_AUTO_TEST_CASE(adopt_drops_pre_phrase_coinbase_and_pool_keys)
+{
+    const std::string strFile("wallet-hd-adopt-test.dat");
+    HDCaseArgs args(strFile);
+    mapArgs["-keypool"] = "5";
+    CSecret seed(32, 0);
+    BOOST_REQUIRE(RAND_bytes(&seed[0], seed.size()) == 1);
+    const SecureString strPass("hdadoptpass");
+    CKeyingMaterial vMasterKey;
+    CWallet* pw = NewCryptedWallet(strPass, vMasterKey, strFile);
+    AddSealedIv5Seed(*pw, vMasterKey, &seed);
+    BOOST_REQUIRE(pw->Unlock(strPass));
+    TopUpIsolatedKeyPool(*pw, 30);
+
+    std::string strErr;
+    CKeyID pre;
+    BOOST_REQUIRE_MESSAGE(pw->GetCoinbaseKey(pre, strErr), strErr);
+    BOOST_REQUIRE(!pw->vCoinbaseRing.empty());
+    const std::vector<CKeyID> vOldRing = pw->vCoinbaseRing;
+    std::set<CKeyID> setOldPool;
+    pw->GetAllReserveKeys(setOldPool);
+    int64_t nReserved = -1;
+    CKeyPool reserved;
+    pw->ReserveKeyFromKeyPool(nReserved, reserved);
+    BOOST_REQUIRE(nReserved >= 0);
+
+    BOOST_REQUIRE_MESSAGE(pw->AdoptHDChainFromSeed(strErr), strErr);
+    BOOST_CHECK(pw->vCoinbaseRing.empty());
+    BOOST_CHECK(pw->coinbaseHDKey == CKeyID());
+    {
+        LOCK(pw->cs_wallet);
+        BOOST_CHECK_EQUAL(pw->setKeyPool.size(), (size_t)5);
+        BOOST_FOREACH(int64_t n, pw->setKeyPool)
+            BOOST_CHECK(n > nReserved);
+    }
+    pw->ReturnKey(nReserved);
+    std::set<CKeyID> setNewPool;
+    pw->GetAllReserveKeys(setNewPool);
+    BOOST_CHECK_EQUAL(setNewPool.size(), (size_t)5);
+    BOOST_FOREACH(const CKeyID& id, setNewPool)
+    {
+        BOOST_CHECK(pw->mapHDExternalIndex.count(id));
+        BOOST_CHECK(!setOldPool.count(id));
+    }
+    {
+        RawWalletDB db(strFile);
+        std::pair<std::pair<std::vector<CKeyID>, uint32_t>, CKeyID> cb;
+        BOOST_REQUIRE(db.Read(std::string("cbring"), cb));
+        BOOST_CHECK(cb.first.first.empty());
+        BOOST_CHECK(cb.second == CKeyID());
+    }
+
+    // Locked mining after the adopt never pays a pre-phrase key.
+    BOOST_REQUIRE(pw->Lock());
+    pw->vCoinbaseRing = vOldRing;
+    pw->fCoinbaseRingChecked = false;
+    CKeyID next;
+    BOOST_REQUIRE_MESSAGE(pw->GetCoinbaseKey(next, strErr), strErr);
+    BOOST_CHECK(pw->mapHDExternalIndex.count(next));
+    BOOST_FOREACH(const CKeyID& id, pw->vCoinbaseRing)
+        BOOST_CHECK(std::find(vOldRing.begin(), vOldRing.end(), id) == vOldRing.end());
+
+    ErasePoolEntries(strFile, *pw);
+    {
+        RawWalletDB db(strFile);
+        db.ErasePool(nReserved);
+    }
+    EraseHDRecords(strFile, *pw);
+    delete pw;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

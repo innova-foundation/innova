@@ -787,7 +787,14 @@ bool CreateTransactionWithInputTx(const vector<pair<CScript, int64_t> >& vecSend
                     }
                     // coin control: send change to custom address
                     else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    {
+                        if (ScriptMatchesAnyInput(pwalletMain, GetScriptForDestination(coinControl->destChange), setCoins))
+                        {
+                            strFailReason = _("Change address must not be the address of a spent input");
+                            return false;
+                        }
                         scriptChange.SetDestination(coinControl->destChange);
+                    }
 
                     // no coin control: send change to newly generated address
                     else

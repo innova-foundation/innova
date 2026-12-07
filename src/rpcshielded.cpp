@@ -451,7 +451,13 @@ Value z_importphrase(const Array& params, bool fHelp)
             "addressindexcount is how many shielded addresses the original wallet had\n"
             "issued, if known. It is only a starting point: the scan looks a further\n"
             "window past it and moves forward as it finds notes, so the count matters\n"
-            "only if the original left a long run of addresses unused.\n");
+            "only if the original left a long run of addresses unused.\n"
+            "\n"
+            "Transparent keys are derived -transparentgaplimit past the highest one used;\n"
+            "run scanforalltxns 0 while unlocked to find transparent funds, mined coinbases\n"
+            "included. A -rescan restart of an encrypted wallet starts locked: it records a\n"
+            "transparent scan gap and rescans from it on the next unlock.\n"
+            "Re-running with the same phrase resumes an import that failed part way.\n");
 
     EnsureWalletIsUnlocked();
 
@@ -481,13 +487,29 @@ Value z_importphrase(const Array& params, bool fHelp)
     }
     const bool fRescan = params.size() > 2 ? params[2].get_bool() : true;
 
-    if (!pwalletMain->ImportPrivacyVNextSeed(seed, nAddressIndexHint, strError))
+    if (!pwalletMain->HoldsPrivacyVNextSeed(seed) &&
+        !pwalletMain->ImportPrivacyVNextSeed(seed, nAddressIndexHint, strError))
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
-    if (!pwalletMain->AdoptHDChainFromSeed(strError))
+    bool fHasChain;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        fHasChain = pwalletMain->hdChainRecord.IsPresent();
+    }
+    if (!fHasChain && !pwalletMain->AdoptHDChainFromSeed(strError))
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
+    uint32_t nLookahead = 0;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        // The phrase may predate this wallet: no birthday skip on a rescan.
+        pwalletMain->nTimeFirstKey = 1;
+        if (!pwalletMain->EnsureHDLookahead(0, NULL, strError))
+            throw JSONRPCError(RPC_WALLET_ERROR, strError);
+        nLookahead = pwalletMain->nHDLookaheadEnd;
+    }
 
     Object result;
     result.push_back(Pair("shielded_seed_restored", true));
+    result.push_back(Pair("transparent_lookahead", (int64_t)nLookahead));
     result.push_back(Pair("transparent_hd", true));
     result.push_back(Pair("path", HDKeyPath(HD_CHAIN_EXTERNAL, 0)));
 
@@ -3225,6 +3247,11 @@ Value z_getshieldedinfo(const Array& params, bool fHelp)
                            pwalletMain->GetPrivacyVNextScanGapWalkHeight()));
         obj.push_back(Pair("privacy_vnext_scan_gap_close_error",
                            pwalletMain->GetPrivacyVNextScanGapCloseError()));
+        // Transparent rescan gap left by a locked rescan; -1 means none.
+        {
+            LOCK(pwalletMain->cs_wallet);
+            obj.push_back(Pair("transparent_scan_gap_height", pwalletMain->nHDScanGapHeight));
+        }
     }
     obj.push_back(Pair("privacy_vnext_max_inputs",
                        (int)vnextAbi.nMaxInputs));

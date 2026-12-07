@@ -646,6 +646,25 @@ bool Fail(std::string& strErrorOut, const std::string& strError)
     strErrorOut = strError;
     return false;
 }
+
+bool ParseHDExternalIndex(const std::string& strPath, uint32_t& nIndexOut)
+{
+    std::string strBase = HDKeyPath(HD_CHAIN_EXTERNAL, 0);
+    strBase.resize(strBase.size() - 1);
+    if (strPath.size() <= strBase.size() || strPath.compare(0, strBase.size(), strBase) != 0)
+        return false;
+    uint64_t n = 0;
+    for (size_t i = strBase.size(); i < strPath.size(); i++)
+    {
+        if (strPath[i] < '0' || strPath[i] > '9' || n > 0x7fffffffu)
+            return false;
+        n = n * 10 + (strPath[i] - '0');
+    }
+    if (n >= BIP32_HARDENED)
+        return false;
+    nIndexOut = (uint32_t)n;
+    return true;
+}
 } // namespace
 
 // Next key on a chain, derived from the recovery phrase when the wallet has one.
@@ -745,12 +764,17 @@ CPubKey CWallet::GenerateNewKey(unsigned int nChain)
     if (!pubkey.IsValid())
         throw std::runtime_error("CWallet::GenerateNewKey() : GetPubKey returned invalid key");
 
-    // Create new metadata
+    // Create new metadata; a look-ahead key keeps its earlier creation time.
     int64_t nCreationTime = GetTime();
+    std::map<CKeyID, CKeyMetadata>::const_iterator itMeta = mapKeyMetadata.find(pubkey.GetID());
+    if (itMeta != mapKeyMetadata.end() && !strHDPath.empty() &&
+        itMeta->second.strHDKeyPath == strHDPath)
+        nCreationTime = itMeta->second.nCreateTime;
     CKeyMetadata metadata(nCreationTime);
     metadata.strHDKeyPath = strHDPath;
     mapKeyMetadata[pubkey.GetID()] = metadata;
-    if (!nTimeFirstKey || nCreationTime < nTimeFirstKey)
+    NoteHDKeyMetadata(pubkey.GetID(), metadata);
+    if (!nTimeFirstKey || (nCreationTime && nCreationTime < nTimeFirstKey))
         nTimeFirstKey = nCreationTime;
 
     if (!AddKey(key))
@@ -789,6 +813,7 @@ bool CWallet::AddKeyInDBTxn(CWalletDB* pdb, const CKey& key)
 
     if (!CCryptoKeyStore::AddKey(key))
     {
+        pwalletdbEncryption = pwalletdbEncryptionOld;
         printf("CCryptoKeyStore::AddKey failed.\n");
         return false;
     };
@@ -832,7 +857,183 @@ bool CWallet::LoadKeyMetadata(const CPubKey &pubkey, const CKeyMetadata &meta)
         nTimeFirstKey = meta.nCreateTime;
 
     mapKeyMetadata[pubkey.GetID()] = meta;
+    NoteHDKeyMetadata(pubkey.GetID(), meta);
     return true;
+}
+
+unsigned int CWallet::TransparentGapLimit()
+{
+    int64_t n = GetArg("-transparentgaplimit", DEFAULT_TRANSPARENT_GAP_LIMIT);
+    return (unsigned int)std::max<int64_t>(20, std::min<int64_t>(n, 100000));
+}
+
+void CWallet::NoteHDKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta)
+{
+    uint32_t nIndex;
+    if (!meta.IsHDDerived() || !ParseHDExternalIndex(meta.strHDKeyPath, nIndex))
+        return;
+    mapHDExternalIndex[keyID] = nIndex;
+    nHDLookaheadEnd = std::max(nHDLookaheadEnd, nIndex + 1);
+}
+
+// Keep derived external keys a full gap limit past max(nUsedEnd, issued count). nMaxNew
+// bounds the derivations in one call (0 = none).
+bool CWallet::EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& strError,
+                                uint32_t nMaxNew)
+{
+    AssertLockHeld(cs_wallet);
+    strError.clear();
+    if (!hdChainRecord.IsPresent())
+        return true;
+    const uint32_t nGap = TransparentGapLimit();
+    const uint32_t nBase = std::max(nUsedEnd, hdChainRecord.nExternalCount);
+    if (nHDLookaheadEnd >= nBase + nGap)
+        return true;
+    if (IsLocked() || !IsPrivacyVNextSeedUnlocked())
+    {
+        strError = "wallet locked: transparent look-ahead not extended";
+        if (!fHDLookaheadLockedLogged)
+            printf("HD: %s past index %u\n", strError.c_str(), nHDLookaheadEnd);
+        fHDLookaheadLockedLogged = true;
+        return false;
+    }
+    std::vector<unsigned char> vEntropy(vchPrivacyVNextSeed.begin(), vchPrivacyVNextSeed.end());
+    struct Wipe
+    {
+        std::vector<unsigned char>& v;
+        ~Wipe() { if (!v.empty()) OPENSSL_cleanse(&v[0], v.size()); }
+    } wipeEntropy = {vEntropy};
+    if (vEntropy.size() != BIP39_ENTROPY_BYTES)
+        return Fail(strError, "the wallet's seed is not a recovery phrase's entropy");
+    CExtKey account;
+    if (!HDAccountKeyFromEntropy(vEntropy, account, strError))
+        return false;
+
+    std::unique_ptr<CWalletDB> pdbOwned;
+    if (!pdb && fFileBacked)
+    {
+        pdbOwned.reset(new CWalletDB(strWalletFile));
+        pdb = pdbOwned.get();
+    }
+    const uint32_t nFrom = std::max(nHDLookaheadEnd, hdChainRecord.nExternalCount);
+    uint32_t nEnd = nBase + nGap;
+    if (nMaxNew && nEnd - nFrom > nMaxNew)
+        nEnd = nFrom + nMaxNew;
+    uint32_t nAdded = 0;
+    for (uint32_t i = nFrom; i < nEnd; i++)
+    {
+        CKey key;
+        if (!HDDeriveTransparentKey(account, HD_CHAIN_EXTERNAL, i, key, strError))
+            return false;
+        const CPubKey pubkey = key.GetPubKey();
+        CKeyMetadata meta(nTimeFirstKey);
+        meta.strHDKeyPath = HDKeyPath(HD_CHAIN_EXTERNAL, i);
+        if (!HaveKey(pubkey.GetID()))
+        {
+            mapKeyMetadata[pubkey.GetID()] = meta;
+            if (pdb ? !AddKeyInDBTxn(pdb, key) : !CCryptoKeyStore::AddKey(key))
+                return Fail(strError, "could not store a look-ahead key");
+            nAdded++;
+        }
+        NoteHDKeyMetadata(pubkey.GetID(), meta);
+    }
+    nHDLookaheadEnd = std::max(nHDLookaheadEnd, nEnd);
+    if (nAdded)
+        printf("HD: transparent look-ahead to index %u (+%u)\n", nHDLookaheadEnd, nAdded);
+    return true;
+}
+
+// An output paying a derived external key moves the issued count past it, so the key is
+// never handed out again, and extends the look-ahead once one is established.
+void CWallet::MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb, int nHeight)
+{
+    AssertLockHeld(cs_wallet);
+    if (mapHDExternalIndex.empty() || !hdChainRecord.IsPresent())
+        return;
+    bool fFound = false;
+    uint32_t nMax = 0;
+    BOOST_FOREACH(const CTxOut& out, tx.vout)
+    {
+        CTxDestination dest;
+        if (!ExtractDestination(out.scriptPubKey, dest))
+            continue;
+        const CKeyID* pid = boost::get<CKeyID>(&dest);
+        if (!pid)
+            continue;
+        std::map<CKeyID, uint32_t>::const_iterator it = mapHDExternalIndex.find(*pid);
+        if (it == mapHDExternalIndex.end())
+            continue;
+        if (fHDScanActive)
+            setHDUsedSeen.insert(*pid);
+        nMax = fFound ? std::max(nMax, it->second) : it->second;
+        fFound = true;
+    }
+    if (!fFound)
+        return;
+    const bool fLookahead = nHDLookaheadEnd > hdChainRecord.nExternalCount;
+    if (nMax >= hdChainRecord.nExternalCount)
+    {
+        CHDChainRecord advanced = hdChainRecord;
+        advanced.nExternalCount = nMax + 1;
+        bool fWritten = pdb ? pdb->WriteHDChainRecord(advanced)
+                            : (!fFileBacked || CWalletDB(strWalletFile).WriteHDChainRecord(advanced));
+        if (!fWritten)
+        {
+            printf("HD: could not record external index %u as used\n", nMax);
+            return;
+        }
+        hdChainRecord = advanced;
+    }
+    if (!fLookahead)
+        return;
+    // Block connect extends at most 64 keys a call unless near the end.
+    const uint32_t nGap = TransparentGapLimit();
+    const bool fNearEnd = nHDLookaheadEnd < nMax + 1 + nGap / 2;
+    std::string strError;
+    if (EnsureHDLookahead(nMax + 1, pdb, strError, (fHDScanActive || fNearEnd) ? 0 : 64))
+        return;
+    if ((!IsLocked() && IsPrivacyVNextSeedUnlocked()) || nHDLookaheadEnd >= nMax + 1 + nGap)
+        return;
+    // Locked with a paid index within a gap of the end: later outputs may go unseen.
+    if (fHDScanActive)
+        fHDLookaheadShort = true;
+    const int nGapHeight = fHDScanActive ? nHDScanStartHeight : std::max(0, nHeight);
+    const int nPrev = nHDScanGapHeight;
+    if (!MarkHDScanGap(nGapHeight))
+        printf("HD: could not record the transparent scan gap at height %d\n", nGapHeight);
+    else if (nHDScanGapHeight != nPrev)
+        printf("HD: wallet locked, transparent outputs from height %d are rescanned on unlock\n",
+               nHDScanGapHeight);
+}
+
+// Drop keypool entries a rescan found already paid, so they are not issued again.
+unsigned int CWallet::PruneUsedKeyPool()
+{
+    AssertLockHeld(cs_wallet);
+    unsigned int nPruned = 0;
+    if (setHDUsedSeen.empty())
+        return 0;
+    if (fFileBacked)
+    {
+        CWalletDB walletdb(strWalletFile);
+        std::set<int64_t> setPool = setKeyPool;
+        BOOST_FOREACH(int64_t nIndex, setPool)
+        {
+            CKeyPool keypool;
+            if (!walletdb.ReadPool(nIndex, keypool))
+                continue;
+            if (setHDUsedSeen.count(keypool.vchPubKey.GetID()))
+            {
+                walletdb.ErasePool(nIndex);
+                setKeyPool.erase(nIndex);
+                nPruned++;
+            }
+        }
+    }
+    setHDUsedSeen.clear();
+    if (nPruned)
+        printf("HD: removed %u already-paid keys from the keypool\n", nPruned);
+    return nPruned;
 }
 
 bool CWallet::LoadCryptedKey(const CPubKey &vchPubKey, const std::vector<unsigned char> &vchCryptedSecret)
@@ -1016,6 +1217,11 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
                 printf("IV5 scan gap at height %d queued for reprocessing; watch "
                        "privacy_vnext_scan_gap_close in z_getshieldedinfo\n", nScanGap);
         }
+        if (nHDScanGapHeight >= 0)
+        {
+            fHDScanGapCloseRequested = true;
+            printf("transparent scan gap at height %d queued for rescan\n", nHDScanGapHeight);
+        }
 		    ProcessLockedAnonOutputs(); //Process Locked Anon Outputs when unlocked, I n n o v a - v3.1
         SecureMsgWalletUnlocked();
         return true;
@@ -1157,6 +1363,22 @@ bool CWallet::AdoptHDChainFromSeed(std::string& strErrorOut)
     hdChainRecord = record;
     printf("HD: adopted a recovery phrase for the existing seed, %s\n",
            HDKeyPath(HD_CHAIN_EXTERNAL, 0).c_str());
+    // Pre-phrase coinbase keys are outside the phrase: drop them.
+    vCoinbaseRing.clear();
+    nCoinbaseRingPos = 0;
+    coinbaseHDKey = CKeyID();
+    fCoinbaseRingChecked = false;
+    // Pooled keys predate the phrase; refill so new addresses and change are derived.
+    if (!NewKeyPool())
+    {
+        strErrorOut = "could not refill the key pool from the phrase";
+        return false;
+    }
+    if (!WriteCoinbaseKeys(&walletdb))
+    {
+        strErrorOut = "could not reset the coinbase keys";
+        return false;
+    }
     return true;
 }
 
@@ -1969,6 +2191,34 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdb)
         CWalletTx& wtx = (*ret.first).second;
         wtx.BindWallet(this);
         bool fInsertedNew = ret.second;
+        if (wtx.IsCoinBase() && (coinbaseHDKey != CKeyID() || !vCoinbaseRing.empty()))
+        {
+            const bool fHD = coinbaseHDKey != CKeyID();
+            const CScript scriptCoinbase = GetScriptForDestination(fHD ? coinbaseHDKey
+                : vCoinbaseRing[nCoinbaseRingPos % vCoinbaseRing.size()]);
+            bool fPaid = false;
+            BOOST_FOREACH(const CTxOut& out, wtx.vout)
+                if (out.scriptPubKey == scriptCoinbase)
+                    fPaid = true;
+            if (fPaid)
+            {
+                if (fHD)
+                    coinbaseHDKey = CKeyID();
+                else
+                    nCoinbaseRingPos = (nCoinbaseRingPos + 1) % vCoinbaseRing.size();
+                fCoinbaseKeysDirty = !WriteCoinbaseKeys(pwalletdb);
+                if (fCoinbaseKeysDirty)
+                    printf("AddToWallet: could not record the paid coinbase key\n");
+            }
+        }
+        int nTxHeight = nBestHeight;
+        if (wtx.hashBlock != 0)
+        {
+            std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(wtx.hashBlock);
+            if (mi != mapBlockIndex.end() && mi->second)
+                nTxHeight = mi->second->nHeight;
+        }
+        MarkHDKeysUsed(wtx, pwalletdb, nTxHeight);
         if (fInsertedNew)
         {
             wtx.nTimeReceived = GetAdjustedTime();
@@ -2737,6 +2987,20 @@ bool CWallet::ScanForWalletTransactionsChecked(CBlockIndex* pindexStart,
         // Each wallet write would otherwise force a full checkpoint; take one at the end.
         CLazyCheckpoint lazyCheckpoint;
         int nRescanStartHeight = pindex ? pindex->nHeight : 0;
+        {
+            LOCK(cs_wallet);
+            std::string strLookaheadError;
+            fHDScanActive = true;
+            fHDLookaheadShort = false;
+            nHDScanStartHeight = nRescanStartHeight;
+            if (hdChainRecord.IsPresent())
+                EnsureHDLookahead(0, NULL, strLookaheadError);
+        }
+        struct ScanFlagReset
+        {
+            CWallet* p;
+            ~ScanFlagReset() { LOCK(p->cs_wallet); p->fHDScanActive = false; p->PruneUsedKeyPool(); }
+        } scanFlagReset = {this};
 
         while (pindex && !fShutdown)
         {
@@ -2835,6 +3099,26 @@ bool CWallet::ScanForWalletTransactionsChecked(CBlockIndex* pindexStart,
         {
             strErrorOut = "wallet rescan interrupted by shutdown";
             return false;
+        }
+
+        {
+            LOCK(cs_wallet);
+            if (fHDLookaheadShort)
+            {
+                if (!MarkHDScanGap(nRescanStartHeight))
+                {
+                    strErrorOut = "could not record the transparent scan gap";
+                    return false;
+                }
+                printf("rescan: wallet locked, transparent look-ahead ran out; "
+                       "outputs from height %d are rescanned on unlock\n", nRescanStartHeight);
+            }
+            else if (!IsLocked() && IsPrivacyVNextSeedUnlocked() &&
+                     nHDScanGapHeight >= nRescanStartHeight && !ClearHDScanGap())
+            {
+                strErrorOut = "could not clear the transparent scan gap";
+                return false;
+            }
         }
 
         uiInterface.InitMessage(_("Rescanning complete."));
@@ -4349,6 +4633,62 @@ bool SumSendAmounts(const vector<pair<CScript, int64_t> >& vecSend, int64_t& nTo
     return true;
 }
 
+// Key IDs a script pays, each in compressed and uncompressed form.
+static void ScriptKeyIDs(const CKeyStore* keystore, const CScript& script, set<CKeyID>& ids)
+{
+    txnouttype type;
+    vector<vector<unsigned char> > vSol;
+    if (!Solver(script, type, vSol))
+        return;
+    CPubKey pub;
+    if (type == TX_PUBKEY)
+        pub = CPubKey(vSol[0]);
+    else if (type == TX_PUBKEYHASH)
+    {
+        CKeyID id = CKeyID(uint160(vSol[0]));
+        ids.insert(id);
+        if (!keystore || !keystore->GetPubKey(id, pub))
+            return;
+    }
+    else
+        return;
+    if (!pub.IsValid())
+        return;
+    ids.insert(pub.GetID());
+    vector<unsigned char> v(pub.begin(), pub.end());
+    if (pub.IsCompressed())
+    {
+        CPubKey full(v);
+        if (full.Decompress())
+            ids.insert(full.GetID());
+    }
+    else if (v.size() == 65)
+    {
+        vector<unsigned char> c(v.begin(), v.begin() + 33);
+        c[0] = 0x02 | (v[64] & 1);
+        ids.insert(CPubKey(c).GetID());
+    }
+}
+
+// True when the script pays, in any form, a key that one of the spent inputs pays.
+bool ScriptMatchesAnyInput(const CKeyStore* keystore, const CScript& script, const set<pair<const CWalletTx*,unsigned int> >& setCoins)
+{
+    set<CKeyID> idsChange;
+    ScriptKeyIDs(keystore, script, idsChange);
+    BOOST_FOREACH(const PAIRTYPE(const CWalletTx*,unsigned int)& coin, setCoins)
+    {
+        const CScript& scriptIn = coin.first->vout[coin.second].scriptPubKey;
+        if (scriptIn == script)
+            return true;
+        set<CKeyID> idsIn;
+        ScriptKeyIDs(keystore, scriptIn, idsIn);
+        BOOST_FOREACH(const CKeyID& id, idsIn)
+            if (idsChange.count(id))
+                return true;
+    }
+    return false;
+}
+
 bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey, int64_t& nFeeRet, int32_t& nChangePos, const CCoinControl* coinControl, const CScript* scriptChangeOverride, std::string* strFailReason)
 {
     int64_t nValue = 0;
@@ -4472,7 +4812,14 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                         scriptChange = *scriptChangeOverride;
                     // coin control: send change to custom address
                     else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    {
+                        if (ScriptMatchesAnyInput(this, GetScriptForDestination(coinControl->destChange), setCoins))
+                        {
+                            if (strFailReason) *strFailReason = _("Change address must not be the address of a spent input");
+                            return false;
+                        }
                         scriptChange.SetDestination(coinControl->destChange);
+                    }
 
                     // no coin control: send change to newly generated address
                     else
@@ -4754,7 +5101,14 @@ bool CWallet::CreateTransactionInner(const vector<pair<CScript, CAmount> >& vecS
                         scriptChange = *scriptChangeOverride;
                     // coin control: send change to custom address
                     else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
+                    {
+                        if (ScriptMatchesAnyInput(this, GetScriptForDestination(coinControl->destChange), setCoins))
+                        {
+                            strFailReason = _("Change address must not be the address of a spent input");
+                            return false;
+                        }
                         scriptChange = GetScriptForDestination(coinControl->destChange);
+                    }
 
                     // no coin control: send change to newly generated address
                     else
@@ -7249,8 +7603,12 @@ bool CWallet::NewKeyPool()
         LOCK(cs_wallet);
         CWalletDB walletdb(strWalletFile);
         BOOST_FOREACH(int64_t nIndex, setKeyPool)
+        {
             walletdb.ErasePool(nIndex);
+            nKeyPoolIndexHigh = std::max(nKeyPoolIndexHigh, nIndex);
+        }
         setKeyPool.clear();
+        nKeyPoolResetBelow = nKeyPoolIndexHigh + 1;
 
         if (IsLocked())
             return false;
@@ -7259,11 +7617,15 @@ bool CWallet::NewKeyPool()
 
         nKeys = max(GetArg("-keypool", 100), (int64_t)0);
 
+        // Above any index still reserved, so a late ReturnKey cannot collide.
+        const int64_t nFirst = nKeyPoolIndexHigh + 1;
         for (int i = 0; i < nKeys; i++)
         {
-            int64_t nIndex = i+1;
-            walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
+            int64_t nIndex = nFirst + i;
+            if (!walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey())))
+                return false;
             setKeyPool.insert(nIndex);
+            nKeyPoolIndexHigh = std::max(nKeyPoolIndexHigh, nIndex);
         }
         printf("CWallet::NewKeyPool wrote %" PRId64" new keys\n", nKeys);
     }
@@ -7293,9 +7655,11 @@ bool CWallet::TopUpKeyPool(unsigned int nSize)
             int64_t nEnd = 1;
             if (!setKeyPool.empty())
                 nEnd = *(--setKeyPool.end()) + 1;
+            nEnd = std::max(nEnd, nKeyPoolIndexHigh + 1);
             if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
                 throw runtime_error("TopUpKeyPool() : writing generated key failed");
             setKeyPool.insert(nEnd);
+            nKeyPoolIndexHigh = std::max(nKeyPoolIndexHigh, nEnd);
             printf("keypool added key %" PRId64", size=%" PRIszu"\n", nEnd, setKeyPool.size());
 
 			if(!fSuccessfullyLoaded) {
@@ -7326,6 +7690,7 @@ void CWallet::ReserveKeyFromKeyPool(int64_t& nIndex, CKeyPool& keypool)
 
         nIndex = *(setKeyPool.begin());
         setKeyPool.erase(setKeyPool.begin());
+        nKeyPoolIndexHigh = std::max(nKeyPoolIndexHigh, nIndex);
         if (!walletdb.ReadPool(nIndex, keypool))
             throw runtime_error("ReserveKeyFromKeyPool() : read failed");
         if (!HaveKey(keypool.vchPubKey.GetID()))
@@ -7344,7 +7709,8 @@ int64_t CWallet::AddReserveKey(const CKeyPool& keypool)
         LOCK2(cs_main, cs_wallet);
         CWalletDB walletdb(strWalletFile);
 
-        int64_t nIndex = 1 + *(--setKeyPool.end());
+        int64_t nIndex = 1 + std::max(setKeyPool.empty() ? 0 : *(--setKeyPool.end()), nKeyPoolIndexHigh);
+        nKeyPoolIndexHigh = nIndex;
         if (!walletdb.WritePool(nIndex, keypool))
             throw runtime_error("AddReserveKey() : writing added key failed");
         setKeyPool.insert(nIndex);
@@ -7370,6 +7736,16 @@ void CWallet::ReturnKey(int64_t nIndex)
     // Return to key pool
     {
         LOCK(cs_wallet);
+        // Reserved before a NewKeyPool: the pool it came from was replaced.
+        if (nIndex < nKeyPoolResetBelow)
+        {
+            if (fFileBacked)
+                CWalletDB(strWalletFile).ErasePool(nIndex);
+            return;
+        }
+        CKeyPool keypool;
+        if (fFileBacked && !CWalletDB(strWalletFile).ReadPool(nIndex, keypool))
+            return;
         setKeyPool.insert(nIndex);
     }
     if(fDebug)
@@ -7397,6 +7773,97 @@ bool CWallet::GetKeyFromPool(CPubKey& result, bool fAllowReuse)
         KeepKey(nIndex);
         result = keypool.vchPubKey;
     }
+    return true;
+}
+
+bool CWallet::WriteCoinbaseKeys(CWalletDB* pdb)
+{
+    if (!fFileBacked)
+        return true;
+    if (pdb)
+        return pdb->WriteCoinbaseKeys(vCoinbaseRing, nCoinbaseRingPos, coinbaseHDKey);
+    return CWalletDB(strWalletFile).WriteCoinbaseKeys(vCoinbaseRing, nCoinbaseRingPos, coinbaseHDKey);
+}
+
+bool CWallet::GetCoinbaseKey(CKeyID& keyID, std::string& strError)
+{
+    LOCK(cs_wallet);
+    strError.clear();
+    if (hdChainRecord.IsPresent())
+    {
+        if (coinbaseHDKey == CKeyID() && !IsLocked() && IsPrivacyVNextSeedUnlocked())
+        {
+            try
+            {
+                coinbaseHDKey = GenerateNewKey(HD_CHAIN_EXTERNAL).GetID();
+                fCoinbaseKeysDirty = true;
+            }
+            catch (const std::exception& e)
+            {
+                strError = e.what();
+            }
+        }
+        if (fCoinbaseKeysDirty)
+            fCoinbaseKeysDirty = !WriteCoinbaseKeys();
+        if (coinbaseHDKey != CKeyID())
+        {
+            keyID = coinbaseHDKey;
+            return true;
+        }
+    }
+    else if (fCoinbaseKeysDirty)
+        fCoinbaseKeysDirty = !WriteCoinbaseKeys();
+    const bool fHD = hdChainRecord.IsPresent();
+
+    if (!fCoinbaseRingChecked)
+    {
+        fCoinbaseRingChecked = true;
+        const size_t nLoaded = vCoinbaseRing.size();
+        std::vector<CKeyID> vHeld;
+        BOOST_FOREACH(const CKeyID& id, vCoinbaseRing)
+            if (HaveKey(id) && (!fHD || mapHDExternalIndex.count(id)))
+                vHeld.push_back(id);
+        if (vHeld.size() != nLoaded)
+        {
+            printf("GetCoinbaseKey: dropped %u ring keys not held or not phrase-derived\n",
+                   (unsigned int)(nLoaded - vHeld.size()));
+            vCoinbaseRing.swap(vHeld);
+            nCoinbaseRingPos = 0;
+            WriteCoinbaseKeys();
+        }
+    }
+    if (vCoinbaseRing.size() < COINBASE_RING_SIZE)
+    {
+        size_t nBefore = vCoinbaseRing.size();
+        while (vCoinbaseRing.size() < COINBASE_RING_SIZE)
+        {
+            int64_t nIndex = -1;
+            CKeyPool keypool;
+            ReserveKeyFromKeyPool(nIndex, keypool);
+            if (nIndex == -1)
+                break;
+            KeepKey(nIndex);
+            vCoinbaseRing.push_back(keypool.vchPubKey.GetID());
+        }
+        if (vCoinbaseRing.size() != nBefore)
+            WriteCoinbaseKeys();
+    }
+    if (vCoinbaseRing.empty())
+    {
+        if (vchDefaultKey.IsValid() && (!fHD || mapHDExternalIndex.count(vchDefaultKey.GetID())))
+        {
+            keyID = vchDefaultKey.GetID();
+            strError = "keypool empty, mining to the default key: unlock the wallet to refill it";
+            if (!fCoinbaseFallbackLogged)
+                printf("GetCoinbaseKey: %s\n", strError.c_str());
+            fCoinbaseFallbackLogged = true;
+            return true;
+        }
+        strError = "keypool empty: unlock the wallet to mine to it";
+        return false;
+    }
+    strError.clear();
+    keyID = vCoinbaseRing[nCoinbaseRingPos % vCoinbaseRing.size()];
     return true;
 }
 
@@ -17064,6 +17531,71 @@ std::string CWallet::GetPrivacyVNextScanGapCloseError() const
     return strPrivacyVNextScanGapCloseError;
 }
 
+bool CWallet::MarkHDScanGap(int nHeight)
+{
+    AssertLockHeld(cs_wallet);
+    if (nHDScanGapHeight >= 0 && nHDScanGapHeight <= nHeight)
+        return true;
+    if (fFileBacked && !CWalletDB(strWalletFile).WriteHDScanGap(nHeight))
+        return false;
+    nHDScanGapHeight = nHeight;
+    return true;
+}
+
+bool CWallet::ClearHDScanGap()
+{
+    AssertLockHeld(cs_wallet);
+    if (nHDScanGapHeight < 0)
+        return true;
+    if (fFileBacked && !CWalletDB(strWalletFile).EraseHDScanGap())
+        return false;
+    printf("transparent scan gap at height %d closed\n", nHDScanGapHeight);
+    nHDScanGapHeight = -1;
+    return true;
+}
+
+bool CWallet::HDScanGapClosePending()
+{
+    LOCK(cs_wallet);
+    return fHDScanGapCloseRequested && nHDScanGapHeight >= 0 && !IsLocked() &&
+           IsPrivacyVNextSeedUnlocked();
+}
+
+// Rescans from the recorded height with the look-ahead now extendable.
+bool CWallet::CloseHDScanGap(std::string& strError)
+{
+    LOCK2(cs_main, cs_wallet);
+    fHDScanGapCloseRequested = false;
+    if (nHDScanGapHeight < 0)
+        return true;
+    if (IsLocked() || !IsPrivacyVNextSeedUnlocked())
+    {
+        strError = "wallet relocked before the rescan";
+        return false;
+    }
+    CBlockIndex* pindex = FindBlockByHeight(std::max(0, nHDScanGapHeight));
+    if (!pindex)
+        pindex = pindexGenesisBlock;
+    MarkDirty();
+    int nFound = 0;
+    if (!ScanForWalletTransactionsChecked(pindex, true, nFound, strError))
+        return false;
+    ReacceptWalletTransactions();
+    if (nHDScanGapHeight >= 0)
+    {
+        strError = "wallet relocked during the rescan";
+        return false;
+    }
+    return true;
+}
+
+bool CWallet::HoldsPrivacyVNextSeed(const CKeyingMaterial& seed)
+{
+    LOCK(cs_wallet);
+    return privacyVNextSeedRecord.nGeneration != 0 && IsPrivacyVNextSeedUnlocked() &&
+           vchPrivacyVNextSeed == seed;
+}
+
 extern CWallet* pwalletMain;
 
 // The driver. Nothing else closes a gap on a running node: init's own close cannot
@@ -17088,6 +17620,12 @@ void ThreadPrivacyVNextScanGapCloser(void* parg)
             else
                 printf("IV5 scan gap at height %d was not closed: %s\n",
                        nGap, strError.c_str());
+        }
+        if (pwalletMain && pwalletMain->HDScanGapClosePending())
+        {
+            std::string strError;
+            if (!pwalletMain->CloseHDScanGap(strError))
+                printf("transparent scan gap not closed: %s\n", strError.c_str());
         }
         MilliSleep(1000);
     }

@@ -396,7 +396,10 @@ public:
     /** The transparent recovery-phrase chain. Overwrites in place: it is bookkeeping, not
      *  an append-only log, and the counts only ever move forward. */
     bool WriteHDChainRecord(const CHDChainRecord& record);
+    bool WriteCoinbaseKeys(const std::vector<CKeyID>& vRing, uint32_t nPos, const CKeyID& keyHD);
     bool ReadHDChainRecord(CHDChainRecord& recordOut);
+    bool WriteHDScanGap(int nHeight);
+    bool EraseHDScanGap();
 
     bool AdvancePrivacyVNextSeedIndex(
         const CPrivacyVNextSeedRecord& expected,
