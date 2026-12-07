@@ -210,6 +210,7 @@ OBJS= \
     obj/sync.o \
     obj/util.o \
     obj/wallet.o \
+    obj/sweepexposed.o \
     obj/walletdb.o \
     obj/noui.o \
     obj/kernel.o \
@@ -318,6 +319,7 @@ TEST_OBJS= \
     obj/test/subsidy_split_tests.o \
     obj/test/consensus_determinism_tests.o \
     obj/test/cn_payee_tests.o \
+    obj/test/pool_audit_tests.o \
     obj/test/emission_schedule_walk_tests.o \
     obj/test/finality_coldstart_tests.o \
     obj/test/finality_committee_sig_tests.o \
@@ -434,6 +436,7 @@ obj/test/idag_connect_rule_tests.o obj/test/iv5_privacy_coverage_tests.o \
     obj/test/dagheaders_tests.o \
     obj/test/sync_ibd_tests.o \
     obj/test/lock_order_tests.o \
+    obj/test/sweep_exposed_tests.o \
     obj/test/reorg_robustness_tests.o
 
 # The suite reads its JSON vectors from src/test/data.  Compiling the absolute

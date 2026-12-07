@@ -231,6 +231,7 @@ extern json_spirit::Value getaccount(const json_spirit::Array& params, bool fHel
 extern json_spirit::Value getaddressesbyaccount(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value sendtoaddress(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value consolidate(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value sweepexposed(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value signmessage(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value verifymessage(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getreceivedbyaddress(const json_spirit::Array& params, bool fHelp);
@@ -413,6 +414,7 @@ extern json_spirit::Value z_getbalance(const json_spirit::Array& params, bool fH
 extern json_spirit::Value z_gettotalbalance(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value z_shield(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value z_shieldall(const json_spirit::Array& params, bool fHelp);
+extern json_spirit::Value z_poolaudit(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value iv5migrationshield(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value z_migratetopool(const json_spirit::Array& params, bool fHelp);
 extern json_spirit::Value getforkinfo(const json_spirit::Array& params, bool fHelp);

@@ -596,6 +596,8 @@ public:
 
     bool WriteShieldedPoolValue(int64_t nValue);
     bool ReadShieldedPoolValue(int64_t& nValue);
+    bool WritePoolAuditCheckpoint(const CPoolAuditCheckpoint& cp);
+    bool ReadPoolAuditCheckpoint(CPoolAuditCheckpoint& cp);
 
     bool WriteShieldedCommitment(uint64_t nIndex, const CPedersenCommitment& commit);
     bool ReadShieldedCommitment(uint64_t nIndex, CPedersenCommitment& commit);

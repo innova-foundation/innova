@@ -1193,6 +1193,48 @@ public:
     void KeepKey(int64_t nIndex);
     void ReturnKey(int64_t nIndex);
     bool GetKeyFromPool(CPubKey &key, bool fAllowReuse=true);
+    // Coinbase payout keys. An HD wallet pays each found block to a fresh external-chain key,
+    // held until a coinbase paying it arrives. Otherwise a fixed ring drawn once from the keypool.
+    static constexpr unsigned int COINBASE_RING_SIZE = 20;
+    bool GetCoinbaseKey(CKeyID& keyID, std::string& strError);
+    void LoadCoinbaseKeys(const std::vector<CKeyID>& vRing, uint32_t nPos, const CKeyID& keyHD)
+    {
+        vCoinbaseRing = vRing; nCoinbaseRingPos = nPos; coinbaseHDKey = keyHD;
+    }
+    bool WriteCoinbaseKeys(CWalletDB* pdb = NULL);
+    std::vector<CKeyID> vCoinbaseRing;
+    uint32_t nCoinbaseRingPos = 0;
+    CKeyID coinbaseHDKey;
+    bool fCoinbaseRingChecked = false;
+    bool fCoinbaseFallbackLogged = false;
+    bool fCoinbaseKeysDirty = false;
+
+    // Transparent gap limit: derived external keys kept ahead of the highest used index so a
+    // phrase restore and rescan find every key paid to.
+    static constexpr unsigned int DEFAULT_TRANSPARENT_GAP_LIMIT = 1000;
+    static unsigned int TransparentGapLimit();
+    std::map<CKeyID, uint32_t> mapHDExternalIndex;
+    uint32_t nHDLookaheadEnd = 0;
+    std::set<CKeyID> setHDUsedSeen;
+    bool fHDLookaheadLockedLogged = false;
+    bool fHDScanActive = false;
+    bool fHDLookaheadShort = false;
+    int nHDScanStartHeight = 0;
+    // Lowest height a locked rescan may have missed transparent outputs from; -1 if none.
+    int nHDScanGapHeight = -1;
+    bool fHDScanGapCloseRequested = false;
+    int64_t nKeyPoolIndexHigh = 0;
+    int64_t nKeyPoolResetBelow = 0;
+    bool MarkHDScanGap(int nHeight);
+    bool ClearHDScanGap();
+    bool HDScanGapClosePending();
+    bool CloseHDScanGap(std::string& strError);
+    bool HoldsPrivacyVNextSeed(const CKeyingMaterial& seed);
+    void NoteHDKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta);
+    bool EnsureHDLookahead(uint32_t nUsedEnd, CWalletDB* pdb, std::string& strError,
+                           uint32_t nMaxNew = 0);
+    void MarkHDKeysUsed(const CTransaction& tx, CWalletDB* pdb, int nHeight);
+    unsigned int PruneUsedKeyPool();
     int64_t GetOldestKeyPoolTime();
     void GetAllReserveKeys(std::set<CKeyID>& setAddress) const;
 
@@ -2270,5 +2312,7 @@ private:
 
 bool GetWalletFile(CWallet* pwallet, std::string &strWalletFileOut);
 void SendName(CScript scriptPubKey, CAmount nValue, CWalletTx& wtxNew, const CWalletTx &wtxNameIn, CAmount nFeeInput);
+
+bool ScriptMatchesAnyInput(const CKeyStore* keystore, const CScript& script, const std::set<std::pair<const CWalletTx*,unsigned int> >& setCoins);
 
 #endif

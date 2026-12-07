@@ -578,6 +578,7 @@ set(INNOVA_CXX_SOURCES
     src/utiltime.cpp
     src/eccryptoverify.cpp
     src/walletdb.cpp
+    src/sweepexposed.cpp
     src/qt/clientmodel.cpp
     src/qt/guiutil.cpp
     src/qt/uriutil.cpp
@@ -766,6 +767,7 @@ set(INNOVA_HEADERS
     src/db.h
     src/txdb.h
     src/walletdb.h
+    src/sweepexposed.h
     src/script.h
     src/stealth.h
     src/idns.h

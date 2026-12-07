@@ -704,11 +704,16 @@ static CBlock* CreateNewBlockInner(CWallet* pwallet, bool fProofOfStake, int64_t
             txNew.vout[0].scriptPubKey = *pPayoutScript;
         else
         {
-            CReserveKey reservekey(pwallet);
-            CPubKey pubkey;
-            if (!reservekey.GetReservedKey(pubkey))
+            CKeyID keyID;
+            std::string strKeyError;
+            if (!pwallet)
                 return NULL;
-            txNew.vout[0].scriptPubKey.SetDestination(pubkey.GetID());
+            if (!pwallet->GetCoinbaseKey(keyID, strKeyError))
+            {
+                SetCreateNewBlockError(strKeyError);
+                return NULL;
+            }
+            txNew.vout[0].scriptPubKey.SetDestination(keyID);
         }
     }
     else

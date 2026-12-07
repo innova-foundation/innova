@@ -360,6 +360,7 @@ static const CRPCCommand vRPCCommands[] =
     { "getaddressesbyaccount",  &getaddressesbyaccount,  true,   false },
     { "sendtoaddress",          &sendtoaddress,          false,  false },
     { "consolidate",            &consolidate,            false,  false },
+    { "sweepexposed",           &sweepexposed,           false,  false },
     { "getreceivedbyaddress",   &getreceivedbyaddress,   false,  false },
     { "getreceivedbyaccount",   &getreceivedbyaccount,   false,  false },
     { "listreceivedbyaddress",  &listreceivedbyaddress,  false,  false },
@@ -526,6 +527,7 @@ static const CRPCCommand vRPCCommands[] =
     { "iv5migrationshield",     &iv5migrationshield,     false,  true },
     { "z_migratetopool",        &z_migratetopool,        false,  true },
     { "getforkinfo",            &getforkinfo,            true,   false },
+    { "z_poolaudit",            &z_poolaudit,            true,   true },
     { "z_iv5transfer",          &z_iv5transfer,          false,  true },
     { "z_holdiv5note",          &z_holdiv5note,          false,  true },
     { "z_listiv5holds",         &z_listiv5holds,         true,   true },
@@ -1798,6 +1800,9 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "sendtoaddress"          && n > 1) ConvertTo<double>(params[1]);
     if (strMethod == "consolidate"             && n > 0) ConvertTo<int64_t>(params[0]);
     if (strMethod == "consolidate"             && n > 1) ConvertTo<double>(params[1]);
+    if (strMethod == "sweepexposed"            && n > 0) ConvertTo<bool>(params[0]);
+    if (strMethod == "sweepexposed"            && n > 1) ConvertTo<int64_t>(params[1]);
+    if (strMethod == "sweepexposed"            && n > 2) ConvertTo<int64_t>(params[2]);
     if (strMethod == "sendtoname"             && n > 1) ConvertTo<double>(params[1]);
     if (strMethod == "burn"                   && n > 0) ConvertTo<double>(params[0]);
     if (strMethod == "mixprepare"             && n > 0) ConvertTo<double>(params[0]);
@@ -1840,6 +1845,7 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "listsinceblock"         && n > 1) ConvertTo<int64_t>(params[1]);
 
     if (strMethod == "z_shieldall"           && n > 1) ConvertTo<int64_t>(params[1]);
+    if (strMethod == "z_poolaudit"           && n > 0) ConvertTo<bool>(params[0]);
     if (strMethod == "iv5migrationshield"    && n > 0) ConvertTo<Array>(params[0]);
     if (strMethod == "iv5migrationshield"    && n > 1) ConvertTo<int64_t>(params[1]);
     if (strMethod == "iv5migrationshield"    && n > 2) ConvertTo<int64_t>(params[2]);

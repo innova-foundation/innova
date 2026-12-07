@@ -435,6 +435,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/db.h \
     src/txdb.h \
     src/walletdb.h \
+    src/sweepexposed.h \
     src/script.h \
     src/stealth.h \
     src/idns.h \
@@ -645,6 +646,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/utiltime.cpp \
     src/eccryptoverify.cpp \
     src/walletdb.cpp \
+    src/sweepexposed.cpp \
     src/qt/clientmodel.cpp \
     src/qt/guiutil.cpp \
     src/qt/uriutil.cpp \

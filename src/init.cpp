@@ -888,6 +888,7 @@ std::string HelpMessage()
         "  -enforcecanonical      " + _("Enforce transaction scripts to use canonical PUSH operators (default: 1)") + "\n" +
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
+        "  -transparentgaplimit=<n> " + _("Derived transparent keys kept past the highest one used, for phrase restores (default: 1000)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -reindex               " + _("Rebuild the chain database from the local blk*.dat files; an interrupted reindex resumes at the next start") + "\n" +
         "  -repairstalltimeout=<n> " + _("Fail startup block data repair after <n> seconds without a block (default: 1800)") + "\n" +
@@ -896,6 +897,7 @@ std::string HelpMessage()
         "  -statedigestinterval=<n> " + _("Append a chain state digest every n blocks (default: 0, off)") + "\n" +
         "  -statedigestfile=<path> " + _("State digest output (default: <datadir>/statedigest.jsonl)") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 288, 0 = all)") + "\n" +
+        "  -poolaudit             " + _("Recompute the shielded pool balances from the chain in the background after startup (default: 1)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-1, default: 1)") + "\n" +
         "  -maxreorgdepth=<n>     " + _("Local maximum post-DAG reorganization depth outside sync (default: 1440, 0 disables)") + "\n" +
         "  -rebuildforwardlinks   " + _("Force a main-chain forward-link rebuild at startup (now automatic; retained for forcing)") + "\n" +
@@ -906,6 +908,7 @@ std::string HelpMessage()
         "  -fullreplayverify      " + _("Force full ECDSA verification of all historic blocks (no checkpoint signature skip)") + "\n" +
         "  -acceptepochstate      " + _("Grandfather epoch-state records under an older schema marker: pre-marker records as deterministic, and schema V3/V4 records as V5 when every record already names an epoch boundary; otherwise resync") + "\n" +
         "  -regtestboundaryb=<n>  " + _("Regtest only: Boundary-B rehearsal activation height") + "\n" +
+        "  -poolaudittestoffset=<n> " + _("Regtest only: add n satoshis to the recorded IV5 pool balance the audit reads") + "\n" +
         "  -regtestidnsreset=<n>  " + _("Regtest only: IDNS name-reset rehearsal height (default: 0, no reset)") + "\n" +
         "  -regtestmstimestamp=<n> " + _("Regtest only: millisecond block-timestamp activation height (default: 9)") + "\n" +
         "  -regtestcnpayments=<n>  " + _("Regtest only: collateralnode payment and enforcement activation height (default: 0, payments disabled)") + "\n" +
@@ -1619,6 +1622,9 @@ bool AppInit2()
         printf("Supply-cap rehearsal: height=%d cap=%" PRId64 " (regtest only)\n",
                FORK_HEIGHT_SUPPLY_CAP, GetSupplyCapAmount());
     }
+
+    if (mapArgs.count("-poolaudittestoffset") && !fRegTest)
+        return InitError(_("-poolaudittestoffset requires -regtest"));
 
     // Boundary-B rehearsal knobs. Regtest only, and independent by design: a
     // height must never imply the vNext implementation is consensus ready.
@@ -3256,6 +3262,14 @@ bool AppInit2()
         printf(" rescan      %15" PRId64"ms\n", GetTimeMillis() - nStart);
     };
 
+    {
+        LOCK(pwalletMain->cs_wallet);
+        if (pwalletMain->nHDScanGapHeight >= 0)
+            InitWarning(strprintf(_("The wallet was locked during a rescan and may be missing "
+                "transparent outputs from height %d. Unlock it with walletpassphrase to rescan "
+                "from there, or run scanforalltxns while unlocked."), pwalletMain->nHDScanGapHeight));
+    }
+
     if (fRepairWalletLocator &&
         !pwalletMain->SetBestChainChecked(CBlockLocator(pindexBest)))
         return InitError("Wallet rescan completed but its best-block locator could not be persisted; check wallet storage and restart with -rescan.");
@@ -3721,6 +3735,8 @@ bool AppInit2()
     // Re-proves the payloads assume-valid skipped, so a node that synced fast does not
     // trust this binary's assertion forever.
     NewThread(ThreadPrivacyVNextBackgroundVerify, NULL);
+    if (GetBoolArg("-poolaudit", true))
+        NewThread(ThreadPoolAudit, NULL);
     fPrivacyVNextTreeStoreStale = true;
     NewThread(ThreadPrivacyVNextTreeStore, NULL);
     LoadFinalityVoteLaneHistory();
