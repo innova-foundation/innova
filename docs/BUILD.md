@@ -25,7 +25,7 @@ both.
 | Target | Build system | Output | What it is |
 | --- | --- | --- | --- |
 | `innovad` | `make -f makefile.<platform>` in `src/` | `src/innovad` (`innovad.exe` on Windows) | The headless daemon and RPC server. Runs full validation, staking / finality voting, and the wallet backend. This is what you run on a node or seed. |
-| `Innova` (Qt) | `qmake6 innova-qt.pro && make` (Linux/Windows) or CMake with Qt 6 (macOS) | `Innova` / `Innova.app` / `release/Innova.exe` | The desktop wallet GUI. Wraps the same consensus/wallet code with a graphical interface, block/DAG browser, staking and privacy pages. |
+| `Innova` (Qt) | `qmake6 innova-qt.pro && make` (Linux/Windows) or CMake with Qt 6 (macOS) | `Innova` / `Innova.app` / `release/Innova.exe` | The desktop wallet GUI. Wraps the same consensus/wallet code with a graphical interface, block/DAG browser, staking and private send, receive and migrate. |
 
 Both link the same consensus and wallet code, so their dependency sets overlap
 heavily. The Qt wallet additionally needs Qt (see below), and (optionally) `qrencode` for

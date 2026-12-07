@@ -876,11 +876,6 @@ void EndWalletOp()
     fWalletOpInFlight = false;
 }
 
-bool WalletOpInFlight()
-{
-    return fWalletOpInFlight;
-}
-
 void WaitIdle()
 {
     fPoolClosed = true;

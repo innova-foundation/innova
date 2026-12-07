@@ -162,12 +162,6 @@ void SendCoinsDialog::setupModes()
     connect(migrateWidget, SIGNAL(migrated()), this, SIGNAL(migrated()));
 }
 
-void SendCoinsDialog::showMigrate(int nMode)
-{
-    migrateWidget->setMode(nMode == MigrateWidget::Choose ? MigrateWidget::Choose : MigrateWidget::All);
-    modeTabs->setCurrentIndex(ModeMigrate);
-}
-
 void SendCoinsDialog::setModel(WalletModel *model)
 {
     this->model = model;

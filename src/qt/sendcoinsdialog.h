@@ -52,8 +52,6 @@ public:
     bool fSplitBlock;
 
     enum SendMode { ModePrivate = 0, ModeMigrate = 1, ModeMix = 2, ModeLegacy = 3 };
-    /** Opens the migrate tab; nMode is a MigrateWidget::Mode. */
-    void showMigrate(int nMode);
 
 signals:
     void migrated();

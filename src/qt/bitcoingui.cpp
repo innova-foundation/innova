@@ -334,7 +334,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     }
 
     connect(labelEncryptionIcon, SIGNAL(clicked()), unlockWalletAction, SLOT(trigger()));
-    connect(labelTransparentBadge, SIGNAL(clicked()), migrateAction, SLOT(trigger()));
+    connect(labelTransparentBadge, SIGNAL(clicked()), this, SLOT(openMigrateAll()));
     connect(overviewPage, SIGNAL(migrateRequested(int)), this, SLOT(openMigrate(int)));
     connect(overviewPage, SIGNAL(seedRequested()), this, SLOT(showIv5Seed()));
     connect(sendCoinsPage, SIGNAL(migrated()), this, SLOT(onMigrated()));
@@ -838,8 +838,6 @@ void BitcoinGUI::createToolBars()
 
     mainToolbar->addAction(overviewAction);
   mainToolbar->addAction(sendCoinsAction);
-  // Sits beside Send: transparent coins keep their own form through the
-  // migration, and this is where a private send picks its disclosure mask.
   mainToolbar->addAction(receiveCoinsAction);
   mainToolbar->addAction(historyAction);
   mainToolbar->addAction(addressBookAction);
@@ -970,6 +968,7 @@ void BitcoinGUI::setWalletModel(WalletModel *walletModel)
     manageNamesPage->setModel(walletModel);
         stakingPage->setModel(walletModel);
         connect(walletModel, SIGNAL(balanceChanged(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)), this, SLOT(updateTransparentBadge()));
+        connect(walletModel->getOptionsModel(), SIGNAL(displayUnitChanged(int)), this, SLOT(updateTransparentBadge()));
         updateTransparentBadge();
 
         setEncryptionStatus(walletModel->getEncryptionStatus());
@@ -1907,21 +1906,28 @@ void BitcoinGUI::openMigrate(int nMode)
     connect(dlg->widget(), SIGNAL(migrated()), this, SLOT(onMigrated()), Qt::UniqueConnection);
 }
 
+void BitcoinGUI::openMigrateAll()
+{
+    openMigrate(MigrateWidget::All);
+}
+
 void BitcoinGUI::onMigrated()
 {
     if (walletModel)
-        walletModel->pollBalanceChanged();
+        walletModel->checkBalanceChanged();
     overviewPage->refreshSeedState();
-    holdsWidget->refresh();
+    if (holdsWidget->isVisible())
+        holdsWidget->refresh();
 }
 
-// Movable now plus transparent value not yet movable (immature, unconfirmed).
+// Movable now plus transparent value not yet movable (locked, immature, unconfirmed).
 void BitcoinGUI::updateTransparentBadge()
 {
     if (!walletModel || !walletModel->getOptionsModel())
         return;
     const qint64 nMovable = qMax<qint64>(0, walletModel->getCachedBalance());
-    const qint64 nTotal = nMovable + qMax<qint64>(0, walletModel->getCachedUnconfirmedBalance())
+    const qint64 nTotal = nMovable + qMax<qint64>(0, walletModel->getCachedLockedBalance())
+                        + qMax<qint64>(0, walletModel->getCachedUnconfirmedBalance())
                         + qMax<qint64>(0, walletModel->getCachedImmatureBalance());
     const int unit = walletModel->getOptionsModel()->getDisplayUnit();
     labelTransparentBadge->setText(tr("Transparent: %1").arg(BitcoinUnits::formatWithUnit(unit, nTotal)));

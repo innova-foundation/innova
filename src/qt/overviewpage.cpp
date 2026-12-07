@@ -236,8 +236,14 @@ void OverviewPage::rescanPrivateNotes()
     WalletModel::UnlockContext ctx(model->requestUnlock());
     if (!ctx.isValid())
         return;
+    if (!Iv5Rpc::BeginWalletOp())
+    {
+        QMessageBox::information(this, tr("Rescan private notes"), tr("Another wallet operation is still running."));
+        return;
+    }
     std::shared_ptr<WalletModel::UnlockContext> unlock = std::make_shared<WalletModel::UnlockContext>(ctx);
     Iv5Rpc::CallLongAsync(this, "z_rescaniv5", QStringList(), [this, unlock](const Iv5Rpc::CallReply& r) {
+        Iv5Rpc::EndWalletOp();
         if (!r.fOk)
             QMessageBox::warning(this, tr("Rescan private notes"), r.error);
         refreshSeedState();
@@ -250,7 +256,8 @@ void OverviewPage::updateMigrateBanner()
         return;
     const int unit = model->getOptionsModel()->getDisplayUnit();
     const qint64 nMovable = currentBalance > 0 ? currentBalance : 0;
-    const qint64 nLater = qMax<qint64>(0, currentUnconfirmedBalance) + qMax<qint64>(0, currentImmatureBalance);
+    const qint64 nLater = qMax<qint64>(0, currentLockedBalance) + qMax<qint64>(0, currentUnconfirmedBalance)
+                         + qMax<qint64>(0, currentImmatureBalance);
     migrateBanner->setVisible(nMovable + nLater > 0);
     migrateAllButton->setEnabled(nMovable > 0);
     migrateChooseButton->setEnabled(nMovable > 0);
@@ -260,7 +267,7 @@ void OverviewPage::updateMigrateBanner()
                   .arg(BitcoinUnits::formatWithUnit(unit, nMovable)).arg(BitcoinUnits::formatWithUnit(unit, nLater))
             : tr("%1 is still transparent.").arg(BitcoinUnits::formatWithUnit(unit, nMovable)));
     else
-        migrateBannerText->setText(tr("%1 is still transparent, movable later once it confirms or matures.")
+        migrateBannerText->setText(tr("%1 is still transparent, movable later once it confirms, matures or is unlocked.")
                                        .arg(BitcoinUnits::formatWithUnit(unit, nLater)));
 }
 

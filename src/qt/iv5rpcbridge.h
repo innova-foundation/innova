@@ -342,7 +342,6 @@ bool Closed();
 // coins the next would also pick. GUI thread only.
 bool BeginWalletOp();
 void EndWalletOp();
-bool WalletOpInFlight();
 
 // Disables the enabled input controls under root; RestoreControls re-enables exactly those.
 QList<QPointer<QWidget> > DisableControls(QWidget* root);

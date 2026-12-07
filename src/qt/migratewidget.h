@@ -81,6 +81,7 @@ private:
 
     WalletModel *model;
     bool fRunning;
+    bool fKeepStatus = false;
     QList<QPointer<QWidget> > opDisabled;
 
     QLabel *noticeLabel;

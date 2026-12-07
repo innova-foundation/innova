@@ -23,6 +23,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
+#include <QRegularExpression>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -43,6 +44,8 @@ AddressValues ListTransparentAddresses()
         pwalletMain->AvailableCoins(vCoins, true);
         for (const COutput& coin : vCoins)
         {
+            if (!coin.fSpendable)
+                continue;
             CTxDestination dest;
             if (!ExtractDestination(coin.tx->vout[coin.i].scriptPubKey, dest))
                 continue;
@@ -175,8 +178,8 @@ MigrateWidget::MigrateWidget(QWidget *parent) :
     chooseBox = chooseGroup;
     QVBoxLayout *chooseLayout = new QVBoxLayout(chooseGroup);
     QLabel *chooseHelp = new QLabel(tr(
-        "Confirmed transparent value by address. Each ticked address is swept whole by "
-        "its own transaction."));
+        "Confirmed transparent value by address. Each ticked address is swept by its own "
+        "transaction; with a max inputs value the rest stays at the address."));
     chooseHelp->setWordWrap(true);
     chooseHelp->setStyleSheet("color: #888;");
     chooseLayout->addWidget(chooseHelp);
@@ -251,7 +254,7 @@ void MigrateWidget::onReloadAddresses()
                 item->setCheckState(vChecked.contains(row.first) ? Qt::Checked : Qt::Unchecked);
                 addressList->addItem(item);
             }
-            if (rows.isEmpty())
+            if (rows.isEmpty() && !fRunning && !fKeepStatus)
                 statusLabel->setText(tr("No confirmed transparent coins to migrate."));
         });
 }
@@ -330,6 +333,7 @@ void MigrateWidget::refreshState()
 
 bool MigrateWidget::begin()
 {
+    fKeepStatus = false;
     if (!Iv5Rpc::BeginWalletOp())
     {
         QMessageBox::information(this, tr("Migrate to private"),
@@ -573,8 +577,9 @@ void MigrateWidget::chosenStep(std::shared_ptr<ChosenRun> run)
     const int i = run->nNext;
     if (i >= run->vAddresses.size() || !run->error.isEmpty())
     {
+        fKeepStatus = true;
         end();
-        const QString moved = tr("Moved %1 INN into the pool from %2 of %3 address(es).")
+        const QString moved = tr("Moved %1 INN into the pool in %2 transaction(s) from %3 address(es).")
                                   .arg(run->dShielded, 0, 'f', 8).arg(run->vTxids.size())
                                   .arg(run->vAddresses.size());
         statusLabel->setText(run->error.isEmpty() ? tr("Migrated") : tr("Migration stopped"));
@@ -596,6 +601,16 @@ void MigrateWidget::chosenStep(std::shared_ptr<ChosenRun> run)
     if (!run->maxInputs.isEmpty())
         params << run->maxInputs;
     Iv5Rpc::CallAsync(this, "z_shieldall", params, [this, run, i](const Iv5Rpc::CallReply& r) {
+        // Free sends are paced to the relay limit: wait and retry the same address.
+        static const QRegularExpression reRetry("relay limit.*retry in (\\d+) second");
+        const QRegularExpressionMatch mRetry = r.fOk ? QRegularExpressionMatch() : reRetry.match(r.error);
+        if (mRetry.hasMatch())
+        {
+            const int nWait = qMax(1, mRetry.captured(1).toInt());
+            statusLabel->setText(tr("Waiting %1 s for the free migration relay limit...").arg(nWait));
+            QTimer::singleShot(nWait * 1000, this, [this, run]() { chosenStep(run); });
+            return;
+        }
         if (!r.fOk)
         {
             run->error = tr("%1 was refused: %2").arg(run->vAddresses.at(i)).arg(r.error);

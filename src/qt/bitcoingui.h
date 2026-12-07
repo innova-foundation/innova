@@ -291,6 +291,7 @@ private slots:
     void gotoStakingPage();
     /** One migration flow for the Overview banner, the status bar and the menu; nMode is a MigrateWidget::Mode. */
     void openMigrate(int nMode);
+    void openMigrateAll();
     void onMigrated();
     void updateTransparentBadge();
 
