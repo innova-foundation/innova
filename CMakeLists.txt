@@ -523,7 +523,9 @@ set(INNOVA_CXX_SOURCES
     src/qt/proofofimage.cpp
     src/qt/hyperfile.cpp
     src/qt/stakingpage.cpp
-    src/qt/privacypage.cpp
+    src/qt/migratewidget.cpp
+    src/qt/privatesendwidget.cpp
+    src/qt/iv5addresswidget.cpp
     src/qt/iv5rpcbridge.cpp
     src/qt/disclosuremaskwidget.cpp
     src/qt/finalitystatuswidget.cpp
@@ -711,7 +713,9 @@ set(INNOVA_HEADERS
     src/qt/proofofimage.h
     src/qt/hyperfile.h
     src/qt/stakingpage.h
-    src/qt/privacypage.h
+    src/qt/migratewidget.h
+    src/qt/privatesendwidget.h
+    src/qt/iv5addresswidget.h
     src/qt/iv5rpcbridge.h
     src/qt/disclosuremaskwidget.h
     src/qt/finalitystatuswidget.h

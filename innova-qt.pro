@@ -379,7 +379,9 @@ HEADERS += src/qt/bitcoingui.h \
     src/qt/proofofimage.h \
     src/qt/hyperfile.h \
     src/qt/stakingpage.h \
-    src/qt/privacypage.h \
+    src/qt/migratewidget.h \
+    src/qt/privatesendwidget.h \
+    src/qt/iv5addresswidget.h \
     src/qt/iv5rpcbridge.h \
     src/qt/disclosuremaskwidget.h \
     src/qt/finalitystatuswidget.h \
@@ -591,7 +593,9 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/qt/proofofimage.cpp \
     src/qt/hyperfile.cpp \
     src/qt/stakingpage.cpp \
-    src/qt/privacypage.cpp \
+    src/qt/migratewidget.cpp \
+    src/qt/privatesendwidget.cpp \
+    src/qt/iv5addresswidget.cpp \
     src/qt/iv5rpcbridge.cpp \
     src/qt/disclosuremaskwidget.cpp \
     src/qt/finalitystatuswidget.cpp \

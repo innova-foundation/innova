@@ -12,6 +12,13 @@
 #include "marketbrowser.h"
 #include "main.h"
 #include "bootstrap.h"
+#include "iv5rpcbridge.h"
+#include "migratewidget.h"
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QMessageBox>
+#include <QPushButton>
+#include <memory>
 #include <curl/curl.h>
 
 #include <QAbstractItemDelegate>
@@ -155,6 +162,113 @@ OverviewPage::OverviewPage(QWidget *parent) :
 
     // start with displaying the "out of sync" warnings
     showOutOfSyncWarning(true);
+
+    setupPrivacyRows();
+}
+
+void OverviewPage::setupPrivacyRows()
+{
+    ui->label->setText(tr("Transparent (legacy):"));
+    ui->label->setToolTip(tr("Spendable transparent coins. Migrate them to private to keep them spendable."));
+
+    // Translucent amber reads on both themes; the text keeps the palette colour.
+    migrateBanner = new QFrame();
+    migrateBanner->setObjectName("migrateBanner");
+    migrateBanner->setStyleSheet("QFrame#migrateBanner { background-color: rgba(217, 140, 0, 40); "
+                                 "border: 1px solid #d98c00; border-radius: 4px; }");
+    QHBoxLayout *bannerLayout = new QHBoxLayout(migrateBanner);
+    bannerLayout->setContentsMargins(10, 6, 10, 6);
+    migrateBannerText = new QLabel();
+    migrateBannerText->setWordWrap(true);
+    migrateBannerText->setStyleSheet("font-weight: bold; background: transparent; border: none;");
+    migrateAllButton = new QPushButton(tr("Migrate all"));
+    migrateChooseButton = new QPushButton(tr("Choose coins..."));
+    bannerLayout->addWidget(migrateBannerText, 1);
+    bannerLayout->addWidget(migrateAllButton);
+    bannerLayout->addWidget(migrateChooseButton);
+    migrateBanner->setVisible(false);
+    ui->verticalLayout_2->insertWidget(0, migrateBanner);
+    connect(migrateAllButton, &QPushButton::clicked, this, [this]() { Q_EMIT migrateRequested(MigrateWidget::All); });
+    connect(migrateChooseButton, &QPushButton::clicked, this, [this]() { Q_EMIT migrateRequested(MigrateWidget::Choose); });
+
+    const int nRow = ui->gridLayout->rowCount();
+    labelSeedState = new QLabel();
+    labelSeedState->setWordWrap(true);
+    labelSeedState->setTextFormat(Qt::RichText);
+    labelSeedState->setVisible(false);
+    connect(labelSeedState, &QLabel::linkActivated, this, [this](const QString&) { Q_EMIT seedRequested(); });
+    ui->gridLayout->addWidget(labelSeedState, nRow, 0, 1, 2);
+    QLabel *rescanLink = new QLabel(QString("<a href=\"rescan\">%1</a>").arg(tr("Rescan private notes")));
+    rescanLink->setToolTip(tr("Read the chain again for notes paid to this wallet's IV5 seed"));
+    connect(rescanLink, &QLabel::linkActivated, this, [this](const QString&) { rescanPrivateNotes(); });
+    ui->gridLayout->addWidget(rescanLink, nRow + 1, 0, 1, 2);
+
+    QTimer *seedTimer = new QTimer(this);
+    connect(seedTimer, &QTimer::timeout, this, &OverviewPage::refreshSeedState);
+    seedTimer->start(60000);
+}
+
+void OverviewPage::refreshSeedState()
+{
+    Iv5Rpc::RunAsync(this, []() {
+        Iv5Rpc::PoolSnapshot pool;
+        QString error;
+        const bool fOk = Iv5Rpc::FetchPool(pool, error);
+        return qMakePair(fOk, pool);
+    }, [this](const QPair<bool, Iv5Rpc::PoolSnapshot>& r) {
+        const Iv5Rpc::PoolSnapshot& pool = r.second;
+        QString text;
+        if (r.first && !pool.fSeedPresent)
+            text = tr("IV5 seed: missing. <a href=\"seed\">Create one</a> to receive privately and migrate.");
+        else if (r.first && !pool.fSeedUnlocked)
+            text = tr("IV5 seed: locked. Unlock the wallet fully to send or migrate. <a href=\"seed\">Manage seed</a>");
+        else if (r.first && pool.nScanGapHeight >= 0)
+            text = tr("Notes may be missing from height %1: rescan private notes.").arg(pool.nScanGapHeight);
+        labelSeedState->setText(text.isEmpty() ? QString() : QString("<span style=\"color:#d98c00;\">%1</span>").arg(text));
+        labelSeedState->setVisible(!text.isEmpty());
+    });
+}
+
+void OverviewPage::rescanPrivateNotes()
+{
+    if (!model)
+        return;
+    WalletModel::UnlockContext ctx(model->requestUnlock());
+    if (!ctx.isValid())
+        return;
+    if (!Iv5Rpc::BeginWalletOp())
+    {
+        QMessageBox::information(this, tr("Rescan private notes"), tr("Another wallet operation is still running."));
+        return;
+    }
+    std::shared_ptr<WalletModel::UnlockContext> unlock = std::make_shared<WalletModel::UnlockContext>(ctx);
+    Iv5Rpc::CallLongAsync(this, "z_rescaniv5", QStringList(), [this, unlock](const Iv5Rpc::CallReply& r) {
+        Iv5Rpc::EndWalletOp();
+        if (!r.fOk)
+            QMessageBox::warning(this, tr("Rescan private notes"), r.error);
+        refreshSeedState();
+    });
+}
+
+void OverviewPage::updateMigrateBanner()
+{
+    if (!model || !model->getOptionsModel())
+        return;
+    const int unit = model->getOptionsModel()->getDisplayUnit();
+    const qint64 nMovable = currentBalance > 0 ? currentBalance : 0;
+    const qint64 nLater = qMax<qint64>(0, currentLockedBalance) + qMax<qint64>(0, currentUnconfirmedBalance)
+                         + qMax<qint64>(0, currentImmatureBalance);
+    migrateBanner->setVisible(nMovable + nLater > 0);
+    migrateAllButton->setEnabled(nMovable > 0);
+    migrateChooseButton->setEnabled(nMovable > 0);
+    if (nMovable > 0)
+        migrateBannerText->setText(nLater > 0
+            ? tr("%1 is still transparent, plus %2 movable later.")
+                  .arg(BitcoinUnits::formatWithUnit(unit, nMovable)).arg(BitcoinUnits::formatWithUnit(unit, nLater))
+            : tr("%1 is still transparent.").arg(BitcoinUnits::formatWithUnit(unit, nMovable)));
+    else
+        migrateBannerText->setText(tr("%1 is still transparent, movable later once it confirms, matures or is unlocked.")
+                                       .arg(BitcoinUnits::formatWithUnit(unit, nLater)));
 }
 
 static size_t PriceWriteCallback(void *contents, size_t size, size_t nmemb, void *userp)
@@ -405,6 +519,8 @@ void OverviewPage::setBalance(qint64 balance, qint64 lockedbalance, qint64 stake
 
     totalBalance += privateBalance + privatePending + privateCollateral + privateHeld;
 
+    updateMigrateBanner();
+
     ui->labelUnconfirmed->setText(BitcoinUnits::formatWithUnit(unit, unconfirmedBalance));
     ui->labelImmature->setText(BitcoinUnits::formatWithUnit(unit, immatureBalance));
     ui->labelTotal->setText(BitcoinUnits::formatWithUnit(unit, totalBalance));
@@ -491,6 +607,7 @@ void OverviewPage::setModel(WalletModel *model)
         setBalance(model->getCachedBalance(), model->getCachedLockedBalance(), model->getCachedStake(), model->getCachedUnconfirmedBalance(), model->getCachedImmatureBalance(), model->getCachedWatchBalance(), model->getCachedWatchUnconfirmedBalance(), model->getCachedWatchImmatureBalance(), model->getCachedPrivateBalance());
         model->checkBalanceChanged();
         connect(model, SIGNAL(balanceChanged(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)), this, SLOT(setBalance(qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64, qint64)));
+        refreshSeedState();
 
         // Watch Only
         updateWatchOnlyLabels(model->haveWatchOnly());

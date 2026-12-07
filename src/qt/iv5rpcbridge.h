@@ -338,6 +338,11 @@ QThreadPool* LongPool();
 void WaitIdle();
 bool Closed();
 
+// One private send or migration at a time across every page: each spends notes or
+// coins the next would also pick. GUI thread only.
+bool BeginWalletOp();
+void EndWalletOp();
+
 // Disables the enabled input controls under root; RestoreControls re-enables exactly those.
 QList<QPointer<QWidget> > DisableControls(QWidget* root);
 void RestoreControls(const QList<QPointer<QWidget> >& controls);

@@ -94,7 +94,7 @@ void GuiWatchdog::tick()
 void GuiWatchdog::nextPage()
 {
     static const char *pages[] = {"gotoOverviewPage", "gotoHistoryPage", "gotoStakingPage",
-        "gotoPrivacyPage", "gotoMintingPage", "gotoReceiveCoinsPage", "gotoSendCoinsPage",
+        "gotoMintingPage", "gotoReceiveCoinsPage", "gotoSendCoinsPage",
         "gotoAddressBookPage", "gotoIDAGPage", "gotoStatisticsPage", "gotoBlockBrowser",
         "gotoManageNamesPage", "gotoCollateralnodeManagerPage", "gotoMessagePage", "gotoMultisigPage"};
     static size_t next = 0;

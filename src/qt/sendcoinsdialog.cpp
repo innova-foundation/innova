@@ -15,6 +15,9 @@
 
 #include "coincontrol.h"
 #include "coincontroldialog.h"
+#include "migratewidget.h"
+#include "nullsendmixwidget.h"
+#include "privatesendwidget.h"
 
 #include <QMessageBox>
 #include <QLocale>
@@ -26,6 +29,9 @@
 #include <QApplication>
 #include <QIntValidator>
 #include <QPointer>
+#include <QScrollArea>
+#include <QTabWidget>
+#include <QVBoxLayout>
 #include <memory>
 
 SendCoinsDialog::SendCoinsDialog(QWidget *parent) :
@@ -89,11 +95,79 @@ SendCoinsDialog::SendCoinsDialog(QWidget *parent) :
     ui->labelCoinControlChange->addAction(clipboardChangeAction);
 
     fNewRecipientAllowed = true;
+
+    setupModes();
+}
+
+namespace {
+QWidget* ScrollableMode(QWidget* content)
+{
+    QScrollArea* scroll = new QScrollArea();
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidget(content);
+    return scroll;
+}
+}
+
+// The designer layout becomes the legacy tab; private send, migration and mixing sit beside it.
+void SendCoinsDialog::setupModes()
+{
+    QWidget *legacy = new QWidget();
+    QVBoxLayout *legacyLayout = new QVBoxLayout(legacy);
+    legacyLayout->setContentsMargins(0, 0, 0, 0);
+    QLabel *legacyWarning = new QLabel(tr(
+        "Legacy transparent send: inputs, outputs and amounts are all public. Consensus "
+        "still accepts it for staking, mining payouts and transparent-only counterparties; "
+        "use Send privately for anything else."));
+    legacyWarning->setWordWrap(true);
+    legacyWarning->setStyleSheet("color: #d98c00; font-weight: bold; margin-bottom: 6px;");
+    legacyLayout->addWidget(legacyWarning);
+    while (QLayoutItem *item = ui->verticalLayout->takeAt(0))
+    {
+        if (QWidget *w = item->widget())
+        {
+            legacyLayout->addWidget(w);
+            delete item;
+        }
+        else if (QLayout *l = item->layout())
+        {
+            l->setParent(0);
+            legacyLayout->addLayout(l);
+        }
+        else
+            legacyLayout->addItem(item);
+    }
+
+    privateSend = new PrivateSendWidget();
+    migrateWidget = new MigrateWidget();
+    mixWidget = new NullSendMixWidget();
+
+    modeTabs = new QTabWidget();
+    modeTabs->addTab(ScrollableMode(privateSend), QIcon(":/icons/lock_closed"), tr("Send privately"));
+    modeTabs->addTab(ScrollableMode(migrateWidget), tr("Migrate to private"));
+    modeTabs->addTab(ScrollableMode(mixWidget), tr("Mix (NullSend)"));
+    modeTabs->addTab(legacy, tr("Legacy transparent"));
+    ui->verticalLayout->addWidget(modeTabs);
+
+    QSettings settings;
+    const int nMode = settings.value("nSendCoinsMode", ModePrivate).toInt();
+    modeTabs->setCurrentIndex(nMode == ModeLegacy ? ModeLegacy : ModePrivate);
+    connect(modeTabs, &QTabWidget::currentChanged, this, [this](int nIndex) {
+        if (nIndex == ModePrivate || nIndex == ModeLegacy)
+            QSettings().setValue("nSendCoinsMode", nIndex);
+        if (nIndex == ModeMigrate)
+            migrateWidget->refreshState();
+    });
+    connect(migrateWidget, SIGNAL(migrated()), this, SIGNAL(migrated()));
 }
 
 void SendCoinsDialog::setModel(WalletModel *model)
 {
     this->model = model;
+    privateSend->setModel(model);
+    migrateWidget->setModel(model);
+    mixWidget->setModel(model);
 
     for(int i = 0; i < ui->entries->count(); ++i)
     {
@@ -417,6 +491,14 @@ void SendCoinsDialog::pasteEntry(const SendCoinsRecipient &rv)
 {
     if(!fNewRecipientAllowed)
         return;
+
+    if (!WalletModel::validateAddress(rv.address))
+    {
+        privateSend->setRecipient(rv.address, rv.amount > 0 ? BitcoinUnits::format(BitcoinUnits::BTC, rv.amount) : QString());
+        modeTabs->setCurrentIndex(ModePrivate);
+        return;
+    }
+    modeTabs->setCurrentIndex(ModeLegacy);
 
     SendCoinsEntry *entry = 0;
     // Replace the first entry if it is still unused

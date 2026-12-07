@@ -9,6 +9,7 @@ namespace Ui {
 class AddressTableModel;
 class OptionsModel;
 class WalletModel;
+class Iv5AddressWidget;
 
 QT_BEGIN_NAMESPACE
 class QTableView;
@@ -56,6 +57,7 @@ private:
     AddressTableModel *model;
     OptionsModel *optionsModel;
     WalletModel *walletModel;
+    Iv5AddressWidget *iv5Addresses;
     Mode mode;
     Tabs tab;
     QString returnValue;

@@ -487,7 +487,7 @@ void StakingPage::applyPrivacyPolicy()
     case PrivacyUiPolicy::State::VNextScreenRequired:
         notice = tr("Boundary B is active at block %1 and the chain is at block %2, so the "
                     "legacy NullStake format is permanently quarantined. Private staking "
-                    "moves to the Privacy tab.")
+                    "moves to IV5 note voting; see IDAG > Finality.")
                      .arg(FORK_HEIGHT_BOUNDARY_B)
                      .arg(currentHeight);
         break;

@@ -15,6 +15,9 @@ namespace Ui {
 class WalletModel;
 class TxViewDelegate;
 class TransactionFilterProxy;
+class QFrame;
+class QLabel;
+class QPushButton;
 
 struct PriceData {
     double usd;
@@ -44,8 +47,14 @@ public slots:
     void setBalance(qint64 balance, qint64 lockedbalance, qint64 stake, qint64 unconfirmedBalance, qint64 immatureBalance, qint64 watchOnlyBalance, qint64 watchUnconfBalance, qint64 watchImmatureBalance, qint64 privateBalance = 0);
     void PriceRequest();
 
+public slots:
+    void refreshSeedState();
+
 signals:
     void transactionClicked(const QModelIndex &index);
+    /** mode is a MigrateWidget::Mode. */
+    void migrateRequested(int mode);
+    void seedRequested();
 
 private:
     QTimer *timer;
@@ -71,6 +80,15 @@ private:
     bool priceFetchInProgress;
 
     static PriceData fetchPricesWorker();
+
+    QFrame *migrateBanner;
+    QLabel *migrateBannerText;
+    QPushButton *migrateAllButton;
+    QPushButton *migrateChooseButton;
+    QLabel *labelSeedState;
+    void setupPrivacyRows();
+    void updateMigrateBanner();
+    void rescanPrivateNotes();
 
 private slots:
     void updateDisplayUnit();

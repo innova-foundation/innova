@@ -1,4 +1,5 @@
 #include "addressbookpage.h"
+#include "iv5addresswidget.h"
 #include "ui_addressbookpage.h"
 
 #include "addresstablemodel.h"
@@ -28,6 +29,7 @@ AddressBookPage::AddressBookPage(Mode mode, Tabs tab, QWidget *parent) :
     model(0),
     optionsModel(0),
     walletModel(0),
+    iv5Addresses(0),
     mode(mode),
     tab(tab)
 {
@@ -84,6 +86,13 @@ AddressBookPage::AddressBookPage(Mode mode, Tabs tab, QWidget *parent) :
             receiveQR->setStyleSheet("color: #8b929e; padding: 14px;");
             ui->verticalLayout->insertWidget(1, receiveQR);
 #endif
+            if (mode == ForEditing)
+            {
+                iv5Addresses = new Iv5AddressWidget(this);
+                ui->verticalLayout->insertWidget(0, iv5Addresses);
+                ui->newAddressButton->setText(tr("New &legacy address"));
+                ui->newAddressButton->setToolTip(tr("Create a legacy transparent address, for staking or mining payouts"));
+            }
         }
         break;
     }
@@ -471,6 +480,8 @@ void AddressBookPage::selectNewAddress(const QModelIndex &parent, int begin, int
 void AddressBookPage::setWalletModel(WalletModel *walletModel)
 {
     this->walletModel = walletModel;
+    if (iv5Addresses)
+        iv5Addresses->setModel(walletModel);
 }
 
 void AddressBookPage::onNewStakingAddressClicked()
