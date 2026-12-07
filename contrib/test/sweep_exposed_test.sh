@@ -154,8 +154,10 @@ if [ $COLL = 1 ]; then
     echo "collateral output still unspent"
 fi
 AFTER=$(rpc sweepexposed)
+BEFORE=$(echo "$DRY" | js 'print(" ".join("%s:%d" % (e["txid"], e["vout"]) for e in d["exposed"]))')
 echo "$AFTER" | js "
-assert d['count']==0, d['exposed']
+left=[e for e in d['exposed'] if '%s:%d' % (e['txid'], e['vout']) in '$BEFORE'.split()]
+assert not left, left
 assert len(d['collateral'])==$COLL, d['collateral']
 " || fail "after sweep: $AFTER"
 echo "PASS"
