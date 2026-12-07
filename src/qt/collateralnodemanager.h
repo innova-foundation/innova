@@ -12,6 +12,7 @@ namespace Ui {
 }
 class ClientModel;
 class WalletModel;
+class PrivateCollateralWidget;
 
 QT_BEGIN_NAMESPACE
 class QModelIndex;
@@ -41,6 +42,7 @@ private:
     Ui::CollateralnodeManager *ui;
     ClientModel *clientModel;
     WalletModel *walletModel;
+    PrivateCollateralWidget *privateCollateral;
     CCriticalSection cs_adrenaline;
     void subscribeToCoreSignals();
     void unsubscribeFromCoreSignals();

@@ -23,6 +23,10 @@ namespace Ui {
 class WalletModel;
 class SendCoinsEntry;
 class SendCoinsRecipient;
+class MigrateWidget;
+class NullSendMixWidget;
+class PrivateSendWidget;
+class QTabWidget;
 
 QT_BEGIN_NAMESPACE
 class QUrl;
@@ -47,6 +51,13 @@ public:
     bool handleURI(const QString &uri);
     bool fSplitBlock;
 
+    enum SendMode { ModePrivate = 0, ModeMigrate = 1, ModeMix = 2, ModeLegacy = 3 };
+    /** Opens the migrate tab; nMode is a MigrateWidget::Mode. */
+    void showMigrate(int nMode);
+
+signals:
+    void migrated();
+
 public slots:
     void clear();
     void reject();
@@ -59,6 +70,12 @@ private:
     Ui::SendCoinsDialog *ui;
     WalletModel *model;
     bool fNewRecipientAllowed;
+    QTabWidget *modeTabs;
+    PrivateSendWidget *privateSend;
+    MigrateWidget *migrateWidget;
+    NullSendMixWidget *mixWidget;
+
+    void setupModes();
 
 private:
     void sendFinished(const WalletModel::SendCoinsReturn& sendstatus);

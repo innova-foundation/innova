@@ -1,4 +1,6 @@
 #include "collateralnodemanager.h"
+#include "privatecollateralwidget.h"
+#include <QScrollArea>
 #include "ui_collateralnodemanager.h"
 #include "addeditadrenalinenode.h"
 #include "adrenalinenodeconfigdialog.h"
@@ -48,6 +50,13 @@ CollateralnodeManager::CollateralnodeManager(QWidget *parent) :
     walletModel(0)
 {
     ui->setupUi(this);
+
+    privateCollateral = new PrivateCollateralWidget();
+    QScrollArea *privateScroll = new QScrollArea();
+    privateScroll->setWidgetResizable(true);
+    privateScroll->setFrameShape(QFrame::NoFrame);
+    privateScroll->setWidget(privateCollateral);
+    ui->tabWidget->addTab(privateScroll, tr("Private collateral"));
 
     ui->editButton->setEnabled(false);
     ui->editButton->setVisible(false);
@@ -475,6 +484,7 @@ void CollateralnodeManager::setClientModel(ClientModel *model)
 void CollateralnodeManager::setWalletModel(WalletModel *model)
 {
     this->walletModel = model;
+    privateCollateral->setModel(model);
 
 }
 

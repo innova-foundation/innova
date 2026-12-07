@@ -28,7 +28,7 @@ class RPCConsole;
 class ProofOfImage;
 class Hyperfile;
 class StakingPage;
-class PrivacyPage;
+class Iv5HoldsWidget;
 class ChatWidget;
 
 QT_BEGIN_NAMESPACE
@@ -116,7 +116,7 @@ private:
 	  ProofOfImage *proofOfImagePage;
     Hyperfile *hyperfilePage;
     StakingPage *stakingPage;
-    PrivacyPage *privacyPage;
+    Iv5HoldsWidget *holdsWidget;
 	  CollateralnodeManager *collateralnodeManagerPage;
     AddressBookPage *addressBookPage;
     AddressBookPage *receiveCoinsPage;
@@ -125,6 +125,7 @@ private:
     SignVerifyMessageDialog *signVerifyMessageDialog;
 
     ActiveLabel *labelEncryptionIcon;
+    ActiveLabel *labelTransparentBadge;
     QLabel *labelStakingIcon;
     QLabel *labelConnectionsIcon;
     QLabel *labelBlocksIcon;
@@ -155,7 +156,7 @@ private:
     QAction *proofOfImageAction;
     QAction *hyperfileAction;
     QAction *stakingAction;
-    QAction *privacyAction;
+    QAction *migrateAction;
     QAction *manageNamesAction;
 	  QAction *collateralnodeManagerAction;
     QAction *quitAction;
@@ -288,8 +289,10 @@ private slots:
    void gotoHyperfilePage();
     /** Switch to Staking page */
     void gotoStakingPage();
-    /** Switch to Privacy page */
-    void gotoPrivacyPage();
+    /** One migration flow for the Overview banner, the status bar and the menu; nMode is a MigrateWidget::Mode. */
+    void openMigrate(int nMode);
+    void onMigrated();
+    void updateTransparentBadge();
 
 
 

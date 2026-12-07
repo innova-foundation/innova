@@ -861,6 +861,26 @@ bool Closed()
     return fPoolClosed.load();
 }
 
+static bool fWalletOpInFlight = false;
+
+bool BeginWalletOp()
+{
+    if (fWalletOpInFlight)
+        return false;
+    fWalletOpInFlight = true;
+    return true;
+}
+
+void EndWalletOp()
+{
+    fWalletOpInFlight = false;
+}
+
+bool WalletOpInFlight()
+{
+    return fWalletOpInFlight;
+}
+
 void WaitIdle()
 {
     fPoolClosed = true;

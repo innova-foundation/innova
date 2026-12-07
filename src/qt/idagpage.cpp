@@ -1,4 +1,5 @@
 #include "idagpage.h"
+#include "finalitystatuswidget.h"
 
 #include "clientmodel.h"
 #include "dag.h"
@@ -7,6 +8,8 @@
 #include <QAbstractItemView>
 #include <QFont>
 #include <QGridLayout>
+#include <QScrollArea>
+#include <QTabWidget>
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QLabel>
@@ -79,7 +82,16 @@ IDAGPage::IDAGPage(QWidget *parent) :
     recentBlocksTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
 #endif
     recentLayout->addWidget(recentBlocksTable);
-    mainLayout->addWidget(recentGroup, 1);
+
+    QScrollArea *finalityScroll = new QScrollArea();
+    finalityScroll->setWidgetResizable(true);
+    finalityScroll->setFrameShape(QFrame::NoFrame);
+    finalityScroll->setWidget(new FinalityStatusWidget());
+
+    QTabWidget *tabs = new QTabWidget();
+    tabs->addTab(recentGroup, tr("Recent activity"));
+    tabs->addTab(finalityScroll, tr("Finality"));
+    mainLayout->addWidget(tabs, 1);
 
     connect(refreshTimer, SIGNAL(timeout()), this, SLOT(refresh()));
 }
