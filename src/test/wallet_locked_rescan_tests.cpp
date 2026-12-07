@@ -1733,6 +1733,13 @@ BOOST_AUTO_TEST_CASE(locked_connect_records_a_transparent_gap_closed_on_unlock)
         BOOST_CHECK(db.Read(std::string("hdscangap"), nOnDisk));
         BOOST_CHECK_EQUAL(nOnDisk, 1);
     }
+    {
+        // A second locked rescan must keep the gap.
+        int nFound2 = -1;
+        std::string strError2;
+        pr->ScanForWalletTransactionsChecked(chain.vIndex[0], true, nFound2, strError2);
+        BOOST_CHECK_EQUAL(pr->nHDScanGapHeight, 1);
+    }
 
     BOOST_REQUIRE(pr->Unlock(strPass));
     BOOST_REQUIRE(pr->HDScanGapClosePending());

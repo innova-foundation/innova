@@ -3113,7 +3113,8 @@ bool CWallet::ScanForWalletTransactionsChecked(CBlockIndex* pindexStart,
                 printf("rescan: wallet locked, transparent look-ahead ran out; "
                        "outputs from height %d are rescanned on unlock\n", nRescanStartHeight);
             }
-            else if (nHDScanGapHeight >= nRescanStartHeight && !ClearHDScanGap())
+            else if (!IsLocked() && IsPrivacyVNextSeedUnlocked() &&
+                     nHDScanGapHeight >= nRescanStartHeight && !ClearHDScanGap())
             {
                 strErrorOut = "could not clear the transparent scan gap";
                 return false;
