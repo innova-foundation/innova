@@ -1368,7 +1368,18 @@ int GetMaxReorgDepth();
 // Assumes cs_main held. Refusals never change block validity.
 bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
 bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
-bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
+// Common ancestors found against one tip, keyed by side-branch index (never a tip ancestor).
+struct ReorgForkMemo
+{
+    const CBlockIndex* pTip;
+    std::map<const CBlockIndex*, const CBlockIndex*> mapFork;
+    ReorgForkMemo() : pTip(NULL) {}
+};
+// Common ancestor of pTip and pCandidate, NULL when they share none.
+const CBlockIndex* ReorgForkPoint(const CBlockIndex* pTip, const CBlockIndex* pCandidate,
+                                  ReorgForkMemo* pMemo = NULL);
+bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate,
+                        ReorgForkMemo* pMemo = NULL);
 bool BetterTip(const CBlockIndex* a, const CBlockIndex* b);
 bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidate);
 static const int64_t REORG_POLICY_STALE_TIP_SECONDS = 24 * 60 * 60;

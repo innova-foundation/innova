@@ -18330,18 +18330,39 @@ static bool ReselectBestValidChain(CTxDB& txdb)
     // DAG tip selection. The first one this node may switch to is taken; a heavier
     // index whose fork lies below the finality anchor is passed over, not attempted.
     std::vector<CBlockIndex*> vCandidates;
-    for (map<uint256, CBlockIndex*>::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); ++it)
-        if (IsReselectCandidate(it->second))
-            vCandidates.push_back(it->second);
+    if (pindexBest)
+    {
+        // Trust never falls along pprev: walking back from each leaf finds every index that can beat the tip.
+        std::set<CBlockIndex*> setSeen;
+        for (CBlockIndex* pLeaf : GetBlockIndexLeaves())
+            for (CBlockIndex* p = pLeaf; p && p->nChainTrust >= nBestChainTrust; p = p->pprev)
+            {
+                if (!setSeen.insert(p).second)
+                    break;
+                if (IsReselectCandidate(p))
+                    vCandidates.push_back(p);
+            }
+    }
+    else
+    {
+        for (map<uint256, CBlockIndex*>::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); ++it)
+            if (IsReselectCandidate(it->second))
+                vCandidates.push_back(it->second);
+    }
+    // Same input order as the full scan, so the sort below is unchanged.
+    std::sort(vCandidates.begin(), vCandidates.end(), [](const CBlockIndex* x, const CBlockIndex* y) {
+        return x->GetBlockHash() < y->GetBlockHash();
+    });
     std::sort(vCandidates.begin(), vCandidates.end(),
               BetterTip);
     bool fTransientFailure = false;
+    ReorgForkMemo forkMemo;
     for (size_t i = 0; i < vCandidates.size(); i++)
     {
         CBlockIndex* pbest = vCandidates[i];
         if (pbest->IsInvalid())
             continue; // flagged by an earlier candidate's failure below
-        if (!AllowReorgByPolicy(pindexBest, pbest))
+        if (!AllowReorgByPolicy(pindexBest, pbest, &forkMemo))
             continue;
         int nForkHeight = 0, nFinalCur = 0, nFinalLatch = 0, nAsOfEpoch = 0;
         const ReorgFinalityVerdict switchVerdict = BestChainSwitchVerdict(
@@ -18413,9 +18434,9 @@ static bool ReselectBestValidChain(CTxDB& txdb)
 }
 
 // The pre-check RetryHeavierTip uses: a candidate ReselectBestValidChain would attempt.
-static bool IsHeldTipSwitchable(CBlockIndex* p)
+static bool IsHeldTipSwitchable(CBlockIndex* p, ReorgForkMemo* pMemo)
 {
-    if (!IsReselectCandidate(p) || !AllowReorgByPolicy(pindexBest, p))
+    if (!IsReselectCandidate(p) || !AllowReorgByPolicy(pindexBest, p, pMemo))
         return false;
     int nForkHeight = 0, nFinalCur = 0, nFinalLatch = 0, nAsOfEpoch = 0;
     const ReorgFinalityVerdict verdict = BestChainSwitchVerdict(p, nForkHeight, nFinalCur, nFinalLatch, nAsOfEpoch);
@@ -18442,8 +18463,9 @@ bool RetryHeavierTip()
     nLastTry = GetTime();
     if (!DAGKnightForkChoiceActive(pindexBest))
     {
-        CBlockIndex* pHeavier = SelectBestIndexFromLeaves(pindexBest, [](CBlockIndex* p, const CBlockIndex* pBest) {
-            return pBest == pindexBest && p != pBest && IsHeldTipSwitchable(p); // any one suffices
+        ReorgForkMemo forkMemo;
+        CBlockIndex* pHeavier = SelectBestIndexFromLeaves(pindexBest, [&forkMemo](CBlockIndex* p, const CBlockIndex* pBest) {
+            return pBest == pindexBest && p != pBest && IsHeldTipSwitchable(p, &forkMemo); // any one suffices
         });
         if (pHeavier == pindexBest)
             return false;
@@ -18580,16 +18602,33 @@ bool ReorgPolicySyncExempt(const CBlockIndex* pTip, const CBlockIndex* pCandidat
            pTip->nHeight < Checkpoints::GetTotalBlocksEstimate();
 }
 
-bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+const CBlockIndex* ReorgForkPoint(const CBlockIndex* pTip, const CBlockIndex* pCandidate,
+                                  ReorgForkMemo* pMemo)
 {
-    if (!pTip || !pCandidate || pTip->nHeight < FORK_HEIGHT_EPOCH_STATE_V3 ||
-        pCandidate == pTip || pCandidate->pprev == pTip)
-        return true;
-
+    if (pMemo && pMemo->pTip != pTip)
+    {
+        pMemo->mapFork.clear();
+        pMemo->pTip = pTip;
+    }
+    std::vector<const CBlockIndex*> vVisited;
     const CBlockIndex* pa = pTip;
     const CBlockIndex* pb = pCandidate;
+    const CBlockIndex* pFork = NULL;
+    bool fFromMemo = false;
     while (pa && pb && pa != pb)
     {
+        if (pMemo)
+        {
+            std::map<const CBlockIndex*, const CBlockIndex*>::const_iterator it = pMemo->mapFork.find(pb);
+            if (it != pMemo->mapFork.end())
+            {
+                pFork = it->second;
+                fFromMemo = true;
+                break;
+            }
+            if (vVisited.empty() || vVisited.back() != pb)
+                vVisited.push_back(pb);
+        }
         if (pa->nHeight > pb->nHeight)
             pa = pa->pprev;
         else if (pb->nHeight > pa->nHeight)
@@ -18600,61 +18639,116 @@ bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCan
             pb = pb->pprev;
         }
     }
+    if (!fFromMemo)
+        pFork = (pa && pb) ? pa : NULL;
+    // Every visited candidate-side index lies strictly above the fork, so it shares it.
+    if (pMemo)
+        for (size_t i = 0; i < vVisited.size(); i++)
+            if (vVisited[i] != pFork)
+                pMemo->mapFork[vVisited[i]] = pFork;
+    return pFork;
+}
+
+// Repeats of one refusal (same tip, fork and policy) are counted, not printed.
+static void PrintReorgRefusal(char cPolicy, const CBlockIndex* pTip, const CBlockIndex* pFork,
+                              const std::string& strLine)
+{
+    static CCriticalSection cs;
+    static uint256 hashLastTip, hashLastFork;
+    static char cLast = 0;
+    static int64_t nSuppressed = 0;
+    LOCK(cs);
+    const uint256 hashTip = pTip->GetBlockHash();
+    const uint256 hashFork = pFork->GetBlockHash();
+    if (cPolicy == cLast && hashTip == hashLastTip && hashFork == hashLastFork)
+    {
+        nSuppressed++;
+        return;
+    }
+    if (nSuppressed > 0)
+        printf("Reorg policy: %" PRId64 " further refusals of the previous branch not logged\n", nSuppressed);
+    nSuppressed = 0;
+    cLast = cPolicy;
+    hashLastTip = hashTip;
+    hashLastFork = hashFork;
+    printf("%s", strLine.c_str());
+}
+
+static bool FinalityPolicyNeedsFork(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    return pTip && pCandidate && pTip->nHeight >= FORK_HEIGHT_EPOCH_STATE_V3 &&
+           pCandidate != pTip && pCandidate->pprev != pTip;
+}
+
+static bool DepthPolicyNeedsFork(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    return GetMaxReorgDepth() != 0 && pTip && pCandidate && pCandidate != pTip &&
+           pCandidate->pprev != pTip;
+}
+
+static bool FinalityPolicyAllows(const CBlockIndex* pTip, const CBlockIndex* pCandidate,
+                                 const CBlockIndex* pFork)
+{
     const int nBoundary = pTip->nFinalizedHeight;
-    if (!pa || !pb || pa->nHeight >= nBoundary || fImporting || fReindex ||
+    if (!pFork || pFork->nHeight >= nBoundary || fImporting || fReindex ||
         (fRegTest && ReorgPolicySyncExempt(pTip, pCandidate)))
         return true;
 
-    printf("Reorg finality policy: refused candidate %s at height %d, fork %d, "
+    PrintReorgRefusal('f', pTip, pFork, strprintf(
+           "Reorg finality policy: refused candidate %s at height %d, fork %d, "
            "tip %d, boundary %d; kept as a valid side branch\n",
            pCandidate->GetBlockHash().ToString().substr(0,20).c_str(),
-           pCandidate->nHeight, pa->nHeight, pTip->nHeight, nBoundary);
+           pCandidate->nHeight, pFork->nHeight, pTip->nHeight, nBoundary));
     return false;
 }
 
-bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
-{
-    if (fReorgGuardRepairBypass)
-        return true;
-    return AllowReorgByFinalityPolicy(pTip, pCandidate) &&
-           AllowReorgByDepthPolicy(pTip, pCandidate);
-}
-
-bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+static bool DepthPolicyAllows(const CBlockIndex* pTip, const CBlockIndex* pCandidate,
+                              const CBlockIndex* pFork)
 {
     const int nMaxDepth = GetMaxReorgDepth();
-    if (nMaxDepth == 0 || !pTip || !pCandidate || pCandidate == pTip ||
-        pCandidate->pprev == pTip)
-        return true;
-
-    const CBlockIndex* pa = pTip;
-    const CBlockIndex* pb = pCandidate;
-    while (pa && pb && pa != pb)
-    {
-        if (pa->nHeight > pb->nHeight)
-            pa = pa->pprev;
-        else if (pb->nHeight > pa->nHeight)
-            pb = pb->pprev;
-        else
-        {
-            pa = pa->pprev;
-            pb = pb->pprev;
-        }
-    }
     // Extensions and administrative rollbacks do not switch branches.
-    if (!pa || !pb || pa == pTip || pb == pCandidate ||
-        pa->nHeight < FORK_HEIGHT_DAG || pTip->nHeight - pa->nHeight <= nMaxDepth)
+    if (!pFork || pFork == pTip || pFork == pCandidate ||
+        pFork->nHeight < FORK_HEIGHT_DAG || pTip->nHeight - pFork->nHeight <= nMaxDepth)
         return true;
 
     // Header lag also exempts regtest, whose IBD check ends at the first block.
     if (ReorgPolicySyncExempt(pTip, pCandidate))
         return true;
 
-    printf("Reorg depth policy: refused candidate %s at height %d, fork %d, tip %d, "
+    PrintReorgRefusal('d', pTip, pFork, strprintf(
+           "Reorg depth policy: refused candidate %s at height %d, fork %d, tip %d, "
            "maximum depth %d; kept as a valid side branch (-maxreorgdepth=0 disables)\n",
            pCandidate->GetBlockHash().ToString().substr(0,20).c_str(),
-           pCandidate->nHeight, pa->nHeight, pTip->nHeight, nMaxDepth);
+           pCandidate->nHeight, pFork->nHeight, pTip->nHeight, nMaxDepth));
     return false;
+}
+
+bool AllowReorgByFinalityPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    if (!FinalityPolicyNeedsFork(pTip, pCandidate))
+        return true;
+    return FinalityPolicyAllows(pTip, pCandidate, ReorgForkPoint(pTip, pCandidate));
+}
+
+bool AllowReorgByPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate, ReorgForkMemo* pMemo)
+{
+    if (fReorgGuardRepairBypass)
+        return true;
+    const bool fFinality = FinalityPolicyNeedsFork(pTip, pCandidate);
+    const bool fDepth = DepthPolicyNeedsFork(pTip, pCandidate);
+    if (!fFinality && !fDepth)
+        return true;
+    // One climb serves both checks.
+    const CBlockIndex* pFork = ReorgForkPoint(pTip, pCandidate, pMemo);
+    return (!fFinality || FinalityPolicyAllows(pTip, pCandidate, pFork)) &&
+           (!fDepth || DepthPolicyAllows(pTip, pCandidate, pFork));
+}
+
+bool AllowReorgByDepthPolicy(const CBlockIndex* pTip, const CBlockIndex* pCandidate)
+{
+    if (!DepthPolicyNeedsFork(pTip, pCandidate))
+        return true;
+    return DepthPolicyAllows(pTip, pCandidate, ReorgForkPoint(pTip, pCandidate));
 }
 
 // A retained post-DAG PoW index must carry its DAG vertex; clearing the flag of one
