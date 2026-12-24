@@ -395,6 +395,7 @@ BOOST_AUTO_TEST_CASE(every_job_runs_once_and_workers_take_some)
     StartParallelVerify(kTestWorkers);
     BOOST_REQUIRE_EQUAL(ParallelVerifyWorkers(), kTestWorkers);
 
+    size_t nWorkerTotal = 0;
     for (int round = 0; round < 50; round++)
     {
         std::vector<std::atomic<int> > vCount(200);
@@ -411,9 +412,10 @@ BOOST_AUTO_TEST_CASE(every_job_runs_once_and_workers_take_some)
         const size_t nWorker = RunParallelVerify(vJobs);
         for (size_t i = 0; i < vCount.size(); i++)
             BOOST_REQUIRE_EQUAL(vCount[i].load(), 1);
-        BOOST_CHECK(nWorker > 0);
         BOOST_CHECK(nWorker <= vJobs.size());
+        nWorkerTotal += nWorker;
     }
+    BOOST_CHECK(nWorkerTotal > 0);
 
     StopParallelVerify();
     BOOST_CHECK_EQUAL(ParallelVerifyWorkers(), 0);
@@ -427,17 +429,19 @@ BOOST_AUTO_TEST_CASE(a_second_caller_runs_inline)
 {
     WorkersGuard guard;
     StartParallelVerify(kTestWorkers);
-    std::atomic<bool> fRelease(false);
+    std::atomic<bool> fStarted(false), fRelease(false);
     std::atomic<int> nOuter(0);
     std::vector<std::function<void()> > vSlow;
     for (int i = 0; i < 8; i++)
         vSlow.push_back([&]() {
+            fStarted = true;
             while (!fRelease)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             ++nOuter;
         });
     std::thread outer([&]() { RunParallelVerify(vSlow); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    while (!fStarted)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
     std::atomic<int> nInner(0);
     std::vector<std::function<void()> > vInner(5, [&nInner]() { ++nInner; });
@@ -527,7 +531,7 @@ BOOST_AUTO_TEST_CASE(connect_verdicts_match_serial_validation)
         }
     }
 
-    // The warm-up runs on the workers and covers every input.
+    // The warm-up reaches the workers. The caller can drain a batch before one wakes, so retry cold.
     Candidate cb;
     BOOST_REQUIRE(BuildCandidate(cb));
     for (const CTransaction& tx : BuildSpends(txSplit, nEach, 0, nTx, nPerTx, cb.block.nTime))
@@ -537,8 +541,13 @@ BOOST_AUTO_TEST_CASE(connect_verdicts_match_serial_validation)
     {
         LOCK(cs_main);
         CTxDB txdb("r");
-        BOOST_CHECK(PrewarmBlockSignatures(txdb, cb.block, cb.Index(),
-                                           SCRIPT_VERIFY_P2SH) > 0);
+        size_t nWorker = 0;
+        for (int i = 0; i < 200 && nWorker == 0; i++)
+        {
+            ClearSignatureCache();
+            nWorker = PrewarmBlockSignatures(txdb, cb.block, cb.Index(), SCRIPT_VERIFY_P2SH);
+        }
+        BOOST_CHECK(nWorker > 0);
     }
     StartParallelVerify(0);
     {
