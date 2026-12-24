@@ -16,6 +16,7 @@ Changes and fixes:
 - Chain selection: one equal-work tie rule (lower hash) for the best tip, DAG tip and selected parent.
 - IV5: the tree store recovers correctly after a reorg across an epoch, without stalling block connection.
 - Bootstrap: the download is checked against the GitHub release checksum, and its tip must equal a compiled checkpoint.
+- Reorg: a node holding a large refused side branch no longer stalls RPC; repeated refusal log lines are summarised.
 - Sync, IBD and reindex fixes.
 - Qt: the wallet stays responsive during sync and long operations.
 - Security fixes.
