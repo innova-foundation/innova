@@ -314,8 +314,21 @@ CBlockIndex* TemplateParent(const CBlock& block)
     return mi->second;
 }
 
+// Earlier suites leave the shared tip minutes ahead of the clock, close to the future-drift limit.
+struct ClockAtTip
+{
+    ClockAtTip()
+    {
+        LOCK(cs_main);
+        if (pindexBest != NULL && pindexBest->GetBlockTime() > GetTime())
+            SetMockTime(pindexBest->GetBlockTime());
+    }
+    ~ClockAtTip() { SetMockTime(0); }
+};
+
 void MineOnTemplate()
 {
+    ClockAtTip clock;
     unsigned int nExtraNonce = 0;
     std::unique_ptr<CBlock> pblock(CreateNewBlock(pwalletMain));
     BOOST_REQUIRE(pblock.get() != NULL);
