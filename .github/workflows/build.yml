@@ -577,6 +577,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-libatomic
             mingw-w64-ucrt-x86_64-boost
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-db
@@ -602,6 +603,9 @@ jobs:
             make
             git
 
+      - name: Check static Qt atomic dependency
+        run: |
+          echo 'int main() { return 0; }' | g++ -static -x c++ - -latomic -o /tmp/atomic-check.exe
 
       - name: Setup IV5 Rust layer
         uses: ./.github/actions/setup-iv5-rust
