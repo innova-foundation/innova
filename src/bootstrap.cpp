@@ -755,6 +755,10 @@ bool FetchSpan(CURL* curl, FILE* fp, Fetch& f, Span& s)
         const std::string strRange = strprintf("%lld-%lld", (long long)a, (long long)b);
         SpanWrite w = {&f, &s, fp, curl, fRanged, false, false, false, f.fWholeOnly ? nGot : 0};
         curl_easy_setopt(curl, CURLOPT_URL, part.url.c_str());
+        // libcurl 7.81 can leak the path when the final file progress callback aborts.
+        // Finish local test spans. Reset the option for network URLs on this reused handle.
+        const bool localFixture = f.fAnyScheme && part.url.compare(0, 7, "file://") == 0;
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, localFixture ? 1L : 0L);
         curl_easy_setopt(curl, CURLOPT_RANGE, fRanged ? strRange.c_str() : NULL);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &w);
         CURLcode res = curl_easy_perform(curl);
